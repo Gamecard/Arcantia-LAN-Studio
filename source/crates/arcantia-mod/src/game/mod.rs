@@ -309,6 +309,30 @@ pub fn game_gender(gender: arcantia_protocol::Gender) -> Option<u8> {
     }
 }
 
+/// Reihenfolge beim Anwenden einzelner Avatar-Presets auf ein Remote-Puppet:
+/// Zuerst Geometrie/Meshes (Kopf, Haare, Augenbrauen), dann Farben, zuletzt Markings/Makeup,
+/// damit ein später geladenes Mesh keine vorher gesetzte Farbe überschreibt.
+pub fn preset_apply_order(slot: arcantia_protocol::AvatarSlot) -> u8 {
+    use arcantia_protocol::AvatarSlot;
+    match slot {
+        AvatarSlot::HeadStyle => 0,
+        AvatarSlot::HairStyle => 1,
+        AvatarSlot::EyebrowShape => 2,
+        AvatarSlot::SkinColor => 3,
+        AvatarSlot::HairColor => 4,
+        AvatarSlot::EyeColor => 5,
+        AvatarSlot::EyebrowColor => 6,
+        AvatarSlot::FaceMarking0 => 7,
+        AvatarSlot::FaceMarking1 => 8,
+        AvatarSlot::FaceMarking2 => 9,
+        AvatarSlot::FaceMarking3 => 10,
+        AvatarSlot::MakeupLip => 11,
+        AvatarSlot::MakeupEyeliner => 12,
+        AvatarSlot::MakeupEyeshadow => 13,
+        AvatarSlot::MakeupBlush => 14,
+    }
+}
+
 /// Inverso de [`game_gender`].
 pub fn server_gender(gender: u8) -> arcantia_protocol::Gender {
     match gender {
@@ -585,6 +609,28 @@ mod tests {
             assert_eq!(server_gender(game_gender(g).unwrap()), g);
         }
         assert_eq!(server_gender(7), Gender::Unknown);
+    }
+
+    #[test]
+    fn preset_order_places_meshes_before_colors_and_markings() {
+        use arcantia_protocol::{AvatarPreset, AvatarSlot};
+        let mut presets = vec![
+            AvatarPreset { slot: AvatarSlot::EyebrowColor, name: "EyebrowColorFemale001".into() },
+            AvatarPreset { slot: AvatarSlot::EyebrowShape, name: "EyebrowFemale013".into() },
+            AvatarPreset { slot: AvatarSlot::EyeColor, name: "EyeColorFemale001".into() },
+            AvatarPreset { slot: AvatarSlot::FaceMarking0, name: "MarkingFemale000h".into() },
+            AvatarPreset { slot: AvatarSlot::HairColor, name: "HairColorFemale001".into() },
+            AvatarPreset { slot: AvatarSlot::HairStyle, name: "HairFemale010".into() },
+            AvatarPreset { slot: AvatarSlot::HeadStyle, name: "FaceFemale010".into() },
+            AvatarPreset { slot: AvatarSlot::SkinColor, name: "SkinColorFemale008".into() },
+        ];
+        presets.sort_by_key(|p| preset_apply_order(p.slot));
+        let idx = |slot: AvatarSlot| presets.iter().position(|p| p.slot == slot).unwrap();
+        assert!(idx(AvatarSlot::HeadStyle) < idx(AvatarSlot::SkinColor));
+        assert!(idx(AvatarSlot::HeadStyle) < idx(AvatarSlot::EyeColor));
+        assert!(idx(AvatarSlot::HeadStyle) < idx(AvatarSlot::FaceMarking0));
+        assert!(idx(AvatarSlot::HairStyle) < idx(AvatarSlot::HairColor));
+        assert!(idx(AvatarSlot::EyebrowShape) < idx(AvatarSlot::EyebrowColor));
     }
 
     #[test]

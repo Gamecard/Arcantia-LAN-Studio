@@ -884,7 +884,14 @@ impl GameBridge for UeBridge {
     }
 
     fn on_player_joined(&mut self, info: &PlayerInfo) {
-        debug!(player_id = info.player_id, nickname = %info.nickname, "boneco de jogador desejado");
+        info!(
+            player_id = info.player_id,
+            nickname = %info.nickname,
+            gender = ?info.appearance.gender,
+            house = ?info.appearance.house,
+            presets = info.look.as_ref().map_or(0, |l| l.presets.len()),
+            "boneco de jogador desejado"
+        );
         self.puppets.player_joined(info);
     }
 
@@ -1095,12 +1102,17 @@ impl GameBridge for UeBridge {
         let now = Instant::now();
         let key = Self::puppet_key(visual.caster);
         let (Some(caster), Some(pose)) = (self.puppets.actor(key), self.puppets.pose(key)) else {
+            info!(
+                caster = ?visual.caster,
+                effect = %visual.effect,
+                "Fremdzauber übersprungen (Puppet nicht aktiv)"
+            );
             return; // quem lançou não tem boneco agora (fora da tela/ainda criando)
         };
         if !self.fx_budget.take(now) {
             return;
         }
-        let assets = self.spell_fx.assets(&self.engine, &visual.effect, now);
+        let (assets, fallback) = self.spell_fx.assets(&self.engine, &visual.effect, now);
         if assets.is_empty() {
             return;
         }
@@ -1108,12 +1120,54 @@ impl GameBridge for UeBridge {
             .target_position
             .map(|t| yaw_towards(pose.position, t, pose.yaw))
             .unwrap_or(pose.yaw);
+        let yaw_rad = yaw.to_radians();
+        // Startpunkt leicht vor dem Zauberer auf Stabhand-Höhe statt im Kapsel-Zentrum.
+        let wand_loc = Vec3::new(
+            pose.position.x + yaw_rad.cos() * 65.0,
+            pose.position.y + yaw_rad.sin() * 65.0,
+            pose.position.z + 45.0,
+        );
+        let pitch = visual
+            .target_position
+            .map(|t| {
+                let flat = (t.x - wand_loc.x).hypot(t.y - wand_loc.y);
+                if flat > 10.0 {
+                    (t.z - wand_loc.z).atan2(flat).to_degrees().clamp(-60.0, 60.0)
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        let impact_loc = visual.target_position.filter(|t| {
+            let d = t.distance(pose.position);
+            d > 120.0 && d < 5000.0
+        });
+        info!(
+            caster = ?visual.caster,
+            effect = %visual.effect,
+            count = assets.len(),
+            fallback,
+            has_impact = impact_loc.is_some(),
+            "Fremdzauber-Effekt geplant"
+        );
         self.puppets.push_fx(FxOp {
-            assets,
+            assets: assets.clone(),
             caster,
-            location: pose.position,
+            location: wand_loc,
+            pitch,
             yaw,
         });
+        if let Some(target_pos) = impact_loc
+            && let Some(&first_fx) = assets.first()
+        {
+            self.puppets.push_fx(FxOp {
+                assets: vec![first_fx],
+                caster,
+                location: Vec3::new(target_pos.x, target_pos.y, target_pos.z + 30.0),
+                pitch: 0.0,
+                yaw: (yaw + 180.0) % 360.0,
+            });
+        }
     }
 
     fn game_hour(&mut self) -> Option<f32> {

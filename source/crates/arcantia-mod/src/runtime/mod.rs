@@ -42,7 +42,8 @@ use crate::sync::entities::RemoteEntities;
 use crate::sync::loadout;
 use crate::sync::map::{self, MapOp, ServerMap};
 use crate::sync::spells::{
-    CastGate, CastTarget, LocalCast, SpellBook, aimed_target, protocol_target,
+    CastGate, CastTarget, LocalCast, SpellBook, aimed_target, forward_point, is_self_visual_spell,
+    protocol_target, visual_effect_name, visual_spell_id,
 };
 
 /// Altura (cm) do nome acima da posição do personagem (a posição é a do centro da cápsula).
@@ -1037,7 +1038,12 @@ impl<'a> Client<'a> {
             return; // o jogo já desenhou o nosso
         }
         self.bridge.on_attack(caster);
-        let Some(info) = self.spells.by_id(spell) else {
+        let Some(effect) = self
+            .spells
+            .by_id(spell)
+            .map(|info| info.effect.clone())
+            .or_else(|| visual_effect_name(spell))
+        else {
             debug!(spell, "feitiço desconhecido no SpellCast");
             return;
         };
@@ -1047,9 +1053,10 @@ impl<'a> Client<'a> {
             Target::Entity(id) => self.actor_position(Actor::Entity(id)),
             Target::Point(p) => Some(p),
         };
+        info!(?caster, spell, effect = %effect, ?target, "Fremdzauber empfangen");
         let visual = SpellVisual {
             caster,
-            effect: info.effect.clone(),
+            effect,
             target,
             target_position,
         };
@@ -1063,18 +1070,86 @@ impl<'a> Client<'a> {
             if !self.config.report_spells || loading {
                 continue;
             }
-            let Some(spell) = self.spells.resolve(&cast.game_spell) else {
-                debug!(game_spell = %cast.game_spell, "feitiço do jogo sem correspondente no servidor");
-                continue;
-            };
-            let Some(target) = protocol_target(spell, self.cast_target(spell, &cast)) else {
-                debug!(spell = %spell.id, "feitiço de dano sem alvo: não relatado");
-                continue;
-            };
-            if !self.gate.allow(spell, now) {
+            // 1) Bekannter Server-Zauber (mit Schaden/Heilung), sofern Stufe ausreicht.
+            if let Some(spell) = self.spells.resolve(&cast.game_spell)
+                && self.level >= spell.level_required
+            {
+                let mut resolved = self.cast_target(spell, &cast);
+                // Bei NoPvp würde Target::Player vom Server abgelehnt (kein Effekt sichtbar) ->
+                // stattdessen als visuellen Zielpunkt an die Position des Mitspielers senden.
+                if !self.pvp
+                    && spell.kind == SpellKind::Damage
+                    && let CastTarget::Player(pid) = resolved
+                    && let Some(pos) = self.remotes.position(pid)
+                {
+                    resolved = CastTarget::Point(pos);
+                }
+                if spell.kind == SpellKind::Damage
+                    && resolved == CastTarget::None
+                    && let Some(local) = self.last_local
+                {
+                    let reach = (spell.range * 0.85).clamp(200.0, 2000.0);
+                    let pitch = cast.aim.map_or(0.0, |a| a.pitch);
+                    let yaw = cast.aim.map_or(local.rotation.yaw, |a| a.yaw);
+                    resolved = CastTarget::Point(forward_point(local.position, yaw, pitch, reach));
+                }
+                let Some(target) = protocol_target(spell, resolved) else {
+                    debug!(spell = %spell.id, "feitiço de dano sem alvo: não relatado");
+                    continue;
+                };
+                if !self.gate.allow(spell, now) {
+                    continue;
+                }
+                info!(
+                    spell = %spell.id,
+                    game_spell = %cast.game_spell,
+                    ?target,
+                    "lokalen Zauber an Server gesendet"
+                );
+                self.net.cast_spell(spell.id.clone(), target);
                 continue;
             }
-            self.net.cast_spell(spell.id.clone(), target);
+
+            // 2) Alle übrigen Spielzauber (BasicCast/StupefyHeavy, Accio, Levioso, Lumos,
+            // Revelio, Protego, Wingardium, oder Zauber über aktuellem Server-Level) als
+            // reinen visuellen Zauber (`fx_<name>`) weiterleiten, damit Mitspieler sie sehen.
+            let Some(visual_id) = visual_spell_id(&cast.game_spell) else {
+                debug!(game_spell = %cast.game_spell, "feitiço do jogo sem id visual válido");
+                continue;
+            };
+            if !self.gate.allow_visual(&visual_id, now) {
+                continue;
+            }
+            let target = if is_self_visual_spell(&cast.game_spell) {
+                Target::Caster
+            } else {
+                match cast.target {
+                    CastTarget::Player(id) => self
+                        .remotes
+                        .position(id)
+                        .map_or(Target::Caster, Target::Point),
+                    CastTarget::Entity(id) => self
+                        .entities
+                        .get(id)
+                        .map_or(Target::Caster, |e| Target::Point(e.position())),
+                    CastTarget::Point(p) => Target::Point(p),
+                    CastTarget::None => match self.last_local {
+                        Some(local) => {
+                            let yaw = cast.aim.map_or(local.rotation.yaw, |a| a.yaw);
+                            let pitch = cast.aim.map_or(0.0, |a| a.pitch);
+                            Target::Point(forward_point(local.position, yaw, pitch, 1800.0))
+                        }
+                        None => Target::Caster,
+                    },
+                }
+            };
+            info!(
+                spell = %visual_id,
+                game_spell = %cast.game_spell,
+                ?target,
+                "visuellen Zauber an Server gesendet"
+            );
+            self.net.cast_spell(visual_id, target);
         }
     }
 

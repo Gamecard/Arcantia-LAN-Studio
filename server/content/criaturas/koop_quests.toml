@@ -1,0 +1,105 @@
+# Zusätzliche Kreaturen & Bosse für die Koop-Questreihe „Die Schatten über Hogsmeade“
+
+[[creature]]
+id = "schattenwolf"
+name = "Schattenwolf"
+archetype = "BP_Wolf_Black_C"
+level = 4
+health = 220.0
+attitude = "hostile"
+scale = 1.0
+speed = 460.0
+aggro_radius = 1200.0
+leash_radius = 2800.0
+respawn_secs = 120
+damage = { min = 12.0, max = 24.0 }
+experience = 120
+gold = { min = 10, max = 25 }
+tags = ["quest", "wolf"]
+
+[[creature.loot]]
+item = "pocao_wiggenweld"
+chance = 0.25
+min = 1
+max = 1
+
+[[creature]]
+id = "goblin_spaeher"
+name = "Kobold-Späher"
+archetype = "BP_Goblin_Grunt_C"
+level = 6
+health = 320.0
+attitude = "hostile"
+scale = 1.0
+speed = 360.0
+aggro_radius = 1300.0
+leash_radius = 3000.0
+respawn_secs = 150
+damage = { min = 18.0, max = 34.0 }
+experience = 180
+gold = { min = 18, max = 40 }
+tags = ["quest", "goblin"]
+
+[[creature.loot]]
+item = "pocao_wiggenweld"
+chance = 0.3
+min = 1
+max = 1
+
+[[creature]]
+id = "spinnenkoenigin"
+name = "Brutmutter Arachna"
+archetype = "BP_Spider_VenomousTank_C"
+level = 12
+health = 1100.0
+attitude = "hostile"
+scale = 1.25
+speed = 420.0
+aggro_radius = 1600.0
+leash_radius = 3500.0
+respawn_secs = 600
+damage = { min = 28.0, max = 52.0 }
+experience = 550
+gold = { min = 75, max = 140 }
+tags = ["chefe", "quest", "spinne"]
+
+[[creature.loot]]
+item = "relikt_spinnenauge"
+chance = 1.0
+min = 1
+max = 1
+
+[[creature.loot]]
+item = "seda_de_aranha"
+chance = 1.0
+min = 2
+max = 4
+
+[[creature]]
+id = "goblin_hauptmann"
+name = "Kobold-Hauptmann Grimgar"
+archetype = "BP_Goblin_Chieftain_C"
+level = 14
+health = 1250.0
+attitude = "hostile"
+scale = 1.15
+speed = 380.0
+aggro_radius = 1600.0
+leash_radius = 3500.0
+respawn_secs = 600
+damage = { min = 32.0, max = 60.0 }
+experience = 650
+gold = { min = 90, max = 160 }
+tags = ["chefe", "quest", "goblin"]
+
+[[creature.loot]]
+item = "schluessel_hogsmeade"
+chance = 1.0
+min = 1
+max = 1
+
+[[creature.loot]]
+item = "pocao_edurus"
+chance = 0.75
+min = 1
+max = 1

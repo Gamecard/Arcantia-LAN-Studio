@@ -103,13 +103,30 @@ pub(super) fn apply_look_now(engine: &Engine, actor: ObjectPtr, spec: &LookSpec)
 }
 
 /// Veste um boneco com o visual de outro jogador: corpo pronto do mesmo tipo (com o uniforme
-/// padrão) e, por cima, cada peça escolhida.
+/// padrão) e, por cima, cada peça escolhida — **synchron** (`bForceSync = true`), damit sich
+/// `LoadFullBodyPreset` und die einzelnen `LoadPreset`-Aufrufe nicht asynchron gegenseitig
+/// abbrechen oder mit dem Standard-Gesicht überschreiben.
 fn dress_look_now(engine: &Engine, component: ObjectPtr, spec: &LookSpec) -> Result<()> {
+    use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
     use phoenix::avatar_presets_manager::{FULL_NAME, functions};
 
-    load_body_now(engine, component, default_body(Some(spec.gender)))?;
+    if let Ok(mut async_cfg) = engine.frame(&ccc::functions::SET_ASYNC_LOAD)
+        && async_cfg.set_bool("bInAsyncLoad", false).is_ok()
+    {
+        // SAFETY: game thread; component vivo.
+        unsafe { engine.invoke(component, &mut async_cfg) };
+    }
+
+    let body = default_body(Some(spec.gender));
+    let body_ok = load_body_now(engine, component, body, true)?;
     let manager = cdo(engine, FULL_NAME)?;
-    for preset in &spec.look.presets {
+
+    let mut ordered: Vec<&AvatarPreset> = spec.look.presets.iter().collect();
+    ordered.sort_by_key(|p| crate::game::preset_apply_order(p.slot));
+
+    let mut applied = 0usize;
+    let mut failed: Vec<&str> = Vec::new();
+    for preset in &ordered {
         // SAFETY: game thread (contrato do módulo).
         let name = unsafe { engine.make_name(&preset.name) }?;
         let mut load = engine.frame(&functions::LOAD_PRESET)?;
@@ -117,13 +134,34 @@ fn dress_look_now(engine: &Engine, component: ObjectPtr, spec: &LookSpec) -> Res
         load.set::<u8>("PresetType", preset.slot.game_index())?;
         load.set("PresetName", name)?;
         load.set_raw("OnCharacterLoadComplete", &[0u8; DELEGATE_SIZE])?;
+        load.set_bool("bForceSync", true)?;
         // SAFETY: game thread; função estática chamada no CDO.
         unsafe { engine.invoke(manager, &mut load) };
+        if load.get_bool("ReturnValue").unwrap_or(false) {
+            applied += 1;
+        } else {
+            failed.push(preset.name.as_str());
+        }
     }
+    info!(
+        gender = spec.gender,
+        body,
+        body_ok,
+        applied,
+        total = ordered.len(),
+        ?failed,
+        presets = ?ordered.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        "Remote-Charakter-Aussehen angewendet"
+    );
     Ok(())
 }
 
-fn load_body_now(engine: &Engine, component: ObjectPtr, body: &str) -> Result<()> {
+fn load_body_now(
+    engine: &Engine,
+    component: ObjectPtr,
+    body: &str,
+    force_sync: bool,
+) -> Result<bool> {
     use phoenix::avatar_presets_manager::{FULL_NAME, functions};
 
     let manager = cdo(engine, FULL_NAME)?;
@@ -133,11 +171,12 @@ fn load_body_now(engine: &Engine, component: ObjectPtr, body: &str) -> Result<()
     frame.set("CCC", component)?;
     frame.set("PresetName", name)?;
     frame.set_raw("OnCharacterLoadComplete", &[0u8; DELEGATE_SIZE])?;
+    frame.set_bool("bForceSync", force_sync)?;
     // Sempre com o uniforme padrão: sem isto o corpo aparece sem roupa.
     frame.set_bool("bShowDefaultAvatarGear", true)?;
     // SAFETY: game thread; função estática chamada no CDO.
     unsafe { engine.invoke(manager, &mut frame) };
-    Ok(())
+    Ok(frame.get_bool("ReturnValue").unwrap_or(false))
 }
 
 /// `position` com a altura do chão logo abaixo (ou acima) dela. Sem chão carregado por perto,
@@ -569,7 +608,8 @@ pub(super) fn dress_now(engine: &Engine, actor: ObjectPtr, dress: &Dress) -> Res
         Dress::AsIs => return Ok(()),
         Dress::Look(look) => return dress_look_now(engine, component, look),
         Dress::Character(name) if name.starts_with("Body") => {
-            return load_body_now(engine, component, name);
+            let _ = load_body_now(engine, component, name, true)?;
+            return Ok(());
         }
         Dress::Character(name) => name,
     };
@@ -1254,6 +1294,7 @@ pub(super) fn spawn_fx_now(
     target: ObjectPtr,
     instigator: ObjectPtr,
     location: Vec3,
+    pitch: f32,
     yaw: f32,
 ) -> Result<()> {
     use multifx2::multi_fx2_manager::{FULL_NAME, functions};
@@ -1268,7 +1309,7 @@ pub(super) fn spawn_fx_now(
     frame.set(
         "Rotation",
         FRotator {
-            pitch: 0.0,
+            pitch,
             yaw,
             roll: 0.0,
         },

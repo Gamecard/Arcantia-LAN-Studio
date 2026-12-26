@@ -276,3 +276,418 @@ async fn entities_and_spells_reach_the_mods() {
     assert!(matches!(v.caster, Actor::Player(_)), "{v:?}");
     assert_eq!(v.target, Target::Entity(wolf.entity));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bidirectional_visual_spells_and_remote_look_sync() {
+    let content = ContentPack::from_sources([(PathBuf::from("c.toml"), CONTENT)]).unwrap();
+    let server = TestServer::start_with_content(ServerConfig::default(), content)
+        .await
+        .unwrap();
+
+    // Realistisches 10-Preset-Aussehen (wie bei Luna in MySQL)
+    let luna_look = CharacterLook {
+        presets: vec![
+            AvatarPreset { slot: AvatarSlot::EyebrowColor, name: "EyebrowColorFemale001".into() },
+            AvatarPreset { slot: AvatarSlot::EyebrowShape, name: "EyebrowFemale013".into() },
+            AvatarPreset { slot: AvatarSlot::EyeColor, name: "EyeColorFemale001".into() },
+            AvatarPreset { slot: AvatarSlot::FaceMarking0, name: "MarkingFemale000h".into() },
+            AvatarPreset { slot: AvatarSlot::FaceMarking1, name: "MarkingFemale001h".into() },
+            AvatarPreset { slot: AvatarSlot::FaceMarking2, name: "MarkingFemale002a".into() },
+            AvatarPreset { slot: AvatarSlot::HairColor, name: "HairColorFemale001".into() },
+            AvatarPreset { slot: AvatarSlot::HairStyle, name: "HairFemale010".into() },
+            AvatarPreset { slot: AvatarSlot::HeadStyle, name: "FaceFemale010".into() },
+            AvatarPreset { slot: AvatarSlot::SkinColor, name: "SkinColorFemale008".into() },
+        ],
+    };
+
+    let host_token = player_with_look(&server, "HostPlayer").await;
+    let luna_grant = server.create_player("Luna").await.unwrap();
+    let luna_acc = server
+        .store
+        .find_account("luna")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    server
+        .store
+        .save_look(luna_acc, arcantia_protocol::Gender::Female, &luna_look, 0)
+        .await
+        .unwrap();
+    let luna_token = luna_grant.session_token;
+
+    #[derive(Default)]
+    struct DualSeen {
+        joined: Vec<PlayerInfo>,
+        remotes: Vec<PlayerId>,
+        visuals: Vec<SpellVisual>,
+    }
+
+    struct ScriptedBridge {
+        seen: Arc<Mutex<DualSeen>>,
+        pos: Vec3,
+        script: Vec<String>,
+        sent: usize,
+        tick: u32,
+        target_first_remote: bool,
+    }
+
+    impl GameBridge for ScriptedBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            self.tick += 1;
+            Some(PlayerState {
+                position: self.pos,
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, info: &PlayerInfo) {
+            self.seen.lock().unwrap().joined.push(info.clone());
+        }
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, player_id: PlayerId, _state: &PlayerState) {
+            self.seen.lock().unwrap().remotes.push(player_id);
+        }
+        fn show_message(&mut self, _text: &str) {}
+        fn poll_local_casts(&mut self) -> Vec<LocalCast> {
+            // Nach LOADOUT_SETTLE (2 s = ~60 Ticks) im 500-ms-Abstand (15 Ticks) zaubern.
+            if self.tick < 75 || !(self.tick - 75).is_multiple_of(15) {
+                return Vec::new();
+            }
+            let seen = self.seen.lock().unwrap();
+            if seen.remotes.is_empty() || self.sent >= self.script.len() {
+                return Vec::new();
+            }
+            let spell = self.script[self.sent].clone();
+            let target = if self.target_first_remote && spell.contains("Confringo") {
+                CastTarget::Player(seen.remotes[0])
+            } else {
+                CastTarget::None
+            };
+            self.sent += 1;
+            vec![LocalCast {
+                game_spell: spell,
+                target,
+                aim: Some(Rot3::default()),
+            }]
+        }
+        fn apply_loadout(&mut self, _loadout: &Loadout) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn play_spell_effect(&mut self, visual: &SpellVisual) {
+            self.seen.lock().unwrap().visuals.push(visual.clone());
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = ModConfig {
+        sync_rate: 30,
+        interpolation_delay_ms: 50,
+        ..Default::default()
+    };
+
+    let host_seen = Arc::new(Mutex::new(DualSeen::default()));
+    let luna_seen = Arc::new(Mutex::new(DualSeen::default()));
+
+    let spawn_one = |tk: LaunchTicket, bridge: ScriptedBridge| {
+        let (stop, config) = (stop.clone(), config.clone());
+        std::thread::spawn(move || {
+            let mut bridge = bridge;
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    let host_thread = spawn_one(
+        ticket(&server, "HostPlayer", &host_token),
+        ScriptedBridge {
+            seen: host_seen.clone(),
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            script: vec![
+                "StupefyHeavy".into(),
+                "Accio".into(),
+                "Lumos".into(),
+                "BP_ConfringoSpell_C".into(),
+            ],
+            sent: 0,
+            tick: 0,
+            target_first_remote: true,
+        },
+    );
+    let luna_thread = spawn_one(
+        ticket(&server, "Luna", &luna_token),
+        ScriptedBridge {
+            seen: luna_seen.clone(),
+            pos: Vec3::new(200.0, 0.0, 0.0),
+            script: vec!["Levioso".into(), "BP_ProtegoSpell_C".into()],
+            sent: 0,
+            tick: 0,
+            target_first_remote: false,
+        },
+    );
+
+    let ok = wait_for(|| {
+        let h = host_seen.lock().unwrap();
+        let f = luna_seen.lock().unwrap();
+        let host_effects: Vec<&str> = h.visuals.iter().map(|v| v.effect.as_str()).collect();
+        let luna_effects: Vec<&str> = f.visuals.iter().map(|v| v.effect.as_str()).collect();
+        host_effects.contains(&"Levioso")
+            && host_effects.contains(&"Protego")
+            && luna_effects.contains(&"Stupefy")
+            && luna_effects.contains(&"Accio")
+            && luna_effects.contains(&"Lumos")
+            && luna_effects.contains(&"ConfringoSpellTool")
+    })
+    .await;
+
+    stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+    luna_thread.join().unwrap();
+    server.shutdown().await;
+
+    let h = host_seen.lock().unwrap();
+    let f = luna_seen.lock().unwrap();
+    assert!(
+        ok,
+        "Nicht alle Zauber gegenseitig angekommen!\nHost sah: {:?}\nLuna sah: {:?}",
+        h.visuals, f.visuals
+    );
+
+    // Remote-Aussehen (10 Presets + Female) vollständig bei Host angekommen
+    let luna_info = h
+        .joined
+        .iter()
+        .find(|p| p.nickname == "Luna")
+        .expect("Host hat Luna nicht in on_player_joined erhalten");
+    assert_eq!(luna_info.appearance.gender, arcantia_protocol::Gender::Female);
+    let got_look = luna_info
+        .look
+        .as_ref()
+        .expect("Luna look fehlte bei Host");
+    assert_eq!(got_look.presets.len(), 10);
+    assert!(got_look.presets.iter().any(|p| p.name == "FaceFemale010"));
+    assert!(got_look.presets.iter().any(|p| p.name == "HairFemale010"));
+    assert!(got_look.presets.iter().any(|p| p.name == "SkinColorFemale008"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn low_level_spell_missing_aim_and_live_look_update_sync() {
+    const HIGH_LVL_CONTENT: &str = r#"
+[[spell]]
+id = "rajada"
+name = "Confringo"
+kind = "damage"
+school = "fogo"
+effect = "ConfringoSpellTool"
+amount = 50.0
+range = 2500.0
+cooldown_secs = 0.5
+level_required = 1
+
+[[spell]]
+id = "lamina"
+name = "Diffindo"
+kind = "damage"
+school = "fisico"
+effect = "DiffindoSpellTool"
+amount = 120.0
+range = 2000.0
+cooldown_secs = 1.0
+level_required = 5
+"#;
+
+    let content =
+        ContentPack::from_sources([(PathBuf::from("c.toml"), HIGH_LVL_CONTENT)]).unwrap();
+    let server = TestServer::start_with_content(ServerConfig::default(), content)
+        .await
+        .unwrap();
+
+    let host_token = player_with_look(&server, "HostLive").await;
+    // Luna startet OHNE Aussehen (wie frisch aus dem Charakter-Editor) und speichert erst live!
+    let luna_grant = server.create_player("LunaLive").await.unwrap();
+    let luna_token = luna_grant.session_token;
+
+    #[derive(Default)]
+    struct EdgeSeen {
+        joined: Vec<PlayerInfo>,
+        remotes: Vec<PlayerId>,
+        visuals: Vec<SpellVisual>,
+        messages: Vec<String>,
+    }
+
+    struct EdgeBridge {
+        seen: Arc<Mutex<EdgeSeen>>,
+        pos: Vec3,
+        caster: bool,
+        in_world: bool,
+        creating: bool,
+        tick: u32,
+        step: usize,
+    }
+
+    impl GameBridge for EdgeBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            if self.in_world {
+                WorldPhase::InWorld
+            } else if self.creating {
+                WorldPhase::Creator
+            } else {
+                WorldPhase::Title
+            }
+        }
+        fn start_world(&mut self) -> anyhow::Result<()> {
+            self.in_world = true;
+            Ok(())
+        }
+        fn open_creator(&mut self) -> anyhow::Result<()> {
+            self.creating = true;
+            Ok(())
+        }
+        fn creator_finished(&mut self) -> bool {
+            std::mem::take(&mut self.creating)
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            if !self.in_world {
+                return None;
+            }
+            self.tick += 1;
+            Some(PlayerState {
+                position: self.pos,
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, info: &PlayerInfo) {
+            self.seen.lock().unwrap().joined.push(info.clone());
+        }
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, player_id: PlayerId, _state: &PlayerState) {
+            self.seen.lock().unwrap().remotes.push(player_id);
+        }
+        fn show_message(&mut self, text: &str) {
+            self.seen.lock().unwrap().messages.push(text.to_owned());
+        }
+        fn capture_look(&mut self) -> Option<arcantia_mod::game::CreatedCharacter> {
+            Some(arcantia_mod::game::CreatedCharacter {
+                gender: arcantia_protocol::Gender::Female,
+                look: CharacterLook {
+                    presets: vec![
+                        AvatarPreset { slot: AvatarSlot::HeadStyle, name: "FaceFemale010".into() },
+                        AvatarPreset { slot: AvatarSlot::HairStyle, name: "HairFemale010".into() },
+                        AvatarPreset { slot: AvatarSlot::SkinColor, name: "SkinColorFemale008".into() },
+                    ],
+                },
+            })
+        }
+        fn poll_local_casts(&mut self) -> Vec<LocalCast> {
+            if !self.caster || self.tick < 75 || !(self.tick - 75).is_multiple_of(20) {
+                return Vec::new();
+            }
+            if self.seen.lock().unwrap().remotes.is_empty() {
+                return Vec::new();
+            }
+            let casts = [
+                // Level-5-Zauber als Level-1-Spieler -> muss als visueller Zauber ankommen!
+                LocalCast {
+                    game_spell: "BP_DiffindoSpell_C".into(),
+                    target: CastTarget::None,
+                    aim: Some(Rot3::default()),
+                },
+                // Bekannter Level-1-Zauber OHNE Kamera-aim -> Fallback-Punkt in Blickrichtung!
+                LocalCast {
+                    game_spell: "BP_ConfringoSpell_C".into(),
+                    target: CastTarget::None,
+                    aim: None,
+                },
+            ];
+            if self.step >= casts.len() {
+                return Vec::new();
+            }
+            let c = casts[self.step].clone();
+            self.step += 1;
+            vec![c]
+        }
+        fn apply_loadout(&mut self, _loadout: &Loadout) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn play_spell_effect(&mut self, visual: &SpellVisual) {
+            self.seen.lock().unwrap().visuals.push(visual.clone());
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = ModConfig {
+        sync_rate: 30,
+        interpolation_delay_ms: 50,
+        ..Default::default()
+    };
+    let host_seen = Arc::new(Mutex::new(EdgeSeen::default()));
+    let luna_seen = Arc::new(Mutex::new(EdgeSeen::default()));
+
+    let spawn_one = |tk: LaunchTicket, bridge: EdgeBridge| {
+        let (stop, config) = (stop.clone(), config.clone());
+        std::thread::spawn(move || {
+            let mut bridge = bridge;
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    let host_thread = spawn_one(
+        ticket(&server, "HostLive", &host_token),
+        EdgeBridge {
+            seen: host_seen.clone(),
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            caster: true,
+            in_world: true,
+            creating: false,
+            tick: 0,
+            step: 0,
+        },
+    );
+    let luna_thread = spawn_one(
+        ticket(&server, "LunaLive", &luna_token),
+        EdgeBridge {
+            seen: luna_seen.clone(),
+            pos: Vec3::new(200.0, 0.0, 0.0),
+            caster: false,
+            in_world: false,
+            creating: false,
+            tick: 0,
+            step: 0,
+        },
+    );
+
+    let ok = wait_for(|| {
+        let h = host_seen.lock().unwrap();
+        let f = luna_seen.lock().unwrap();
+        let effects: Vec<&str> = f.visuals.iter().map(|v| v.effect.as_str()).collect();
+        let got_live_look = h.joined.iter().any(|p| {
+            p.nickname == "LunaLive"
+                && p.appearance.gender == arcantia_protocol::Gender::Female
+                && p.look
+                    .as_ref()
+                    .is_some_and(|l| l.presets.iter().any(|pr| pr.name == "FaceFemale010"))
+        });
+        got_live_look
+            && effects.contains(&"Diffindo")
+            && effects.contains(&"ConfringoSpellTool")
+    })
+    .await;
+
+    stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+    luna_thread.join().unwrap();
+    server.shutdown().await;
+
+    let h = host_seen.lock().unwrap();
+    let f = luna_seen.lock().unwrap();
+    assert!(
+        ok,
+        "Edge-Case fehlgeschlagen!\nHost joined: {:?}\nLuna visuals: {:?}",
+        h.joined, f.visuals
+    );
+}

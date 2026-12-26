@@ -1,0 +1,13 @@
+# Quest-NPC für die Koop-Questreihe „Die Schatten über Hogsmeade“
+
+[[npc]]
+id = "chronist_thaddeus"
+name = "Chronist Thaddeus"
+archetype = "BP_Student_C:ThaddeusTravers"
+role = "quest_giver"
+attitude = "friendly"
+dialogue = [
+  "Endlich seid ihr zu zweit hier! Rund um Hogsmeade sammeln sich dunkle Kreaturen.",
+  "Tippt /quest im Chat, um euer aktuelles Koop-Kapitel zu sehen, oder /tpquest für eine schnelle Reise zum Ziel.",
+  "Mit /zusammen könnt ihr euch außerdem jederzeit direkt zueinander teleportieren!",
+]

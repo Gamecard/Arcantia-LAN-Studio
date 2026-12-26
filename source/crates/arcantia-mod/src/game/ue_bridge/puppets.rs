@@ -96,6 +96,7 @@ pub(super) struct FxOp {
     pub assets: Vec<ObjectPtr>,
     pub caster: ObjectPtr,
     pub location: Vec3,
+    pub pitch: f32,
     pub yaw: f32,
 }
 
@@ -211,6 +212,9 @@ pub(super) struct Puppets {
     sent: HashMap<PuppetKey, (Pose, Instant)>,
     /// Zeitpunkt, an dem das Puppet im Spiel erstellt wurde (für ANIM_SETTLE).
     spawned_at: HashMap<PuppetKey, Instant>,
+    /// Einmalige Nach-Anwendung des Remote-Aussehens kurz nach Spawn (falls BP_Student_C::BeginPlay
+    /// noch einen asynchronen Standard-Schüler drübergeladen hat).
+    reapply_look_at: HashMap<PuppetKey, Instant>,
     /// Rodízio de quem se move primeiro, para o orçamento não deixar sempre os mesmos de fora.
     turn: usize,
     ops: Vec<Op>,
@@ -249,6 +253,7 @@ impl Puppets {
             defeated: HashSet::new(),
             sent: HashMap::new(),
             spawned_at: HashMap::new(),
+            reapply_look_at: HashMap::new(),
             turn: 0,
             ops: Vec::new(),
             feedback_tx,
@@ -421,6 +426,7 @@ impl Puppets {
         self.defeated.remove(&key);
         self.sent.remove(&key);
         self.spawned_at.remove(&key);
+        self.reapply_look_at.remove(&key);
         self.attacks.remove(&key);
         if let Some(actor) = self.registry.forget(key) {
             self.ops.push(Op::Destroy {
@@ -435,6 +441,7 @@ impl Puppets {
         self.ops.clear();
         self.sent.clear();
         self.spawned_at.clear();
+        self.reapply_look_at.clear();
         self.clips = Arc::default();
         self.human_clips = false;
         self.human_clips_retry = None;
@@ -461,6 +468,7 @@ impl Puppets {
         self.defeated.clear();
         self.sent.clear();
         self.spawned_at.clear();
+        self.reapply_look_at.clear();
         self.attacks.clear();
         self.remove_bodies(|_| true);
         self.flush(world_context);
@@ -486,9 +494,17 @@ impl Puppets {
         let desired = slot.desired.clone();
         if let Some(actor) = slot.actor {
             let actor = actor as ObjectPtr;
-            if self.registry.take_dirty(key)
+            let delayed_look = self
+                .reapply_look_at
+                .get(&key)
+                .is_some_and(|at| now >= *at);
+            if delayed_look {
+                self.reapply_look_at.remove(&key);
+            }
+            if (self.registry.take_dirty(key) || delayed_look)
                 && let Desired::Player { ref dress } = desired
             {
+                self.spawned_at.insert(key, now);
                 self.ops.push(Op::Look {
                     key,
                     actor,
@@ -800,6 +816,10 @@ impl Puppets {
                         continue;
                     };
                     self.spawned_at.insert(key, now);
+                    if matches!(key, PuppetKey::Player(_)) {
+                        self.reapply_look_at
+                            .insert(key, now + Duration::from_millis(800));
+                    }
                     debug!(?key, "boneco criado");
                     if self.defeated.contains(&key) {
                         self.drop_body(key, actor); // caiu enquanto era criado
@@ -811,6 +831,7 @@ impl Puppets {
                     debug!(?key, "boneco destruído pelo jogo; será recriado");
                     self.sent.remove(&key);
                     self.spawned_at.remove(&key);
+                    self.reapply_look_at.remove(&key);
                     self.registry.actor_lost(key);
                 }
                 Feedback::Skipped { key } => {
@@ -907,7 +928,7 @@ fn execute(
                 if !engine.is_live(actor) {
                     let _ = tx.send(Feedback::Lost { key });
                 } else if let Err(e) = calls::dress_now(engine, actor, &dress) {
-                    debug!(?key, "visual do boneco: {e:#}");
+                    warn!(?key, "visual do boneco: {e:#}");
                 }
             }
             Op::Spawn {
@@ -940,7 +961,7 @@ fn execute(
                 let actor = match result {
                     Ok(actor) => {
                         if let Err(e) = calls::dress_now(engine, actor, &dress) {
-                            debug!(?key, "visual do boneco novo: {e:#}");
+                            warn!(?key, "visual do boneco novo: {e:#}");
                         }
                         if let Err(e) = calls::set_native_damage_now(engine, actor, false) {
                             debug!(?key, "dano do jogo no boneco novo: {e:#}");
@@ -967,9 +988,10 @@ fn execute(
                         fx.caster,
                         fx.caster,
                         fx.location,
+                        fx.pitch,
                         fx.yaw,
                     ) {
-                        debug!("efeito de feitiço: {e:#}");
+                        warn!("efeito de feitiço: {e:#}");
                     }
                 }
             }

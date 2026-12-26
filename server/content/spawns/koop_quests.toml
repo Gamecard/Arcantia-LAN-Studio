@@ -1,0 +1,23 @@
+# Spawns für die Koop-Questreihe (alle Koordinaten rund um Treffplatz & Hogsmeade verifiziert)
+
+[[spawn]]
+id = "quest_chronist"
+entity = "chronist_thaddeus"
+position = [357350.0, -455750.0, -78069.0]
+yaw = 210.0
+
+[[spawn]]
+id = "wolfsrudel_hogsmeade"
+entity = "schattenwolf"
+position = [387200.0, -520200.0, -81900.0]
+count = 3
+radius = 600.0
+respawn_secs = 120
+
+[[spawn]]
+id = "kobold_lager"
+entity = "goblin_spaeher"
+position = [386900.0, -523200.0, -81900.0]
+count = 3
+radius = 600.0
+respawn_secs = 150

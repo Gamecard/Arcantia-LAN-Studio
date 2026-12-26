@@ -1,0 +1,12 @@
+id = "koop-quests"
+name = "Koop-Story: Die Schatten über Hogsmeade"
+version = "1.0.0"
+author = "Arcantia LAN Studio"
+description = "Gemeinsame 6-Kapitel-Koop-Questreihe mit dynamischen Bossen, Belohnungen für alle Spieler, /quest, /tpquest und /zusammen."
+api = 1
+main = ["server/main.js"]
+dependencies = []
+permissions = ["chat", "commands", "world", "items", "npcs", "storage", "map"]
+
+[config]
+welcome_delay_ms = 2500

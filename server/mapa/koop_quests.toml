@@ -1,0 +1,96 @@
+# Kartenschicht für die Koop-Questreihe „Die Schatten über Hogsmeade“
+# Ergänzt mapa/exemplo.toml um Quest-Zonen, Schatztruhen, Wegpunkte und Wegweiser.
+
+# --- Schnellreise-Wegpunkte (Menü im Spiel: F8) ---
+
+[[waypoint]]
+id = "wp_treffplatz"
+name = "Treffplatz"
+position = [357102.0, -455967.0, -78069.0]
+unlocked = true
+
+[[waypoint]]
+id = "wp_hogsmeade"
+name = "Hogsmeade-Dorfplatz"
+position = [385297.0, -521900.0, -81896.0]
+yaw = 180.0
+discover_radius = 2000.0
+arrival = [385297.0, -521600.0, -81896.0]
+arrival_yaw = 90.0
+archetype = "BP_FastTravel_Brazier_C"
+
+# --- Quest-Zonen ---
+
+[[zone]]
+id = "zone_hogsmeade"
+name = "Hogsmeade"
+shape = "circle"
+center = [385400.0, -521800.0, -81900.0]
+radius = 2600.0
+safe = true
+announce = true
+respawn = [385297.0, -521600.0, -81896.0]
+
+[[zone]]
+id = "zone_spinnenwald"
+name = "Spinnennest am Waldrand"
+shape = "circle"
+center = [388500.0, -518500.0, -81900.0]
+radius = 2200.0
+safe = false
+announce = true
+respawn = [385297.0, -521600.0, -81896.0]
+
+[[zone]]
+id = "zone_trollbruecke"
+name = "Trollbrücke"
+shape = "circle"
+center = [386500.0, -524500.0, -81900.0]
+radius = 2200.0
+safe = false
+announce = true
+respawn = [385297.0, -521600.0, -81896.0]
+
+# --- Koop-Schatztruhen ---
+
+[[object]]
+id = "truhe_hogsmeade"
+type = "chest"
+name = "Versteckte Truhe von Hogsmeade"
+archetype = "BP_M_TreasureChest_C"
+position = [385650.0, -521300.0, -81896.0]
+[object.chest]
+loot = [
+  { item = "pocao_wiggenweld", chance = 1.0, min = 1, max = 2 },
+  { item = "pocao_edurus", chance = 0.5, min = 1, max = 1 },
+]
+gold = { min = 40, max = 80 }
+respawn_secs = 600
+shared = false
+
+[[object]]
+id = "truhe_spinnenwald"
+type = "chest"
+name = "Beutetruhe im Spinnennest"
+archetype = "BP_M_TreasureChest_C"
+position = [388700.0, -518200.0, -81900.0]
+[object.chest]
+loot = [
+  { item = "seda_de_aranha", chance = 1.0, min = 2, max = 4 },
+  { item = "pocao_edurus", chance = 1.0, min = 1, max = 1 },
+]
+gold = { min = 90, max = 150 }
+respawn_secs = 600
+shared = false
+
+# --- Wegweiser am Treffplatz ---
+
+[[object]]
+id = "schild_quests"
+type = "label"
+name = "Quest-Hinweis"
+position = [357102.0, -455550.0, -77900.0]
+collision = false
+[object.label]
+text = "Koop-Story: Tippe /quest im Chat! (/tpquest & /zusammen)"
+color = [180, 235, 255, 255]

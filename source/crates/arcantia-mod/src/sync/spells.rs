@@ -105,6 +105,102 @@ pub fn cast_spell_name(database_name: Option<&str>, class_name: Option<&str>) ->
         .map(str::to_owned)
 }
 
+/// Präfix für reine Effekt-Zauber: Zauber des Spiels, die nicht im Server-Katalog stehen
+/// (Accio, Levioso, Protego, schwerer Stupor …). Der Server leitet sie nur als Effekt weiter,
+/// ohne Schaden, damit der Mitspieler sie trotzdem sieht.
+pub const VISUAL_PREFIX: &str = "fx_";
+
+/// Zauberklassen des Spiels (aus `sdk/headers/Phoenix_classes.h`, `A<Name>SpellTool`), in der
+/// Schreibweise, die `effect_class_candidates` für `BP_<Name>Spell_C` braucht.
+const KNOWN_SPELLS: &[&str] = &[
+    "Accio",
+    "ArrestoMomentum",
+    "AvadaKedavra",
+    "Bombarda",
+    "Confringo",
+    "Confundo",
+    "Conjuration",
+    "Crucio",
+    "Depulso",
+    "Descendo",
+    "Diffindo",
+    "Disillusionment",
+    "Episkey",
+    "Expelliarmus",
+    "Finite",
+    "Flipendo",
+    "Glacius",
+    "Imperius",
+    "Incendio",
+    "Levioso",
+    "Lumos",
+    "Obliviate",
+    "Oppugno",
+    "Petrificus",
+    "Protego",
+    "Reparo",
+    "Revelio",
+    "Stupefy",
+    "Transformation",
+    "Vanishment",
+    "Wingardium",
+];
+
+/// Id für einen reinen Effekt-Zauber: `Accio` → `fx_accio`. `None`, wenn der Name nicht
+/// als Inhalts-Id taugt.
+pub fn visual_spell_id(game_spell: &str) -> Option<String> {
+    let key = spell_key(game_spell);
+    if key.is_empty() {
+        return None;
+    }
+    let id = format!("{VISUAL_PREFIX}{key}");
+    arcantia_protocol::validate::content_id(&id).then_some(id)
+}
+
+/// Klassenname für den Effekt eines reinen Effekt-Zaubers: `fx_accio` → `Accio`,
+/// `fx_stupefyheavy` → `Stupefy` (längster bekannter Anfang). Unbekannt → erster Buchstabe groß.
+pub fn visual_effect_name(id: &str) -> Option<String> {
+    let key = id.strip_prefix(VISUAL_PREFIX)?;
+    if key.is_empty() {
+        return None;
+    }
+    let exact = KNOWN_SPELLS
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(key));
+    let prefix = || {
+        KNOWN_SPELLS
+            .iter()
+            .filter(|name| key.starts_with(&name.to_ascii_lowercase()))
+            .max_by_key(|name| name.len())
+    };
+    if let Some(name) = exact.or_else(prefix) {
+        return Some((*name).to_owned());
+    }
+    let mut chars = key.chars();
+    let first = chars.next()?.to_ascii_uppercase();
+    Some(std::iter::once(first).chain(chars).collect())
+}
+
+/// Ob ein reiner Effekt-Zauber am Zauberer selbst stattfindet (z. B. Lumos, Protego, Revelio).
+pub fn is_self_visual_spell(game_spell: &str) -> bool {
+    let key = spell_key(game_spell);
+    matches!(
+        key.as_str(),
+        "lumos" | "protego" | "disillusionment" | "revelio" | "episkey" | "apparition" | "finite"
+    )
+}
+
+/// Zielpunkt in Blickrichtung (`yaw_deg`, `pitch_deg`), falls die Kamera-Mira fehlt.
+pub fn forward_point(from: Vec3, yaw_deg: f32, pitch_deg: f32, range: f32) -> Vec3 {
+    let (yaw, pitch) = (yaw_deg.to_radians(), pitch_deg.to_radians());
+    let flat = range * pitch.cos();
+    Vec3::new(
+        from.x + yaw.cos() * flat,
+        from.y + yaw.sin() * flat,
+        from.z + range * pitch.sin(),
+    )
+}
+
 /// Para onde o feitiço local foi lançado, como o jogo informou (já traduzido pela ponte).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CastTarget {
@@ -234,10 +330,18 @@ pub struct CastGate {
 impl CastGate {
     pub fn allow(&mut self, spell: &SpellInfo, now: Instant) -> bool {
         let cooldown = Duration::from_millis(u64::from(spell.cooldown_ms));
-        match self.last.get(&spell.id) {
+        self.allow_id(&spell.id, cooldown, now)
+    }
+
+    pub fn allow_visual(&mut self, id: &str, now: Instant) -> bool {
+        self.allow_id(id, Duration::from_millis(300), now)
+    }
+
+    fn allow_id(&mut self, id: &str, cooldown: Duration, now: Instant) -> bool {
+        match self.last.get(id) {
             Some(t) if now.saturating_duration_since(*t) < cooldown => false,
             _ => {
-                self.last.insert(spell.id.clone(), now);
+                self.last.insert(id.to_owned(), now);
                 true
             }
         }
@@ -251,6 +355,52 @@ impl CastGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_spells_round_trip() {
+        assert_eq!(visual_spell_id("Accio").as_deref(), Some("fx_accio"));
+        assert_eq!(visual_spell_id("StupefyHeavy").as_deref(), Some("fx_stupefyheavy"));
+        assert_eq!(visual_spell_id("BP_LeviosoSpell_C").as_deref(), Some("fx_levioso"));
+        assert_eq!(visual_effect_name("fx_accio").as_deref(), Some("Accio"));
+        assert_eq!(visual_effect_name("fx_stupefyheavy").as_deref(), Some("Stupefy"));
+        assert_eq!(visual_effect_name("fx_wingardium").as_deref(), Some("Wingardium"));
+        assert_eq!(visual_effect_name("fx_unbekannt").as_deref(), Some("Unbekannt"));
+        assert_eq!(visual_effect_name("atordoar"), None);
+        assert_eq!(visual_effect_name("fx_"), None);
+    }
+
+    #[test]
+    fn all_known_spells_round_trip_and_self_detection() {
+        for &spell_name in KNOWN_SPELLS {
+            let id = visual_spell_id(spell_name).expect("valid visual spell id");
+            assert!(id.starts_with(VISUAL_PREFIX), "{spell_name} -> {id}");
+            assert_eq!(
+                visual_effect_name(&id).as_deref(),
+                Some(spell_name),
+                "round-trip failed for {spell_name}"
+            );
+        }
+        assert!(is_self_visual_spell("Lumos"));
+        assert!(is_self_visual_spell("BP_ProtegoSpell_C"));
+        assert!(is_self_visual_spell("Revelio"));
+        assert!(!is_self_visual_spell("Accio"));
+        assert!(!is_self_visual_spell("StupefyHeavy"));
+    }
+
+    #[test]
+    fn forward_point_and_visual_gate() {
+        let p = forward_point(Vec3::ZERO, 0.0, 0.0, 1500.0);
+        assert!((p.x - 1500.0).abs() < 1.0 && p.y.abs() < 1.0 && p.z.abs() < 1.0);
+        let up = forward_point(Vec3::ZERO, 90.0, 45.0, 1000.0);
+        assert!(up.y > 700.0 && up.z > 700.0);
+
+        let mut g = CastGate::default();
+        let t0 = Instant::now();
+        assert!(g.allow_visual("fx_accio", t0));
+        assert!(!g.allow_visual("fx_accio", t0 + Duration::from_millis(100)));
+        assert!(g.allow_visual("fx_lumos", t0 + Duration::from_millis(100)));
+        assert!(g.allow_visual("fx_accio", t0 + Duration::from_millis(350)));
+    }
 
     #[test]
     fn short_game_names() {
