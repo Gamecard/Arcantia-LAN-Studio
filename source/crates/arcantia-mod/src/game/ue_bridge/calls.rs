@@ -110,6 +110,10 @@ fn dress_look_now(engine: &Engine, component: ObjectPtr, spec: &LookSpec) -> Res
     use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
     use phoenix::avatar_presets_manager::{FULL_NAME, functions};
 
+    if is_fast_traveling_now(engine) {
+        bail!("FastTravel aktiv — synchrones Remote-Aussehen verschoben");
+    }
+
     if let Ok(mut async_cfg) = engine.frame(&ccc::functions::SET_ASYNC_LOAD)
         && async_cfg.set_bool("bInAsyncLoad", false).is_ok()
     {
@@ -416,6 +420,7 @@ pub(super) fn set_collision_now(engine: &Engine, actor: ObjectPtr, enabled: bool
 }
 
 pub(super) fn destroy_now(engine: &Engine, actor: ObjectPtr) -> Result<()> {
+    stop_npc_ai_now(engine, actor);
     let mut frame = engine.frame(&engine::actor::functions::K2_DESTROY_ACTOR)?;
     // SAFETY: game thread; ator vivo (conferido pelo chamador).
     unsafe { engine.invoke(actor, &mut frame) };
@@ -436,8 +441,44 @@ pub(super) enum ClipKey {
     Skeleton(ObjectPtr),
 }
 
+/// Gecachte Animation inkl. FName-Identität, damit nach UE4-GC/Sublevel-Streaming kein
+/// recyceltes UObject an derselben Speicheradresse an `PlayAnimation` übergeben wird.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CachedClip {
+    pub ptr: ObjectPtr,
+    pub name: (u32, u32),
+}
+
 /// Animações já localizadas, por arquétipo ou esqueleto.
-pub(super) type Clips = HashMap<(ClipKey, Clip), ObjectPtr>;
+pub(super) type Clips = HashMap<(ClipKey, Clip), CachedClip>;
+
+/// Prüft strikt, ob ein gecachter Clip noch exakt dieselbe lebende `UAnimSequence` ist
+/// (und optional zum erwarteten Skelett gehört) — schützt vor UObject-Pointer-Recycling nach GC.
+pub(super) fn is_valid_clip(
+    engine: &Engine,
+    clip: CachedClip,
+    expected_skeleton: Option<ObjectPtr>,
+) -> bool {
+    if !engine.is_live(clip.ptr) {
+        return false;
+    }
+    if object_name(clip.ptr) != Some(clip.name) {
+        return false;
+    }
+    let Some(anim_class) = engine.find_class(engine::anim_sequence::FULL_NAME) else {
+        return false;
+    };
+    // SAFETY: `clip.ptr` wurde gerade über `is_live` + `object_name` geprüft; `anim_class` aus GObjects.
+    if !unsafe { engine.is_a(clip.ptr, anim_class) } {
+        return false;
+    }
+    if let Some(expected) = expected_skeleton {
+        if !engine.is_live(expected) || clip_skeleton(clip.ptr) != Some(expected) {
+            return false;
+        }
+    }
+    true
+}
 
 /// Esqueleto do modelo que o ator usa agora. Só leitura.
 pub(super) fn skeleton_of(actor: ObjectPtr) -> Option<ObjectPtr> {
@@ -528,7 +569,7 @@ fn clip_for(
     archetype: Option<&str>,
     skeleton: ObjectPtr,
     wanted: Clip,
-) -> Option<(Clip, ObjectPtr)> {
+) -> Option<(Clip, CachedClip)> {
     let order: &[Clip] = match wanted {
         Clip::Walk => &[Clip::Walk, Clip::Jog],
         Clip::Jog | Clip::Sprint => &[Clip::Sprint, Clip::Jog, Clip::Walk],
@@ -642,12 +683,67 @@ fn show_now(engine: &Engine, actor: ObjectPtr) -> Result<()> {
     Ok(())
 }
 
+/// Sperrfenster nach `FastTravelTeleportToXYZ`: Während des Fast-Travel-Ladebildschirms
+/// suspendiert Hogwarts Legacy das UE4-Async-Loading (`SuspendAsyncLoading`). Ein synchrones
+/// `LoadClassAsset_Blocking` oder `bForceSync` crasht dann sofort mit
+/// `Cannot Flush Async Loading while async loading is suspended`.
+static FAST_TRAVEL_UNTIL: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// Markiert einen gestarteten Fast-Travel für 6 Sekunden als aktiv.
+pub(super) fn mark_fast_travel() {
+    let until = std::time::Instant::now() + Duration::from_secs(6);
+    if let Ok(mut g) = FAST_TRAVEL_UNTIL.lock() {
+        *g = Some(match *g {
+            Some(prev) if prev > until => prev,
+            _ => until,
+        });
+    }
+}
+
+/// `true`, solange das Fast-Travel-Sperrfenster läuft (thread-safe, ohne Game-Thread).
+pub(super) fn in_fast_travel_window() -> bool {
+    FAST_TRAVEL_UNTIL
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|until| std::time::Instant::now() < until)
+}
+
+/// Prüft auf der Game-Thread sowohl das lokale Sperrfenster als auch direkt
+/// `FastTravelManager.IsFastTravelling()`. Verlängert das Fenster automatisch um 2 s,
+/// solange das Spiel noch reist.
+pub(super) fn is_fast_traveling_now(engine: &Engine) -> bool {
+    if let Some(manager) = engine.first_instance(phoenix::fast_travel_manager::FULL_NAME)
+        && engine.is_live(manager)
+        && let Ok(mut frame) = engine.frame(&phoenix::fast_travel_manager::functions::IS_FAST_TRAVELLING)
+    {
+        // SAFETY: game thread; manager vivo.
+        unsafe { engine.invoke(manager, &mut frame) };
+        if frame.get_bool("ReturnValue").unwrap_or(false) {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            if let Ok(mut g) = FAST_TRAVEL_UNTIL.lock() {
+                *g = Some(match *g {
+                    Some(prev) if prev > until => prev,
+                    _ => until,
+                });
+            }
+            return true;
+        }
+    }
+    in_fast_travel_window()
+}
+
 /// Carrega a classe de um blueprint pelo caminho (`/Game/.../BP_X.BP_X_C`). Trava o jogo
 /// enquanto lê do disco na primeira vez; depois só devolve a já carregada.
 pub(super) fn load_class_now(engine: &Engine, path: &str) -> Result<ObjectPtr> {
     use engine::kismet_system_library::{FULL_NAME, functions};
     /// `TSoftClassPtr`: `FWeakObjectPtr` (8), etiqueta (4 + 4) e `FSoftObjectPath` (0x18).
     const PATH_OFFSET: usize = 0x10;
+
+    if is_fast_traveling_now(engine) {
+        bail!("FastTravel aktiv — LoadClassAsset_Blocking für {path} zurückgestellt");
+    }
 
     let library = cdo(engine, FULL_NAME)?;
     let text = UeString::new(path);
@@ -685,6 +781,7 @@ pub(super) fn travel_now(
     position: Vec3,
     yaw: f32,
 ) -> Result<()> {
+    mark_fast_travel();
     let mut frame =
         engine.frame(&phoenix::fast_travel_manager::functions::FAST_TRAVEL_TELEPORT_TO_XYZ)?;
     frame.set("X", position.x)?;
@@ -706,6 +803,19 @@ pub(super) fn travel_now(
         engine.invoke(actor, &mut turn);
     }
     Ok(())
+}
+
+/// Laufender Animations-Cache `(mesh_ptr, mesh_name) -> (clip_ptr, clip_name)`.
+static PLAYING: std::sync::Mutex<Option<HashMap<(usize, (u32, u32)), (usize, (u32, u32))>>> =
+    std::sync::Mutex::new(None);
+
+/// Leert den Animations-Cache (z. B. nach Fast-Travel / Weltwechsel).
+pub(super) fn clear_playing_cache() {
+    if let Ok(mut g) = PLAYING.lock()
+        && let Some(m) = g.as_mut()
+    {
+        m.clear();
+    }
 }
 
 /// Toca a animação do boneco. `false` = nenhuma serve no modelo (visual ainda carregando, ou
@@ -732,13 +842,26 @@ fn play_clip_now(
         return Ok(false);
     }
 
-    let skeleton = mesh_skeleton(mesh);
-    let Some((kind, clip)) = skeleton
-        .and_then(|sk| clip_for(clips, archetype, sk, wanted))
-        .filter(|(_, clip)| engine.is_live(*clip))
-    else {
+    let Some(mesh_name) = object_name(mesh) else {
         return Ok(false);
     };
+    let Some(skeleton) = mesh_skeleton(mesh).filter(|sk| engine.is_live(*sk)) else {
+        return Ok(false);
+    };
+    let Some((kind, cached_clip)) = clip_for(clips, archetype, skeleton, wanted) else {
+        return Ok(false);
+    };
+    // Harter Schutz gegen UObject-Recycling nach GC/Sublevel-Streaming (Minidump +0x5580a53):
+    // Clip muss exakt dieselbe lebende UAnimSequence mit passendem Skelett sein!
+    if !is_valid_clip(engine, cached_clip, Some(skeleton)) {
+        debug!(
+            archetype = archetype.unwrap_or("player"),
+            clip = cached_clip.ptr,
+            "play_clip übersprungen (Clip nach GC/Sublevel ungültig oder recycelt)"
+        );
+        return Ok(false);
+    }
+    let clip = cached_clip.ptr;
     // Sicherstellen, dass bPauseAnims aus ist, sonst bleibt das Monster eingefroren.
     let pause_bf = offsets::B_PAUSE_ANIMS;
     if let Some(byte) = read_checked::<u8>(mesh + pause_bf.offset)
@@ -751,11 +874,12 @@ fn play_clip_now(
     // Eigener Cache: welche Animation läuft auf welchem Mesh. `AnimationData` wird von
     // PlayAnimation in der Shipping-Version nicht aktualisiert -> ohne Cache würde die
     // Animation bei jeder Bewegung neu gestartet (Monster frieren im 1. Frame ein / gleiten).
-    static PLAYING: std::sync::Mutex<Option<HashMap<usize, usize>>> = std::sync::Mutex::new(None);
+    let mesh_key = (mesh, mesh_name);
+    let clip_val = (clip, cached_clip.name);
     let cached = PLAYING
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(&mesh).copied()));
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&mesh_key).copied()));
     let mode = read_checked::<u8>(mesh + offsets::ANIMATION_MODE);
     let is_playing_now = engine
         .frame(&functions::IS_PLAYING)
@@ -767,13 +891,13 @@ fn play_clip_now(
         })
         .unwrap_or(true);
 
-    if cached != Some(clip) || mode != Some(SINGLE_NODE) || (looping && !is_playing_now) {
+    if cached != Some(clip_val) || mode != Some(SINGLE_NODE) || (looping && !is_playing_now) {
         if let Ok(mut g) = PLAYING.lock() {
             let m = g.get_or_insert_with(HashMap::new);
             if m.len() > 512 {
                 m.clear();
             }
-            m.insert(mesh, clip);
+            m.insert(mesh_key, clip_val);
         }
         PLAY_STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut tick) =
@@ -850,9 +974,7 @@ fn play_clip_now(
             })
             .unwrap_or(false);
         if first {
-            let sk_name = skeleton
-                .and_then(|sk| unsafe { engine.name_of(sk) })
-                .unwrap_or_default();
+            let sk_name = unsafe { engine.name_of(skeleton) }.unwrap_or_default();
             let clip_name = unsafe { engine.name_of(clip) }.unwrap_or_default();
             let final_playing = engine
                 .frame(&functions::IS_PLAYING)
@@ -928,8 +1050,88 @@ pub(super) fn apply_motion_now(
     }
 }
 
+/// Deaktiviert auf gespawnten NPC-/Monster-Puppets die interne Hogwarts-Legacy-KI
+/// (`UNPC_Component`, `UBehaviorTreeComponent`, Perception, Actor-Tick), damit sie ohne
+/// `AIController` nicht im `NPC_Manager`/Suspend-System auf verwaiste Pointer zugreifen
+/// (Minidump `HogwartsLegacy.exe+0x1a47670` via `UNPC_Component+0x10e8`).
+fn stop_npc_ai_now(engine: &Engine, actor: ObjectPtr) {
+    use arcantia_sdk::FunctionRef;
+
+    const NPC_COMPONENT_CLASS: &str = "Phoenix.NPC_Component";
+    const NPC_COMP_BT_OFFSET: usize = 0x10e8;
+    const BRAIN_STOP_LOGIC: FunctionRef = FunctionRef {
+        full_name: "Function AIModule.BrainComponent.StopLogic",
+        owner: "AIModule.BrainComponent",
+        name: "StopLogic",
+        signature: "void StopLogic(struct FString Reason)",
+        flags: "Native|Public|BlueprintCallable",
+    };
+
+    let disable_comp = |comp: ObjectPtr| {
+        if comp == 0 || !engine.is_live(comp) {
+            return;
+        }
+        if let Ok(mut tick) =
+            engine.frame(&engine::actor_component::functions::SET_COMPONENT_TICK_ENABLED)
+            && tick.set_bool("bEnabled", false).is_ok()
+        {
+            // SAFETY: game thread; comp vivo.
+            unsafe { engine.invoke(comp, &mut tick) };
+        }
+        if let Ok(mut deact) = engine.frame(&engine::actor_component::functions::DEACTIVATE) {
+            // SAFETY: game thread; comp vivo.
+            unsafe { engine.invoke(comp, &mut deact) };
+        }
+    };
+
+    if let Ok(npc_comp) = component_now(engine, actor, NPC_COMPONENT_CLASS)
+        && npc_comp != 0
+        && engine.is_live(npc_comp)
+    {
+        if let Some(bt) = read_checked::<usize>(npc_comp + NPC_COMP_BT_OFFSET)
+            .filter(|p| *p != 0 && engine.is_live(*p))
+        {
+            if let Ok(mut stop) = engine.frame(&BRAIN_STOP_LOGIC) {
+                let reason = UeString::new("Arcantia");
+                if stop.set("Reason", reason.as_fstring()).is_ok() {
+                    // SAFETY: game thread; bt vivo; reason vive até o fim da chamada.
+                    unsafe { engine.invoke(bt, &mut stop) };
+                }
+            }
+            disable_comp(bt);
+        }
+        disable_comp(npc_comp);
+
+        static LOGGED_ONCE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            info!("NPC_Component + BehaviorTree auf gespawntem Puppet deaktiviert");
+        }
+    }
+
+    if let Some(npc_cls) = engine.find_class(phoenix::npc_character::FULL_NAME)
+        // SAFETY: actor vivo; npc_cls aus GObjects.
+        && unsafe { engine.is_a(actor, npc_cls) }
+    {
+        if let Ok(mut perc) =
+            engine.frame(&phoenix::npc_character::functions::DISABLE_PERCEPTION)
+            && perc.set("i_caller", actor).is_ok()
+        {
+            // SAFETY: game thread; actor vivo.
+            unsafe { engine.invoke(actor, &mut perc) };
+        }
+        if let Ok(mut atick) = engine.frame(&engine::actor::functions::SET_ACTOR_TICK_ENABLED)
+            && atick.set_bool("bEnabled", false).is_ok()
+        {
+            // SAFETY: game thread; actor vivo.
+            unsafe { engine.invoke(actor, &mut atick) };
+        }
+    }
+}
+
 /// Desliga a física própria do boneco: quem o move somos nós.
 fn stop_physics_now(engine: &Engine, actor: ObjectPtr) -> Result<()> {
+    stop_npc_ai_now(engine, actor);
     let class = engine::character_movement_component::FULL_NAME;
     let component = component_now(engine, actor, class)?;
     if component == 0 {

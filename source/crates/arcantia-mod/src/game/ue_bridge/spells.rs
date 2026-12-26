@@ -14,6 +14,7 @@ use arcantia_protocol::Rot3;
 use arcantia_sdk::phoenix::spell_tool;
 use tracing::{debug, info};
 
+use super::calls;
 use super::puppets::PuppetKey;
 use crate::sync::spells::{
     CastTarget, LocalCast, blueprint_cdo_name, cast_spell_name, effect_class_candidates,
@@ -29,12 +30,23 @@ const FX_RETRY: Duration = Duration::from_secs(10);
 const MAX_FX_PER_LIST: usize = 3;
 /// Maximale Anzahl Effekte pro Zauber-Cast (damit MultiFX2 nicht überflutet wird).
 const MAX_FX_TOTAL: usize = 4;
+const MULTI_FX2_BASE_CLASS: &str = "MultiFX2.MultiFX2_Base";
 
 #[derive(Debug, Clone)]
 struct CachedFx {
-    assets: Vec<ObjectPtr>,
+    assets: Vec<(ObjectPtr, (u32, u32))>,
     fallback: bool,
     at: Instant,
+}
+
+fn is_valid_fx(engine: &Engine, ptr: ObjectPtr, name: (u32, u32)) -> bool {
+    if !engine.is_live(ptr) || calls::object_name(ptr) != Some(name) {
+        return false;
+    }
+    engine
+        .find_class(MULTI_FX2_BASE_CLASS)
+        // SAFETY: `ptr` ist geprüft lebendig mit identischem FName; Klasse aus GObjects.
+        .is_none_or(|cls| unsafe { engine.is_a(ptr, cls) })
 }
 
 /// Efeitos visuais por `SpellInfo.effect`.
@@ -56,8 +68,14 @@ impl SpellFx {
         if let Some(cached) = self.cache.get(effect) {
             let fresh = (!cached.assets.is_empty() && !cached.fallback)
                 || now.saturating_duration_since(cached.at) < FX_RETRY;
-            if fresh && cached.assets.iter().all(|a| engine.is_live(*a)) {
-                return (cached.assets.clone(), cached.fallback);
+            if fresh
+                && cached
+                    .assets
+                    .iter()
+                    .all(|&(a, name)| is_valid_fx(engine, a, name))
+            {
+                let ptrs = cached.assets.iter().map(|&(a, _)| a).collect();
+                return (ptrs, cached.fallback);
             }
         }
         let exact = resolve(engine, effect);
@@ -85,15 +103,20 @@ impl SpellFx {
                 "efeitos do feitiço localizados"
             );
         }
+        let tagged: Vec<(ObjectPtr, (u32, u32))> = assets
+            .iter()
+            .filter_map(|&ptr| Some((ptr, calls::object_name(ptr)?)))
+            .collect();
+        let ptrs: Vec<ObjectPtr> = tagged.iter().map(|&(a, _)| a).collect();
         self.cache.insert(
             effect.to_owned(),
             CachedFx {
-                assets: assets.clone(),
+                assets: tagged,
                 fallback,
                 at: now,
             },
         );
-        (assets, fallback)
+        (ptrs, fallback)
     }
 
     /// Troca de mapa: assets podem ter sido descarregados.

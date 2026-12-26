@@ -354,6 +354,9 @@ impl MapActors {
         if self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
             return; // a game thread está parada (carregamento): tenta no próximo tick
         }
+        if calls::in_fast_travel_window() {
+            return; // Fast-Travel aktiv: keine blockierenden Asset-Loads während SuspendAsyncLoading
+        }
         let Some(known) = self.known() else {
             return;
         };

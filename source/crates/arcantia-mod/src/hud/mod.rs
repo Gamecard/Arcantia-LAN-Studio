@@ -713,127 +713,168 @@ impl Hud {
 
     /// Cartão do canto superior esquerdo: servidor, conexão, personagem, vida, ouro e relógio.
     fn draw_status(&self, f: &mut HudFrame, now: Instant) {
-        let (x, y, w) = (24.0, 24.0, 480.0);
-        let (status, color) = match &self.connection {
+        // Hogwarts-Legacy-Stil oben links: kein klobiger Kasten, sondern nach rechts
+        // ausblendender Schatten-Schleier, Altmessing-Raute + auslaufende Haarlinie,
+        // smaragdgrüne Spieler-HP-Leiste und konturierte Pergament-Schrift.
+        let (x, y, w) = (22.0, 20.0, 268.0);
+        let h = 62.0;
+
+        // Farbpalette im Hogwarts-Legacy-Look (Altmessing, Pergament, Smaragdgrün).
+        const BRASS: Rgba = Rgba::new(0.82, 0.69, 0.40, 1.0);
+        const PARCHMENT: Rgba = Rgba::new(0.95, 0.92, 0.84, 1.0);
+        const EMERALD_TOP: Rgba = Rgba::new(0.32, 0.76, 0.49, 0.96);
+        const EMERALD_BOT: Rgba = Rgba::new(0.14, 0.44, 0.27, 0.96);
+        const EMERALD_GLINT: Rgba = Rgba::new(0.68, 0.95, 0.78, 0.55);
+        const HP_BG: Rgba = Rgba::new(0.05, 0.08, 0.06, 0.72);
+        const MUTED_PARCH: Rgba = Rgba::new(0.80, 0.77, 0.70, 0.92);
+
+        let (conn_text, status_color) = match &self.connection {
             ConnectionState::Connecting => (
-                crate::lang::t("Verbinde mit Server...", "Connecting to server...").to_owned(),
+                Some(crate::lang::t("Verbinde...", "Connecting...").to_owned()),
                 palette::WARN,
             ),
-            ConnectionState::Connected => (self.server_name.clone(), palette::GOOD),
+            ConnectionState::Connected => (None, EMERALD_TOP),
             ConnectionState::Reconnecting { attempt, retry_at } => {
                 let secs = retry_at.saturating_duration_since(now).as_secs();
                 let txt = if crate::lang::is_en() {
-                    format!("Reconnecting (attempt {attempt}) in {secs} s")
+                    format!("Reconnecting #{attempt} ({secs}s)")
                 } else {
-                    format!("Verbinde neu (Versuch {attempt}) in {secs} s")
+                    format!("Neuverbindung #{attempt} ({secs}s)")
                 };
-                (txt, palette::WARN)
+                (Some(txt), palette::WARN)
             }
             ConnectionState::Disconnected(reason) => (
-                format!(
+                Some(format!(
                     "{}: {}",
                     crate::lang::t("Getrennt", "Disconnected"),
                     crate::lang::translate_server_text(reason)
-                ),
+                )),
                 palette::BAD,
             ),
         };
-        let h = 184.0;
-        f.frame_box(x, y, w, h);
-        // Faixa do servidor: luz de conexão, nome e o modo de PvP à direita.
-        f.gradient(
-            x + 3.0,
-            y + 3.0,
-            w - 6.0,
-            40.0,
-            palette::HEADER_TOP,
-            palette::HEADER_BOTTOM,
-        );
-        f.rect(x + 3.0, y + 43.0, w - 6.0, 2.0, palette::FRAME);
-        f.rect(x + 16.0, y + 17.0, 12.0, 12.0, color);
-        f.border(x + 15.0, y + 16.0, 14.0, 14.0, 1.0, palette::HEADER_BOTTOM);
-        f.text(
-            x + 40.0,
-            y + 10.0,
-            status,
-            TextStyle::bold(size::BODY, palette::TEXT),
-        );
-        if matches!(self.connection, ConnectionState::Connected) && !self.pvp.is_empty() {
-            f.text(
-                x + w - 16.0,
-                y + 12.0,
-                self.pvp.clone(),
-                TextStyle::bold(size::SMALL, palette::GOLD).align(Align::Right),
-            );
+
+        // 1) Sanfter, nach rechts komplett ausblendender Schatten-Schleier (kein Kasten!).
+        const FADE_STEPS: usize = 12;
+        let step_w = w / FADE_STEPS as f32;
+        for i in 0..FADE_STEPS {
+            let t = i as f32 / (FADE_STEPS - 1) as f32;
+            let alpha = 0.42 * (1.0 - t) * (1.0 - t);
+            if alpha > 0.01 {
+                f.rect(
+                    x + i as f32 * step_w,
+                    y,
+                    step_w + 0.5,
+                    h,
+                    Rgba::new(0.03, 0.03, 0.035, alpha),
+                );
+            }
         }
-        // Personagem e nível.
-        let name = if self.player_name.is_empty() {
-            crate::lang::t("Zauberer", "Wizard").to_owned()
+
+        // 2) Kleines Hogwarts-Messing-Rauten-Emblem links neben dem Namen.
+        let dx = x + 10.0;
+        let dy = y + 12.0;
+        f.rect(dx - 1.0, dy - 4.0, 2.0, 8.0, BRASS.with_alpha(0.85));
+        f.rect(dx - 4.0, dy - 1.0, 8.0, 2.0, BRASS.with_alpha(0.85));
+        f.rect(dx - 2.0, dy - 2.0, 4.0, 4.0, status_color);
+
+        // 3) Zeile 1: Charakter-Name (Pergament, konturiert) + dezente Stufe (Altmessing).
+        let title = conn_text.unwrap_or_else(|| {
+            if self.player_name.is_empty() {
+                crate::lang::t("Zauberer", "Wizard").to_owned()
+            } else {
+                self.player_name.clone()
+            }
+        });
+        let title_color = if matches!(self.connection, ConnectionState::Connected) {
+            PARCHMENT
         } else {
-            self.player_name.clone()
+            status_color
         };
         f.text(
-            x + 16.0,
-            y + 54.0,
-            name,
-            TextStyle::bold(size::TITLE, palette::GOLD),
+            x + 22.0,
+            y + 3.0,
+            title,
+            TextStyle::outlined(19.0, title_color),
         );
         if self.level > 0 {
+            let lvl = if crate::lang::is_en() {
+                format!("Lv. {}", self.level)
+            } else {
+                format!("St. {}", self.level)
+            };
             f.text(
-                x + w - 16.0,
-                y + 58.0,
-                format!("{} {}", crate::lang::t("Stufe", "Level"), self.level),
-                TextStyle::bold(size::LARGE, palette::TEXT).align(Align::Right),
+                x + w - 18.0,
+                y + 5.0,
+                lvl,
+                TextStyle::outlined(16.0, BRASS).align(Align::Right),
             );
         }
-        // Vida (fonte de verdade: servidor).
-        let bar_y = y + 96.0;
-        match self.vitals {
+
+        // 4) Hauchdünne, nach rechts ausblendende Altmessing-Trennlinie.
+        let line_y = y + 25.0;
+        for i in 0..FADE_STEPS {
+            let t = i as f32 / (FADE_STEPS - 1) as f32;
+            let alpha = 0.72 * (1.0 - t);
+            if alpha > 0.02 {
+                f.rect(
+                    x + 6.0 + i as f32 * step_w,
+                    line_y,
+                    step_w + 0.5,
+                    1.0,
+                    BRASS.with_alpha(alpha),
+                );
+            }
+        }
+
+        // 5) Zeile 2: Schlanke smaragdgrüne Hogwarts-Legacy-Lebensleiste (7 px) + HP-Wert.
+        let (frac, hp_label) = match self.vitals {
             Some(v) => {
                 let frac = if v.max_health > 0.0 {
                     (v.health / v.max_health).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                f.bar(
-                    x + 16.0,
-                    bar_y,
-                    w - 32.0,
-                    30.0,
-                    frac,
-                    (palette::HEALTH_TOP, palette::HEALTH_BOTTOM),
-                    Some(format!("{:.0} / {:.0}", v.health.max(0.0), v.max_health)),
-                );
+                (frac, format!("{:.0}/{:.0}", v.health.max(0.0), v.max_health))
             }
-            None => f.bar(
-                x + 16.0,
-                bar_y,
-                w - 32.0,
-                30.0,
-                0.0,
-                (palette::HEALTH_TOP, palette::HEALTH_BOTTOM),
-                Some(crate::lang::t("Leben", "Health").into()),
-            ),
+            None => (0.0, "—".to_owned()),
+        };
+        let bar_x = x + 10.0;
+        let bar_y = y + 32.0;
+        let bar_w = 166.0;
+        let bar_h = 7.0;
+        f.rect(bar_x, bar_y, bar_w, bar_h, HP_BG);
+        if frac > 0.0 {
+            let fill_w = bar_w * frac;
+            f.gradient(bar_x, bar_y, fill_w, bar_h, EMERALD_TOP, EMERALD_BOT);
+            f.rect(bar_x, bar_y, fill_w, 1.5, EMERALD_GLINT);
         }
-        // Gold, XP und Weltzeit.
+        f.border(bar_x, bar_y, bar_w, bar_h, 1.0, BRASS.with_alpha(0.55));
+        f.text(
+            x + w - 18.0,
+            y + 27.0,
+            hp_label,
+            TextStyle::outlined(14.0, MUTED_PARCH).align(Align::Right),
+        );
+
+        // 6) Zeile 3: Dezente Info-Leiste (Galleonen · XP · Spielzeit).
         let mut spans = vec![
             (
-                format!("{} {}", self.inventory.gold, crate::lang::t("Gold", "Gold")),
-                TextStyle::bold(size::BODY, palette::GOLD),
+                format!("{} G", self.inventory.gold),
+                TextStyle::outlined(14.0, BRASS),
             ),
             (
                 format!("   {} XP", self.experience),
-                TextStyle::bold(size::BODY, palette::TEXT),
+                TextStyle::outlined(14.0, PARCHMENT.with_alpha(0.90)),
             ),
         ];
-        if let Some((hour, weather)) = self.clock {
-            let (h, m) = crate::sync::clock::hours_minutes(hour);
+        if let Some((hour, _weather)) = self.clock {
+            let (hh, mm) = crate::sync::clock::hours_minutes(hour);
             spans.push((
-                format!("   {h:02}:{m:02} {}", crate::lang::weather_label(weather)),
-                TextStyle::body(size::BODY, palette::MUTED),
+                format!("   {hh:02}:{mm:02}"),
+                TextStyle::outlined(14.0, MUTED_PARCH),
             ));
         }
-        f.spans(x + 16.0, y + 138.0, spans);
+        f.spans(x + 10.0, y + 44.0, spans);
     }
 
     /// Avisos no topo, ao centro: cartão com faixa colorida à esquerda; somem no último segundo.

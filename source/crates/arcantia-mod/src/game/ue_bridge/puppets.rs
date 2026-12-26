@@ -22,7 +22,7 @@ use arcantia_protocol::{
 };
 use tracing::{debug, info, warn};
 
-use super::calls::{self, ClipKey, Clips, Dress, LookSpec};
+use super::calls::{self, CachedClip, ClipKey, Clips, Dress, LookSpec};
 use crate::game::game_gender;
 use crate::sync::anim::{
     Clip, NominalSpeeds, PuppetMotion, VelocityEstimator, entity_motion, player_motion,
@@ -100,10 +100,10 @@ pub(super) struct FxOp {
     pub yaw: f32,
 }
 
-/// Classe do boneco: já carregada, ou um caminho (`/Game/...`) que a game thread carrega.
+/// Classe do boneco: já carregada (mit FName-Identität gegen GC-Recycling), ou um caminho (`/Game/...`).
 #[derive(Debug, Clone)]
 enum ClassRef {
-    Loaded(ObjectPtr),
+    Loaded(ObjectPtr, (u32, u32)),
     Path(String),
 }
 
@@ -442,16 +442,24 @@ impl Puppets {
         self.sent.clear();
         self.spawned_at.clear();
         self.reapply_look_at.clear();
+        self.on_fast_travel();
+        self.bodies.clear();
+    }
+
+    /// Nach Fast-Travel / Sublevel-Streaming: alle gecachten UObject-Pointer (Animationen,
+    /// Blueprint-Klassen, laufender Animations-Cache) verwerfen, weil UE4 entladene Objekte
+    /// per GC freigibt und deren Speicheradressen neu vergibt.
+    pub fn on_fast_travel(&mut self) {
         self.clips = Arc::default();
         self.human_clips = false;
         self.human_clips_retry = None;
         self.clip_scans.clear();
-        self.bodies.clear();
-        // Classes de blueprint podem ter sido descarregadas.
         for name in self.classes.keys() {
             self.engine.evict_cached(name);
         }
         self.classes.clear();
+        calls::clear_playing_cache();
+        self.sent.clear();
     }
 
     /// Fim da sessão: destrói tudo agora.
@@ -543,6 +551,9 @@ impl Puppets {
             }
             return;
         }
+        if calls::in_fast_travel_window() {
+            return;
+        }
         if !self.registry.begin_spawn(key, now, &mut self.budget) {
             return;
         }
@@ -595,7 +606,13 @@ impl Puppets {
                 if found.is_none() {
                     warn!(asset, "animação não encontrada no jogo");
                 }
-                found.and_then(|a| Some(((ClipKey::Skeleton(calls::clip_skeleton(a)?), clip), a)))
+                found.and_then(|a| {
+                    let cached = CachedClip {
+                        ptr: a,
+                        name: calls::object_name(a)?,
+                    };
+                    Some(((ClipKey::Skeleton(calls::clip_skeleton(a)?), clip), cached))
+                })
             })
             .collect();
         info!(encontradas = found.len(), "animações dos bonecos");
@@ -608,13 +625,16 @@ impl Puppets {
     /// geteiltem `Biped_Skeleton` ihre eigenen Animationen (`Trl_*`) bekommen statt `Hu_BM_*`.
     fn scan_creature_clips(&mut self, key: PuppetKey, archetype: &str, actor: ObjectPtr, now: Instant) {
         let arch_key = ClipKey::Archetype(archetype.to_owned());
-        let complete = [Clip::Idle, Clip::Walk, Clip::Cast]
-            .iter()
-            .all(|c| self.clips.contains_key(&(arch_key.clone(), *c)));
+        let skeleton_opt = calls::skeleton_of(actor).filter(|sk| self.engine.is_live(*sk));
+        let complete = [Clip::Idle, Clip::Walk, Clip::Cast].iter().all(|c| {
+            self.clips
+                .get(&(arch_key.clone(), *c))
+                .is_some_and(|cc| calls::is_valid_clip(&self.engine, *cc, skeleton_opt))
+        });
         if complete {
             return;
         }
-        let Some(skeleton) = calls::skeleton_of(actor) else {
+        let Some(skeleton) = skeleton_opt else {
             static LOGGED_NO_SKEL: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
             if let PuppetKey::Entity(id) = key
                 && self
@@ -650,9 +670,11 @@ impl Puppets {
         if now < scan.next {
             return;
         }
-        let any_found = Clip::ALL
-            .iter()
-            .any(|c| self.clips.contains_key(&(arch_key.clone(), *c)));
+        let any_found = Clip::ALL.iter().any(|c| {
+            self.clips
+                .get(&(arch_key.clone(), *c))
+                .is_some_and(|cc| calls::is_valid_clip(&self.engine, *cc, Some(skeleton)))
+        });
         if any_found && scan.tries >= CLIP_SCANS.len() {
             return;
         }
@@ -680,7 +702,7 @@ impl Puppets {
         } else if arch_lower.contains("inferi") {
             Some("inf_")
         } else if arch_lower.contains("wolf") || arch_lower.contains("mongrel") {
-            Some("wol_")
+            Some("wlf_")
         } else {
             None
         };
@@ -752,8 +774,11 @@ impl Puppets {
             let sample: Vec<&str> = names.iter().take(20).map(String::as_str).collect();
             info!(archetype, skeleton = %sk_name, sample = ?sample, "Monster-Animationen gefunden aber nicht gematcht");
         }
-        Arc::make_mut(&mut self.clips)
-            .extend(chosen.into_iter().map(|(c, i)| ((arch_key.clone(), c), assets[i])));
+        Arc::make_mut(&mut self.clips).extend(chosen.into_iter().filter_map(|(c, i)| {
+            let ptr = assets[i];
+            let name = calls::object_name(ptr)?;
+            Some(((arch_key.clone(), c), CachedClip { ptr, name }))
+        }));
         self.sent.clear();
     }
 
@@ -763,7 +788,9 @@ impl Puppets {
     fn resolve_class(&mut self, name: &str, now: Instant) -> Option<ClassRef> {
         if let Some(cached) = self.classes.get(name) {
             match &cached.class {
-                Some(ClassRef::Loaded(c)) if !self.engine.is_live(*c) => {
+                Some(ClassRef::Loaded(c, saved_name))
+                    if !self.engine.is_live(*c) || calls::object_name(*c) != Some(*saved_name) =>
+                {
                     self.engine.evict_cached(name);
                 }
                 Some(class) => return Some(class.clone()),
@@ -771,12 +798,15 @@ impl Puppets {
                 None => {}
             }
         }
+        let loaded = |ptr: ObjectPtr| {
+            calls::object_name(ptr).map(|n| ClassRef::Loaded(ptr, n))
+        };
         let class = if name.contains(' ') {
-            self.engine.find_object(name).map(ClassRef::Loaded)
+            self.engine.find_object(name).and_then(loaded)
         } else {
             self.engine
                 .find_class_named(name)
-                .map(ClassRef::Loaded)
+                .and_then(loaded)
                 .or_else(|| self.engine.names.blueprint_path(name).map(ClassRef::Path))
         };
         info!(class = name, resultado = ?class, "classe de boneco procurada");
@@ -940,7 +970,8 @@ fn execute(
                 collision,
             } => {
                 let class = match class {
-                    ClassRef::Loaded(class) => Some(class).filter(|c| engine.is_live(*c)),
+                    ClassRef::Loaded(class, saved_name) => Some(class)
+                        .filter(|c| engine.is_live(*c) && calls::object_name(*c) == Some(saved_name)),
                     ClassRef::Path(path) => calls::load_class_now(engine, &path)
                         .inspect_err(|e| warn!(?key, path, "classe do boneco: {e:#}"))
                         .ok(),

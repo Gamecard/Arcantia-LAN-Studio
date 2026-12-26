@@ -953,7 +953,7 @@ impl GameBridge for UeBridge {
             .context("personagem local não está no mundo")?;
         let travel = self.travel_manager();
         let controller = self.player_controller();
-        self.on_game_thread("teleport_local", move |engine| {
+        let res = self.on_game_thread("teleport_local", move |engine| {
             place_now(engine, travel, actor, position, yaw)?;
             // A câmera olha para onde o servidor mandou (o yaw do ator sozinho não vira a
             // câmera: ela segue a rotação do controle).
@@ -963,7 +963,14 @@ impl GameBridge for UeBridge {
                 debug!("rotação do controle após o teleporte: {e:#}");
             }
             Ok(())
-        })
+        });
+        if res.is_ok() {
+            // Nach Fast-Travel / Sublevel-Streaming alle gecachten UObject-Pointer (Clips,
+            // Klassen, FX) leeren, damit keine durch GC recycelten Pointer übergeben werden.
+            self.puppets.on_fast_travel();
+            self.spell_fx.clear();
+        }
+        res
     }
 
     fn poll_local_casts(&mut self) -> Vec<LocalCast> {
