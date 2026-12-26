@@ -1,0 +1,269 @@
+# Configuração do servidor ARCANTIA.
+#
+# O servidor cria este arquivo (server.toml, ao lado do arcantia-server.exe) na primeira execução.
+# Caminhos relativos são relativos à pasta deste arquivo.
+#
+#   Pacote Windows: arcantia-host.exe (painel) ou iniciar-servidor-console.bat (sem interface)
+#   Pacote Linux:   ./iniciar-servidor.sh
+#   Código:         cargo run -p arcantia-server -- --config config/server.local.toml
+
+# Nome exibido na lista de servidores do launcher
+name = "Servidor ARCANTIA"
+
+# Mensagem exibida aos jogadores ao entrar
+motd = "Bem-vindo a Hogwarts!"
+
+# Jogo (QUIC sobre UDP): posição a cada tick, chat, entrar/sair.
+bind = "0.0.0.0:7777"
+
+# Portal de contas (TCP + TLS): cadastro e login. Ele atende na porta do jogo (TCP 7777), então só
+# é preciso abrir UMA porta no roteador: 7777, em TCP e UDP. E também nesta, que é a reserva para
+# quando outro programa já usa TCP 7777. Padrão: porta do jogo + 1 (7778).
+# accounts_port = 7778
+
+# Jogadores simultâneos (1 a 65535). É um mundo público único — não há salas nem lobby:
+# todos jogam juntos e cada um recebe só quem está por perto ([gameplay] view_distance).
+max_players = 1000
+
+# Snapshots por segundo (1–60). 20 é um bom equilíbrio entre suavidade e banda.
+tick_rate = 20
+
+# Cadastro de contas pelo launcher.
+registration_open = true
+# Exige um código de convite para criar conta. Remova/comente para cadastro livre.
+# invite_code = "alohomora"
+# Cadastro só por convite, mesmo sem código fixo: valem os convites de uso único gerados no
+# painel (aba Moderação) e, se houver, o invite_code acima.
+invite_only = false
+
+# Contas banidas (também é possível marcar accounts.banned = 1 no banco).
+banned_usernames = []
+
+# Assinatura do certificado TLS criado na primeira execução: "ecdsa-p256" (padrão) ou
+# "ml-dsa-65" (pós-quântica; certificado maior, ~5,5 KB). Um certificado existente nunca é trocado:
+# para mudar, apague data/tls — a impressão digital muda e os jogadores confirmam de novo.
+tls_signature = "ecdsa-p256"
+
+# Abre a porta no roteador automaticamente (UPnP, NAT-PMP ou PCP) e a mantém aberta. Se o roteador
+# não aceitar, o painel e o console dizem o que fazer (redirecionar a porta 7777, TCP e UDP, para o
+# IP desta máquina).
+upnp = true
+
+# Descobre o seu IP público perguntando a servidores STUN (Cloudflare e Google), como fazem os
+# programas de chamada de voz. Nada sobre o servidor ou os jogadores é enviado.
+discover_public_ip = true
+
+# Endereço para os jogadores, se não for o IP público: um domínio, ou um túnel (playit.gg,
+# Localtonet...) para quem não pode mexer no roteador ou está em CGNAT. O túnel precisa levar UDP e
+# TCP até a porta 7777 desta máquina. Formatos:
+#   "castelo.exemplo.com"                    porta padrão (7777)
+#   "tunel.exemplo.com:12345"                UDP e TCP na mesma porta
+#   "a.exemplo.com:12345/b.exemplo.com:678"  UDP (jogo) em um, TCP (contas) em outro
+# public_address = "castelo.exemplo.com"
+
+# Certificado TLS (data/tls), MySQL (data/mysql), credenciais e logs.
+# O fingerprint do certificado é exibido ao iniciar; o launcher o grava no primeiro acesso.
+data_dir = "data"
+
+# Criaturas, NPCs e pontos de spawn definidos em arquivos TOML (um ou mais por arquivo).
+# Veja content/README.md para todos os campos. Erros de definição impedem o servidor de iniciar.
+content_dir = "content"   # no repositório: config/content (exemplos)
+
+# Mapa do servidor: objetos, portas, baús, teleportes, viagem rápida, zonas, spawns e regras sobre
+# o que é nativo do jogo. O editor do painel (aba Mapa) grava mapa/mundo.toml; outros .toml da
+# pasta são camadas escritas à mão. Formato em docs/map.md. Erros impedem o servidor de iniciar.
+map_dir = "mapa"          # no repositório: config/mapa (exemplo)
+
+[gameplay]
+# Combate entre jogadores:
+#   "no_pvp"       = ninguém fere ninguém
+#   "pvp"          = duelos livres, sem recompensa
+#   "pvp_enforced" = combate livre e derrotar quem tem mais experiência que você rende a
+#                    diferença entre os dois
+pvp_mode = "no_pvp"
+
+# Curva de níveis. Cada nível tem a própria barra, de 0 até level_xp_base × nível²:
+#   nível 1 = 0 a 100 · nível 2 = 0 a 400 · nível 3 = 0 a 900 · ... · nível 10 = 0 a 10000
+# (1 a 1000000)
+level_xp_base = 100
+# Nível máximo do personagem.
+max_level = 40
+
+# Experiência por abate (só em pvp_enforced):
+#   1. soma-se toda a experiência de cada um (todos os níveis + a barra atual);
+#   2. se a vítima tiver mais (mesmo nível com mais experiência, ou nível maior), o matador ganha a
+#      diferença, multiplicada por [rates] exp; se tiver igual ou menos, não ganha nada.
+# Ex.: nível 5 derrota nível 10 = barras dos níveis 5 a 9 = 2500+3600+4900+6400+8100 = 25500.
+#
+# Limite de distância: quantos níveis ACIMA do matador a vítima pode estar para o abate render.
+# 5 = um nível 5 ganha ao derrotar até um nível 10; um nível 11 já não rende. 0 = sem limite.
+pvp_max_level_diff = 5
+
+# Distância (cm) até onde cada jogador vê os outros. 20000 = 200 m. Menor = menos banda.
+view_distance = 20000.0
+# Máximo de jogadores próximos enviados a cada um, por tick (os mais perto primeiro).
+max_visible_players = 64
+# Máximo de criaturas/NPCs (de content/) enviados a cada jogador (os mais perto primeiro).
+max_visible_entities = 64
+# Liga a IA das criaturas: hostis perseguem e atacam, neutras revidam. false = ficam paradas.
+simulate_creatures = true
+
+# O que já vem liberado no jogo para todos. No modo história estas travas só abrem com as missões;
+# num servidor não há missões, então quem libera é você. Vale o nome exato de uma trava do jogo
+# (Spell_<Feitiço>, FT_HW_GreatHall) ou um padrão: * vale qualquer trecho (FT_OL_* = toda a viagem
+# rápida do mapa aberto) e ! no início tira da lista o que casar (!*Test*). Os padrões usam a lista
+# de travas que o próprio jogo carrega; o mod do jogador a lê ao entrar.
+# Os feitiços de content/feiticos são liberados sozinhos no nível pedido por cada um.
+game_unlocks = [
+    # Mesmo padrao de DEFAULT_GAME_UNLOCKS: libera o sandbox e preserva as exclusoes.
+    # Feiticos de combate continuam sujeitos ao catalogo e ao nivel.
+    "*",
+    "!M_*",
+    "!Mission_*",
+    "!*Test*",
+    "!FT_OL_SNC_*",
+    "!FT_HW_Haven",
+    "Spell_AimMode",
+    "Spell_Lumos",
+    "Spell_Revelio",
+    "Spell_Reparo",
+    "Spell_Accio",
+    "Spell_Levioso",
+    "Spell_Wingardium",
+    "Spell_Disillusionment",
+    "Spell_Alohomora",
+    "Spell_Alohomora_L2",
+    "Spell_Alohomora_L3",
+    "BroomAvailable",
+]
+
+# Vida do personagem: base no nível 1 + um tanto por nível acima do 1.
+player_base_health = 500.0
+player_health_per_level = 25.0
+# Vida recuperada por segundo depois de alguns segundos fora de combate (0 = sem regeneração).
+player_regen_per_sec = 5.0
+
+# Segundos derrotado antes de poder reaparecer (0 a 3600).
+respawn_secs = 10
+# Segundos de proteção (sem receber dano) depois de reaparecer. Lançar um feitiço de dano encerra
+# a proteção antes da hora.
+respawn_protection_secs = 5
+# Onde o jogador reaparece, [x, y, z] em cm. Comentado = no mesmo lugar onde caiu.
+# O mapa (map_dir) vem antes: quem cai numa [[zone]] com `respawn` reaparece lá; senão, no
+# [[player_spawn]] com default = true. Este ponto só vale quando o mapa não define nenhum dos dois.
+# Ordem: respawn da zona → player_spawn padrão → respawn_point → onde caiu.
+# respawn_point = [0.0, 0.0, 0.0]
+
+# Ouro de cada personagem novo (usado nas lojas dos NPCs).
+starting_gold = 100
+
+[rates]
+# Multiplicadores do servidor. 1.0 = normal, 2.0 = dobro, 0.5 = metade.
+#
+# Experiência: multiplica TODO ganho (criaturas e abates em pvp_enforced). 0 a 1000; 0 = ninguém
+# ganha experiência.
+# Atenção: com exp acima de 1, dois jogadores combinados em pvp_enforced conseguem subir
+# derrotando um ao outro em sequência (cada um passa o outro a cada abate).
+exp = 1.0
+# Saque das criaturas: multiplica a chance de cada item e o ouro. 0 a 100; 0 = sem saque. Quando a
+# chance passa de 100%, o excedente vira sorteio extra (chance 0.8 com loot 2.0 = 160% = um sorteio
+# garantido e mais um com 60% de chance). O que passar do max_stack do item se perde.
+loot = 1.0
+# Spawn: velocidade com que criaturas derrotadas renascem. 2.0 = na metade do respawn_secs;
+# 0.5 = no dobro. 0.01 a 100. Acelerar nunca deixa a espera menor que 6 s (o corpo fica 5 s).
+# A quantidade de criaturas no mapa continua sendo a de content/spawns (count).
+spawn = 1.0
+
+[chat]
+# Chat global: todos os jogadores veem tudo. Cada mensagem vai para o banco (tabela chat_messages)
+# e para o log do servidor (data/logs).
+#
+# Quantas das últimas mensagens quem entra recebe (0 a 100; 0 = nenhuma).
+history_on_join = 50
+# Contra flood: cada jogador envia no máximo flood_max_messages (1 a 100) mensagens a cada
+# flood_window_secs (1 a 3600) segundos. O que passar disso não é enviado e o jogador é avisado.
+flood_max_messages = 5
+flood_window_secs = 10
+# Dias que as mensagens ficam guardadas no banco (0 = para sempre). Os arquivos de data/logs não são
+# apagados pelo servidor: se definir um prazo aqui, limpe também os logs antigos.
+retention_days = 0
+
+[mods]
+# Mods do servidor: scripts em JavaScript que reagem ao jogo e criam comandos (docs/mods.md). Cada um
+# roda isolado, sem acesso a disco, rede ou outros programas, e só faz o que tiver permissão.
+# Para instalar, copie a pasta do mod para dentro de "dir" (exemplos em modelos/mods).
+enabled = true
+dir = "mods"   # no repositório: config/mods (exemplos)
+# Mods desligados, pelo nome da pasta. A aba Mods do painel edita esta lista.
+disabled = []
+# Lê também recursos no formato package.json com bloco "mafiahub" (só os scripts de servidor, e só a
+# parte mais usada da API). Desligado por padrão: verificar se a licença de cada recurso permite o
+# uso aqui é responsabilidade sua.
+compat = false
+# Tempo máximo de um mod por evento, em milissegundos (5 a 1000), e memória de cada um, em MB
+# (8 a 1024). Quem passa do limite é interrompido.
+time_limit_ms = 50
+memory_mb = 32
+# Eventos seguidos com erro até o mod ser suspenso (1 a 1000).
+max_errors = 10
+# Mensagens que começam assim são comandos: não aparecem no chat (1 a 3 símbolos).
+command_prefix = "/"
+# Contas que podem usar os comandos de administrador dos mods.
+admins = []
+
+[mods.permissions]
+# Teto de permissões de um mod: "chat", "chat.filter", "commands", "world", "items", "npcs",
+# "players.kick", "storage", "map". Sem uma linha aqui, um mod da ARCANTIA tem as que declara no
+# mod.toml dele e um recurso compatível não tem nenhuma.
+# boas-vindas = ["chat", "commands"]
+
+[world]
+# Duração de um dia do jogo em minutos reais (1 a 10080). 0 = relógio parado em start_hour.
+day_length_minutes = 48.0
+# Hora do dia ao ligar o servidor (0 a 24; 9.5 = 9h30).
+start_hour = 9.0
+# Sorteia o clima de tempos em tempos, usando os pesos abaixo. false = clima fixo (start_weather).
+dynamic_weather = true
+# Minutos entre os sorteios de clima.
+weather_change_minutes = 20
+# Clima ao ligar: "clear" (céu limpo), "cloudy" (nublado), "rain" (chuva), "storm" (tempestade),
+# "fog" (neblina) ou "snow" (neve).
+start_weather = "clear"
+
+[world.weather_weights]
+# Chance relativa de cada clima no sorteio (0 = nunca). Ex.: clear = 50 e rain = 25 => céu limpo
+# sai duas vezes mais que chuva.
+clear = 50
+cloudy = 25
+rain = 15
+storm = 5
+fog = 5
+snow = 0
+
+[persistence]
+# Save automático do estado de todos os jogadores online, em segundos (60 a 86400).
+# 3600 = de 1 em 1 hora.
+autosave_interval_secs = 3600
+# Salva a primeira posição válida assim que o jogador entra no mundo.
+save_on_login = true
+# Salva quando o jogador sai, cai ou é expulso.
+save_on_logout = true
+# Salva todos ao desligar o servidor (Ctrl+C, fechar a janela, desligar o PC).
+save_on_shutdown = true
+# Dias de histórico de saves guardados no banco (tabela save_log) para restauração.
+history_retention_days = 30
+
+[database]
+# "managed"  = o servidor inicia o próprio MySQL (pasta mysql/ ao lado do executável). Padrão.
+# "external" = usa um MySQL existente (informe url).
+# "memory"   = sem banco; contas somem ao reiniciar (somente testes).
+mode = "managed"
+
+# Modo external:
+# url = "mysql://arcantia:senha@127.0.0.1:3306/arcantia"
+
+# Modo managed: pasta do MySQL (com bin/mysqld). Vazio = procurar automaticamente.
+# mysql_dir = "mysql"
+
+# Modo managed: porta local (somente 127.0.0.1, nunca exposta). Se ocupada, usa a próxima livre.
+port = 3307

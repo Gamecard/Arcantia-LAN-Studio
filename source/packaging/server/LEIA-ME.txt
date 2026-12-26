@@ -1,0 +1,111 @@
+ARCANTIA — SERVIDOR (versão @VERSION@)
+==================================
+
+Um mundo público único: todos os jogadores entram no mesmo mundo (até 1000 por
+padrão, ou o limite que você definir). Não há salas nem lobby.
+
+COMO INICIAR
+  Opção 1 (recomendada): abra arcantia-host.exe -> botão "Iniciar servidor".
+    O painel mostra o endereço para compartilhar, jogadores online, saves,
+    regras de PvP e permite editar as configurações.
+  Opção 2 (sem interface): iniciar-servidor-console.bat
+
+  Na primeira execução o servidor cria sozinho:
+    data\mysql\           banco MySQL (o servidor sobe e desliga o MySQL sozinho)
+    data\mysql\credentials.toml  senhas do banco gerenciado
+    data\keys\master.key  chave que cifra os dados sensíveis do banco
+    data\tls\             certificado (o "código" que os jogadores confirmam)
+    data\logs\            registros
+
+  FAÇA BACKUP da pasta data\ inteira. Sem data\keys\master.key e sem as
+  credenciais do banco, as contas não podem ser recuperadas.
+
+CONFIGURAÇÃO (server.toml)
+  Nome, mensagem do dia, número de vagas, cadastro aberto/por convite,
+  modo de combate, saves e mundo. O arquivo é comentado linha a linha.
+  Também dá para editar pela aba "Configurações" do arcantia-host.exe.
+
+  Modo de combate ([gameplay] pvp_mode):
+    no_pvp        Sem PvP: jogadores não se atacam.
+    pvp           PvP: duelos livres, sem recompensa.
+    pvp_enforced  PvP Enforced: derrotar quem tem mais experiência que você
+                  rende a diferença entre os dois. pvp_max_level_diff limita
+                  quantos níveis acima a vítima pode estar (padrão 5; 0 = sem
+                  limite).
+
+  Rates ([rates]): exp, loot e spawn. 1.0 = normal, 2.0 = dobro.
+
+  Chat global ([chat]): todos veem tudo. As mensagens ficam no banco, no log
+    (data\logs) e na aba Chat do painel.
+
+  Saves ([persistence]): ao entrar, ao sair, ao desligar e a cada
+  autosave_interval_secs (padrão 3600 = 1 hora).
+
+CONTEÚDO (pasta content\)
+  Criaturas (inclusive personalizadas), NPCs e pontos de surgimento em
+  arquivos .toml. Veja content\README.md e os exemplos. O servidor valida
+  tudo ao iniciar e mostra o erro com o arquivo e o campo.
+
+MAPA (pasta mapa\)
+  O que o servidor coloca no mundo: portas (com chave ou nível), baús com
+  saque, teleportes, pontos de viagem rápida, zonas (área segura, PvP,
+  renascimento), criaturas/NPCs do mapa e onde personagens novos começam.
+  O editor do painel (aba Mapa) grava mapa\mundo.toml; os outros .toml da
+  pasta são camadas escritas à mão. Veja mapa\README.md e o exemplo. O
+  servidor valida tudo ao iniciar, como o conteúdo.
+
+MODS (pasta mods\)
+  Scripts em JavaScript que criam comandos e reagem ao jogo. Copie a pasta do
+  mod para mods\ (crie-a se não existir) e reinicie o servidor. Exemplos em
+  modelos\mods; opções e permissões em [mods], no server.toml.
+  A aba Mods do painel mostra o estado de cada um, liga, desliga e recarrega.
+  Instale só mods em que você confia e cuja licença permita o uso.
+
+REDE
+  Basta uma porta: 7777, em UDP (jogo) e TCP (contas: cadastro e login).
+  O painel mostra o endereço para divulgar, se ele foi testado e, quando falta
+  algo, o passo a passo com os números da sua rede. Resumo:
+
+  1. Firewall do Windows: rode liberar-firewall.bat uma vez.
+
+  2. Roteador. O servidor tenta abrir a porta sozinho (UPnP, NAT-PMP e PCP).
+     Se o painel disser que falta abrir:
+       a) entre na página do roteador (o painel tem um botão) e ligue o UPnP; ou
+       b) crie um redirecionamento de portas (port forwarding, servidor virtual
+          ou NAT): porta 7777, TCP e UDP, para o IP deste PC na rede local.
+          Reserve esse IP para o PC no DHCP do roteador.
+
+  3. Há DOIS roteadores (modem da operadora + o seu, ou um roteador usado como
+     switch): ponha o da operadora em modo bridge, ou redirecione nos dois. Um
+     switch simples não atrapalha.
+
+  4. CGNAT (a operadora divide um IP entre clientes): nenhuma configuração do
+     seu roteador resolve. Peça um IP público à operadora ou use o item 5.
+
+  5. Sem mexer no roteador:
+       - VPN de jogos (Tailscale, ZeroTier, Radmin VPN): você e seus amigos
+         entram na mesma rede e usam o endereço que aparece no painel; ou
+       - túnel (playit.gg, Localtonet e outros): crie um túnel UDP e um TCP
+         para a porta 7777 deste PC e informe o endereço em public_address
+         (Configurações > Endereço público). Se forem dois endereços, use
+         endereco-udp:porta/endereco-tcp:porta.
+
+  Na mesma casa, use o endereço "Na mesma rede" do painel: muitos roteadores não
+  deixam usar o endereço público de dentro.
+
+  Para descobrir o seu IP público o servidor pergunta a servidores STUN
+  (Cloudflare e Google); nada sobre o servidor ou os jogadores é enviado. Para
+  desligar: discover_public_ip = false.
+
+ATUALIZAR
+  Substitua os executáveis e a pasta mysql\ pelos da nova versão.
+  Mantenha data\, mods\, server.toml, content\ e mapa\.
+  A pasta modelos\ traz o server.toml, o conteúdo, o mapa e os mods de exemplo da
+  versão nova.
+
+LICENÇAS
+  MySQL Community Server: GPLv2 (mysql\LICENSE).
+  ARCANTIA: MIT ou Apache-2.0, à sua escolha (LICENSE-MIT, LICENSE-APACHE).
+  Termos de uso: TERMOS-DE-USO.md. Aviso legal: AVISO-LEGAL.md.
+  O ARCANTIA não é o jogo e não tem afiliação com a Warner Bros. Games; requer uma
+  cópia legítima do Hogwarts Legacy.

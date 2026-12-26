@@ -1,0 +1,29 @@
+ARCANTIA - Windows-Launcher fuer LAN (Hogwarts Legacy Multiplayer)
+==================================================================
+
+1. Entpacke ALLE 4 Dateien dieses ZIP-Archivs zusammen in einen eigenen Ordner
+   (z. B. C:\Arcantia). Wichtig:
+   - Arcantia-Launcher.exe
+   - WebView2Loader.dll
+   - arcantia_mod.dll
+   - LIESMICH.txt
+   muessen im SELBEN Ordner liegen!
+
+2. Starte Arcantia-Launcher.exe per Doppelklick.
+   (Falls Windows SmartScreen warnt: "Weitere Informationen" -> "Trotzdem ausfuehren".)
+
+3. Trage im Tab "Server" ("+ Server hinzufuegen") die LAN-Adresse eures
+   Host-PCs ein (z. B. 192.168.x.x:7777 - wird im Launcher des Hosts angezeigt)
+   und bestaetige beim ersten Verbinden einmalig den TLS-Fingerprint.
+
+4. Account erstellen (frei waehlbarer Benutzername & Passwort - alles bleibt
+   lokal auf eurem eigenen LAN-Server!).
+
+5. Haus + Zauberer/Hexe waehlen -> auf "SPIELEN" klicken!
+   Hogwarts Legacy startet automatisch und verbindet sich direkt mit eurem
+   LAN-Server.
+
+Hinweis:
+- Sprache (DE, EN, FR, ES, PT, IT) laesst sich oben rechts im Launcher wechseln.
+- Im Spiel oeffnet [Enter] den Chat; tippe "/" (und [Tab]) fuer alle Koop- und
+  Story-Befehle (/story, /story sammeln, /zusammen, /geben, /duell).

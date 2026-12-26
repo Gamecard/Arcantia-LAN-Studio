@@ -1,0 +1,135 @@
+ARCANTIA — SERVIDOR PARA LINUX (versão @VERSION@)
+==============================================
+
+Um mundo público único: todos os jogadores entram no mesmo mundo (até 1000 por
+padrão, ou o limite que você definir). Não há salas nem lobby.
+
+Este pacote é só o servidor em modo console (arcantia-server). O painel gráfico
+(arcantia-host) existe apenas para Windows; no Linux, configure pelo server.toml.
+
+REQUISITOS
+  - Linux x86_64 com glibc 2.35 ou mais nova (Ubuntu 22.04+, Debian 12+,
+    Fedora 36+, RHEL/Rocky/Alma 9+).
+  - Para o MySQL gerenciado (pasta mysql/): bibliotecas libaio e libnuma.
+      Debian/Ubuntu:  sudo apt install libaio1 libnuma1
+      Ubuntu 24.04+:  sudo apt install libaio1t64 libnuma1
+                      e, se o MySQL reclamar de "libaio.so.1":
+                      sudo ln -s /usr/lib/x86_64-linux-gnu/libaio.so.1t64 \
+                                 /usr/lib/x86_64-linux-gnu/libaio.so.1
+      Fedora/RHEL:    sudo dnf install libaio numactl-libs
+  - libstdc++ (já vem em praticamente toda distro).
+  - NÃO rode como root: o MySQL gerenciado se recusa a iniciar como root.
+    Crie um usuário próprio (veja "COMO SERVIÇO" abaixo).
+
+COMO INICIAR
+  tar -xzf arcantia-server-@VERSION@-linux-x86_64.tar.gz
+  cd arcantia-server-@VERSION@-linux-x86_64
+  ./iniciar-servidor.sh
+
+  Encerrar: Ctrl+C (ou SIGTERM). O servidor salva todos os jogadores e desliga
+  o MySQL antes de sair.
+
+  Na primeira execução o servidor cria sozinho:
+    data/mysql/           banco MySQL (o servidor sobe e desliga o MySQL sozinho)
+    data/mysql/credentials.toml  senhas do banco gerenciado
+    data/keys/master.key  chave que cifra os dados sensíveis do banco
+    data/tls/             certificado (o "código" que os jogadores confirmam)
+    data/logs/            registros
+
+  A criação do banco leva de 5 s a 1 min, conforme o disco. Avisos do MySQL
+  sobre "NUMA memory policy" em contêineres/VPS são normais.
+
+  Se o servidor for morto à força (kill -9, queda de energia) e o MySQL ficar
+  rodando sozinho, a próxima partida falha com "Unable to lock ./ibdata1".
+  Encerre o que sobrou e inicie de novo:  pkill -u "$(id -un)" -x mysqld
+
+  FAÇA BACKUP da pasta data/ inteira. Sem data/keys/master.key e sem as
+  credenciais do banco, as contas não podem ser recuperadas.
+
+COMO SERVIÇO (systemd)
+  O arquivo arcantia-server.service é um modelo comentado. Resumo:
+    sudo useradd -r -m -d /opt/arcantia-server -s /usr/sbin/nologin arcantia
+    sudo tar -xzf arcantia-server-@VERSION@-linux-x86_64.tar.gz -C /opt/arcantia-server --strip-components=1
+    sudo chown -R arcantia: /opt/arcantia-server
+    sudo cp /opt/arcantia-server/arcantia-server.service /etc/systemd/system/
+    sudo systemctl daemon-reload && sudo systemctl enable --now arcantia-server
+    journalctl -u arcantia-server -f
+
+SEM O MYSQL DO PACOTE (MySQL/MariaDB já instalado)
+  No server.toml, seção [database]:
+    mode = "external"
+    url  = "mysql://arcantia:SENHA@127.0.0.1:3306/arcantia"
+  Crie antes o banco e o usuário:
+    CREATE DATABASE arcantia CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+    CREATE USER 'arcantia'@'127.0.0.1' IDENTIFIED BY 'SENHA';
+    GRANT ALL PRIVILEGES ON arcantia.* TO 'arcantia'@'127.0.0.1';
+  As tabelas são criadas pelo servidor ao iniciar. A pasta mysql/ pode ser apagada.
+  Recomendado: MySQL 8.4 LTS (é a versão testada).
+
+CONFIGURAÇÃO (server.toml)
+  Nome, mensagem do dia, número de vagas, cadastro aberto/por convite,
+  modo de combate, saves e mundo. O arquivo é comentado linha a linha.
+
+  Modo de combate ([gameplay] pvp_mode):
+    no_pvp        Sem PvP: jogadores não se atacam.
+    pvp           PvP: duelos livres, sem recompensa.
+    pvp_enforced  PvP Enforced: derrotar quem tem mais experiência que você
+                  rende a diferença entre os dois. pvp_max_level_diff limita
+                  quantos níveis acima a vítima pode estar (padrão 5; 0 = sem
+                  limite).
+
+  Rates ([rates]): exp, loot e spawn. 1.0 = normal, 2.0 = dobro.
+
+  Chat global ([chat]): todos veem tudo. As mensagens ficam no banco
+    (tabela chat_messages) e no log (data/logs).
+
+CONTEÚDO (pasta content/)
+  Criaturas (inclusive personalizadas), NPCs e pontos de surgimento em
+  arquivos .toml. Veja content/README.md e os exemplos. O servidor valida
+  tudo ao iniciar e mostra o erro com o arquivo e o campo.
+
+MAPA (pasta mapa/)
+  O que o servidor coloca no mundo: portas (com chave ou nível), baús com
+  saque, teleportes, pontos de viagem rápida, zonas (área segura, PvP,
+  renascimento), criaturas/NPCs do mapa e onde personagens novos começam.
+  O editor do painel (aba Mapa) grava mapa/mundo.toml; os outros .toml da
+  pasta são camadas escritas à mão. Veja mapa/README.md e o exemplo. O
+  servidor valida tudo ao iniciar, como o conteúdo.
+
+MODS (pasta mods/)
+  Scripts em JavaScript que criam comandos e reagem ao jogo. Copie a pasta do
+  mod para mods/ (crie-a se não existir) e reinicie o servidor. Exemplos em
+  modelos/mods; opções e permissões em [mods], no server.toml.
+  Para desligar um: disabled = ["nome-da-pasta"] em [mods], no server.toml.
+  Instale só mods em que você confia e cuja licença permita o uso.
+
+REDE
+  Basta uma porta: 7777, em UDP (jogo) e TCP (contas: cadastro e login).
+  Ao iniciar, o servidor mostra o endereço para divulgar, se ele foi testado e
+  o que falta fazer (também fica em data/logs).
+  - Firewall:
+      ufw:       sudo ufw allow 7777
+      firewalld: sudo firewall-cmd --permanent --add-port=7777/udp \
+                   --add-port=7777/tcp && sudo firewall-cmd --reload
+  - VPS/nuvem: libere a porta 7777 (UDP e TCP) no painel do provedor (grupo de
+    segurança). UPnP não se aplica: pode usar upnp = false.
+  - Em casa, atrás de roteador: o servidor tenta abrir a porta sozinho (UPnP,
+    NAT-PMP e PCP). Se falhar, ligue o UPnP no roteador ou redirecione a porta
+    7777 (TCP e UDP) para esta máquina. Com dois roteadores, nos dois.
+  - CGNAT ou sem acesso ao roteador: VPN de jogos (Tailscale, ZeroTier) ou um
+    túnel com UDP e TCP, com o endereço dele em public_address.
+  - O IP público é descoberto por STUN (Cloudflare e Google), sem enviar nada
+    sobre o servidor. Para desligar: discover_public_ip = false.
+
+ATUALIZAR
+  Substitua arcantia-server e a pasta mysql/ pelos da nova versão.
+  Mantenha data/, mods/, server.toml, content/ e mapa/.
+  A pasta modelos/ traz o server.toml, o conteúdo, o mapa e os mods de exemplo da
+  versão nova.
+
+LICENÇAS
+  MySQL Community Server: GPLv2 (mysql/LICENSE).
+  ARCANTIA: MIT ou Apache-2.0, à sua escolha (LICENSE-MIT, LICENSE-APACHE).
+  Termos de uso: TERMOS-DE-USO.md. Aviso legal: AVISO-LEGAL.md.
+  O ARCANTIA não é o jogo e não tem afiliação com a Warner Bros. Games; requer uma
+  cópia legítima do Hogwarts Legacy.

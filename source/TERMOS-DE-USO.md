@@ -1,0 +1,186 @@
+# Termos de uso do Arcantia
+
+[English](TERMS-OF-USE.md) · [Aviso legal](AVISO-LEGAL.md)
+
+**Versão 1.1, de 18/12/2026.**
+
+Estes termos explicam o que é o Arcantia, o que ele faz e não faz, e as
+responsabilidades de quem o usa, hospeda um servidor ou cria algo a partir dele. Leia estas orientações antes de utilizar o projeto. Os direitos sobre o código são regidos pela licença escolhida.
+
+O código é licenciado sob a [Licença MIT](LICENSE-MIT) **ou** a [Licença Apache 2.0](LICENSE-APACHE), à sua
+escolha. Estes termos não retiram nenhum direito que essas licenças concedem sobre o código. Eles descrevem o
+projeto, deixam claro o que ele não é e lembram obrigações que já existem por lei e pelos termos do jogo, que
+valem com ou sem estes termos. Em caso de conflito sobre direitos de uso, cópia, modificação ou distribuição do
+código, prevalece a licença escolhida.
+
+## 1. O que é o Arcantia
+
+1.1. O Arcantia é um **mod** e um conjunto de ferramentas que criam e gerenciam servidores multiplayer sobre o jogo
+Hogwarts Legacy. São quatro peças:
+
+- **servidor dedicado** (`arcantia-server`): o mundo compartilhado, as contas, os personagens, as regras, o
+  combate, o conteúdo e os mods do servidor;
+- **painel do servidor** (`arcantia-host`): a interface gráfica com que o dono do servidor o inicia, configura,
+  modera e acompanha;
+- **launcher** (`arcantia-launcher`): o programa do jogador para criar a conta e o personagem, abrir o jogo pela
+  loja e ativar o mod;
+- **mod do cliente** (`arcantia_mod.dll`): o componente carregado dentro do jogo que o jogador já tem instalado,
+  para que esse jogo se conecte ao servidor escolhido.
+
+1.2. Juntas, essas peças formam o ecossistema de gerenciamento do servidor, construído **sobre a estrutura do
+cliente do jogo**. O Arcantia foi projetado e desenvolvido para **interagir com o jogo oficial que o usuário possui**.
+
+1.3. O Arcantia **não é** o jogo nem o cliente do jogo:
+
+- não contém, não inclui e não distribui o Hogwarts Legacy, os seus executáveis, arquivos `.pak`, modelos,
+  texturas, áudio, textos ou qualquer outro arquivo ou conteúdo do jogo;
+- **não fornece o jogo**: roda sobre o jogo que o usuário já tem instalado no computador dele, e não fornece,
+  não vende nem distribui o jogo.
+
+## 2. Gratuito e de código aberto
+
+2.1. O Arcantia é **totalmente gratuito** e de **código aberto**, sob a Licença MIT ou a Licença Apache 2.0, à escolha
+de quem usa.
+
+2.2. Respeitando a licença escolhida, qualquer pessoa pode:
+
+- baixar, usar, estudar e compilar o código;
+- fazer **fork**, modificar e redistribuir, com ou sem alterações;
+- **construir em cima** do projeto: servidores privados ou públicos, mods de servidor, conteúdo próprio,
+  ferramentas e projetos derivados.
+
+2.3. **Propósito.** O Arcantia existe para apoiar a comunidade. A ideia é dar ferramentas para que cada pessoa
+possa hospedar e desenvolver os seus próprios servidores, privados ou públicos, e jogar com os amigos,
+transformando o Hogwarts Legacy em um jogo multiplayer profundo, com bastante customização e personalização
+estrutural. Dentro do projeto, cada um tem liberdade para desenvolver qualquer ideia para jogar com os amigos,
+respeitando a legislação e os direitos de terceiros.
+
+2.4. Os mantenedores não vendem o Arcantia, não cobram por ele e não oferecem versões pagas. Quem redistribuir ou
+modificar o projeto responde pelo que fizer, conforme a licença escolhida e a lei.
+
+2.5. **Componentes de terceiros.** O Arcantia usa bibliotecas de código aberto de terceiros, cada uma com a sua
+própria licença. O pacote do servidor para Windows e Linux pode incluir o MySQL Community Server, distribuído sob
+a licença dele (GPLv2), que acompanha o pacote na pasta `mysql`. Essas licenças continuam valendo para esses
+componentes.
+
+## 3. Sem afiliação
+
+3.1. O Arcantia é um projeto independente, feito por fãs. **Não é afiliado, endossado, patrocinado nem aprovado**
+pela Warner Bros. Games, pela Avalanche Software, pela Wizarding World, por J.K. Rowling, pela Epic Games, pela
+Valve (Steam), pela Epic Games Store nem por qualquer outra loja ou plataforma.
+
+3.2. Hogwarts Legacy, Wizarding World, Harry Potter, Unreal Engine, Steam, Epic Games Store e demais nomes e
+marcas citados pertencem aos seus respectivos titulares. Eles aparecem aqui **apenas para identificar** o jogo
+e as plataformas com que o Arcantia interage (uso nominativo). Essa citação não indica parceria nem autorização.
+
+## 4. O jogo e o seu uso
+
+4.1. O mod do cliente roda sobre o Hogwarts Legacy que você já tem instalado no seu computador. O Arcantia não
+fornece o jogo.
+
+4.2. Você é responsável pelo uso que faz do Arcantia, por cumprir as leis do lugar onde vive e por respeitar as
+regras do servidor em que entrar.
+
+## 5. Uso responsável e privacidade
+
+5.1. O Arcantia não foi desenvolvido para as finalidades abaixo. Os mantenedores não autorizam violações de direitos de terceiros ou da legislação aplicável:
+
+- **contornar DRM**, verificação de licença ou qualquer outra proteção técnica do jogo ou das lojas;
+- **pirataria**: distribuir o jogo, os seus arquivos ou assets, ou liberar conteúdo pago (DLCs, edições
+  especiais, itens de loja) para quem não o comprou;
+- **afetar os serviços online do jogo ou as lojas**, nem interferir neles;
+- **trapacear contra terceiros** em serviços, modos ou recursos oficiais do jogo;
+- **tratar dados de jogadores sem base legal válida**, transparência ou finalidade legítima.
+
+5.2. **Sem telemetria.** O Arcantia não tem telemetria nem envia dados para os mantenedores. Na distribuição oficial, o projeto foi concebido para encaminhar os dados de jogo ao servidor escolhido pelo jogador, sem telemetria destinada aos mantenedores. Serviços externos, configurações e modificações podem alterar esse comportamento. As métricas do painel ficam
+só na máquina do dono do servidor. Para descobrir o próprio IP público, o servidor pode fazer uma consulta STUN
+vazia a servidores públicos (Cloudflare e Google), que veem apenas o endereço de origem. Nada sobre o servidor
+ou os jogadores é enviado, e o dono pode desligar a consulta em `server.toml` (`discover_public_ip = false`).
+
+5.3. O Arcantia não modifica os arquivos do jogo instalados no disco. O mod é carregado na memória do processo do
+jogo enquanto ele roda e, por padrão, bloqueia o save local durante a sessão multiplayer, para não misturar o
+progresso do servidor com o do modo história.
+
+## 6. Servidores de terceiros
+
+6.1. Qualquer pessoa pode hospedar um servidor Arcantia. **Quem hospeda é responsável pela sua operação**, inclusive:
+
+- as regras, a moderação e o comportamento exigido dos jogadores;
+- o conteúdo, os mods de servidor e as configurações que instalar ou criar;
+- os **dados dos jogadores** que o servidor guarda (contas, personagens, progresso, mensagens de chat e
+  endereços IP), a segurança desses dados e as cópias de segurança;
+- o cumprimento das leis aplicáveis, como a **Lei Geral de Proteção de Dados (LGPD, Lei nº 13.709/2018)** e,
+  conforme o público, outras leis de proteção de dados e de proteção a menores.
+
+6.2. Os mantenedores do Arcantia **não operam servidores de terceiros**, não têm acesso administrativo a eles por padrão e não
+respondem por eles, pelo que acontece neles nem pelas decisões dos seus donos.
+
+6.3. Ao entrar em um servidor, o jogador confia nele os dados da conta e do personagem. Entre só em servidores que
+conhece e em que confia, e não repita em servidores Arcantia a senha que usa em outros lugares.
+
+## 7. Riscos
+
+7.1. O Arcantia é um **mod não oficial**. O mod do cliente é injetado no processo do jogo e interage com a memória
+dele. Isso pode causar, entre outros problemas:
+
+- travamentos, fechamento inesperado ou mau funcionamento do jogo;
+- perda de progresso ou de saves;
+- incompatibilidade depois de **atualizações do jogo**, que podem impedir o mod de funcionar até ser ajustado.
+
+7.2. Faça **cópia de segurança dos seus saves** antes de usar o mod (no Windows, em geral na pasta
+`%LOCALAPPDATA%\Phoenix\Saved`). Donos de servidor devem fazer cópia de segurança da pasta `data` do servidor.
+
+7.3. **Use por sua conta e risco.**
+
+## 8. Isenção de garantias e limitação de responsabilidade
+
+8.1. O Arcantia é fornecido **"no estado em que se encontra"** ("as is"), **sem garantias de qualquer tipo**,
+expressas ou implícitas, inclusive de comercialização, adequação a um fim específico, funcionamento
+ininterrupto ou sem erros, compatibilidade com versões do jogo e não violação de direitos.
+
+8.2. Na máxima extensão permitida pela lei, os mantenedores e os contribuidores **não respondem por danos** de
+qualquer natureza, diretos ou indiretos, decorrentes do uso ou da impossibilidade de uso do Arcantia, inclusive
+perda de dados ou de progresso, falhas do computador, suspensão de contas em serviços de terceiros, ou atos de
+donos de servidores e de outros jogadores.
+
+8.3. Esta seção resume, sem substituir, as cláusulas de isenção e limitação das licenças: a Licença MIT e as
+seções 7 e 8 da Licença Apache 2.0. Nada aqui afasta direitos que a lei garanta de forma irrenunciável.
+
+## 9. Contribuições
+
+9.1. Salvo declaração expressa em contrário, toda contribuição enviada intencionalmente para inclusão no Arcantia é
+licenciada sob as **mesmas duas licenças** (MIT ou Apache 2.0, à escolha de quem usa), sem termos ou condições
+adicionais, como é costume nos projetos Rust com licença dupla. Na Licença Apache 2.0, isso corresponde à
+seção 5.
+
+9.2. Ao contribuir, você declara que tem o direito de licenciar o que enviou nesses termos e que a contribuição
+não contém arquivos ou conteúdo do jogo, nem código, textos ou recursos de terceiros cuja licença não o permita.
+
+## 10. Conteúdo e artes
+
+10.1. As artes do repositório (interfaces e ícones em `assets/`) são **próprias**, geradas especialmente para o
+projeto. Elas não usam nomes, brasões, logotipos nem outros elementos oficiais da franquia.
+
+10.2. Em projetos e materiais derivados (forks, servidores, divulgação), **não use nomes, brasões ou logotipos
+oficiais** da franquia ou do jogo de modo que sugira que o seu projeto é oficial ou autorizado. Citar o nome do
+jogo apenas para dizer com o que o projeto funciona continua permitido (seção 3.2).
+
+10.3. Conteúdo, configurações e mods de servidor criados por donos de servidores pertencem aos seus autores, que
+respondem por eles e pelas licenças do que usarem.
+
+## 11. Alterações destes termos
+
+11.1. Estes termos podem mudar. Cada versão traz número e data no topo e fica registrada no histórico do
+repositório. A versão que vale para uma cópia do Arcantia é a que acompanha essa cópia ou, para o código mais
+recente, a que está publicada no repositório.
+
+11.2. Se uma cláusula destes termos for considerada inválida, as demais continuam valendo.
+
+**Versão atual:** 1.1, de 18/12/2026.
+
+## 12. Contato
+
+O contato com os mantenedores é feito **pelo repositório público do projeto**. Não há e-mail de contato. Não
+envie dados pessoais, senhas ou dados de jogadores ao entrar em contato.
+
+Em caso de divergência entre as traduções destes termos, prevalece a versão em português, sem prejuízo da legislação aplicável e das licenças de software.

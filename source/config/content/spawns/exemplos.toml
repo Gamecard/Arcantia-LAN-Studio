@@ -1,0 +1,30 @@
+# Pontos de spawn de exemplo, em lugares reais do mapa. Coordenadas em cm, no sistema do jogo.
+# Dica: entre no servidor, vá até o lugar e veja a sua posição no painel (aba Jogadores). Lá ela
+# aparece em metros: multiplique por 100.
+
+[[spawn]]
+id = "trolls_da_ponte"
+entity = "troll_da_montanha"
+position = [386500.0, -524500.0, -81900.0]   # arredores de Hogsmeade
+yaw = 90.0
+count = 1
+
+[[spawn]]
+id = "ninho_de_aranhas"
+entity = "aranha_sombria"
+position = [388500.0, -518500.0, -81900.0]   # arredores de Hogsmeade
+count = 5
+radius = 800.0
+respawn_secs = 240
+
+[[spawn]]
+id = "loja_de_pocoes"
+entity = "vendedor_de_pocoes"
+position = [385297.0, -521734.0, -81896.0]   # Hogsmeade
+yaw = 180.0
+
+[[spawn]]
+id = "guarda_ponte"
+entity = "guarda_da_ponte"
+position = [386300.0, -523900.0, -81900.0]
+enabled = false   # desativado: exemplo de como desligar um spawn sem apagar

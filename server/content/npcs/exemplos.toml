@@ -1,0 +1,26 @@
+# NPCs de exemplo. Referência de todos os campos: config/content/README.md
+# archetype: "Classe:Personagem". O personagem é a identificação usada pelo próprio jogo; sem ele, a pessoa
+# aparece com um corpo genérico. Exemplos conferidos no jogo: LeonaPeck, AugustusHill, ThaddeusTravers.
+
+[[npc]]
+id = "vendedor_de_pocoes"
+name = "Meister-Alchemistin Ilda"
+archetype = "BP_Student_C:LeonaPeck"
+role = "merchant"
+dialogue = [
+  "Willkommen! Frische Zaubertränke, direkt aus dem Kessel.",
+  "Nimm dich bei Einbruch der Dunkelheit vor den Waldspinnen in Acht.",
+]
+shop = [
+  { item = "pocao_wiggenweld", price = 120 },
+  { item = "pocao_edurus", price = 200, stock = 10 },
+]
+
+[[npc]]
+id = "guarda_da_ponte"
+name = "Brückenwächter"
+archetype = "BP_Student_C:AugustusHill"
+role = "guard"
+attitude = "neutral"
+invulnerable = false
+dialogue = ["Niemand passiert ohne einen guten Grund."]

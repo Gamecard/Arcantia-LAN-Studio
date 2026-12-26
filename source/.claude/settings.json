@@ -1,0 +1,96 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cargo build:*)",
+      "Bash(cargo check:*)",
+      "Bash(cargo test:*)",
+      "Bash(cargo clippy:*)",
+      "Bash(cargo fmt:*)",
+      "Bash(cargo ci-check:*)",
+      "Bash(cargo sdk-gen:*)",
+      "Bash(cargo sdk-check:*)",
+      "Bash(cargo sdk-inspect:*)",
+      "Bash(cargo run -p arcantia-sdk-gen:*)",
+      "Bash(cargo run -q -p arcantia-sdk-gen:*)",
+      "PowerShell(cargo build:*)",
+      "PowerShell(cargo check:*)",
+      "PowerShell(cargo test:*)",
+      "PowerShell(cargo clippy:*)",
+      "PowerShell(cargo fmt:*)",
+      "PowerShell(cargo ci-check:*)",
+      "PowerShell(cargo sdk-gen:*)",
+      "PowerShell(cargo sdk-check:*)",
+      "PowerShell(cargo sdk-inspect:*)",
+      "PowerShell(cargo run -p arcantia-sdk-gen:*)",
+      "PowerShell(cargo run -q -p arcantia-sdk-gen:*)"
+    ],
+    "deny": [
+      "Edit(sdk/headers/**)",
+      "Write(sdk/headers/**)",
+      "Edit(sdk/headers-*/**)",
+      "Write(sdk/headers-*/**)",
+      "Edit(sdk/dumps/**)",
+      "Write(sdk/dumps/**)",
+      "Edit(crates/arcantia-sdk/src/generated.rs)",
+      "Write(crates/arcantia-sdk/src/generated.rs)",
+      "Read(keys/**)",
+      "Edit(keys/**)",
+      "Write(keys/**)",
+      "Read(**/*.env)",
+      "Edit(**/*.env)",
+      "Write(**/*.env)",
+      "Read(**/.env*)",
+      "Edit(**/.env*)",
+      "Write(**/.env*)"
+    ]
+  },
+  "enableAllProjectMcpServers": false,
+  "enabledMcpjsonServers": ["pixellab"],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Edit|MultiEdit|Write|NotebookEdit|Grep|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/protect-env.mjs\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash|PowerShell|Agent|Task|EnterWorktree",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/remind.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/check-done.mjs\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

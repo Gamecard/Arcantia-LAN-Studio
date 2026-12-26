@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/arcantia-protocol",
+    "crates/arcantia-net",
+    "crates/arcantia-server",
+    "crates/arcantia-sdk",
+    "crates/arcantia-mod",
+    "crates/arcantia-launcher",
+    "crates/arcantia-ui",
+    "crates/arcantia-host",
+    "tools/sdk-gen",
+    "tools/arcantia-bot",
+]
+default-members = [
+    "crates/arcantia-protocol",
+    "crates/arcantia-net",
+    "crates/arcantia-server",
+    "crates/arcantia-sdk",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Crates internos
+arcantia-protocol = { path = "crates/arcantia-protocol" }
+arcantia-net = { path = "crates/arcantia-net" }
+arcantia-sdk = { path = "crates/arcantia-sdk" }
+arcantia-server = { path = "crates/arcantia-server" }
+arcantia-ui = { path = "crates/arcantia-ui" }
+
+# Serialização
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+toml = "1"
+# Edição do server.toml pelo painel preservando comentários.
+toml_edit = "0.25"
+
+# Assíncrono e rede
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util", "process", "fs"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging"] }
+aws-lc-rs = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+sha2 = "0.11"
+hex = "0.4"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
+# Abertura de portas no roteador: UPnP, NAT-PMP e PCP.
+igd-next = { version = "0.18", features = ["aio_tokio"] }
+crab_nat = "0.8"
+# Placas de rede da máquina e o roteador (gateway) de cada uma.
+netdev = "0.48"
+# Sockets só IPv6 (IPV6_V6ONLY), que a tokio não expõe.
+socket2 = "0.6"
+
+# Contas e banco de dados
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "mysql", "migrate", "macros", "tls-rustls-aws-lc-rs"] }
+argon2 = "0.6"
+getrandom = "0.4"
+
+# Scripts dos mods do servidor (QuickJS, com limites de tempo e memória).
+rquickjs = { version = "0.15", default-features = false, features = ["std", "disable-assertions"] }
+
+# Erros e logs
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+
+# CLI, GUI e sistema
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+directories = "6"
+windows-sys = "0.61"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Ícone e metadados dos .exe no Windows (build.rs do launcher e do painel do servidor).
+winresource = "0.1"
+regex = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

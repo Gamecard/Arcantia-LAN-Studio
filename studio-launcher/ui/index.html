@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ARCANTIA — Hogwarts Legacy Multiplayer</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Vollflächiges atmosphärisches Hintergrundbild -->
+  <div class="backdrop" id="backdrop"></div>
+  <div class="backdrop-vignette"></div>
+  <div class="ambient-glow"></div>
+
+  <div class="app-shell">
+    <!-- Linke Glassmorphism-Navigation -->
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="assets/mark.png" alt="Arcantia" class="brand-mark" />
+        <div class="brand-text">
+          <div class="brand-title">ARCANTIA</div>
+          <div class="brand-sub" data-i18n="brandSub">HOGWARTS MULTIPLAYER</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-view="play" id="nav-play">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span data-i18n="navPlay">Spielen</span>
+        </button>
+        <button class="nav-item" data-view="servers" id="nav-servers">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+          <span data-i18n="navServers">Server</span>
+          <span class="nav-pill" id="nav-server-count">1</span>
+        </button>
+        <button class="nav-item hidden" data-view="host" id="nav-host">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
+          <span data-i18n="navHost">LAN-Server</span>
+          <span class="status-dot off" id="nav-host-dot"></span>
+        </button>
+      </nav>
+
+      <div class="sidebar-spacer"></div>
+
+      <!-- Aktiver Spieler-Chip -->
+      <div class="user-chip hidden" id="sidebar-user">
+        <div class="user-avatar" id="sidebar-avatar">G</div>
+        <div class="user-meta">
+          <div class="user-name" id="sidebar-username">—</div>
+          <div class="user-house" id="sidebar-house">—</div>
+        </div>
+        <button class="icon-btn" id="btn-logout-mini" title="Abmelden">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
+      </div>
+
+      <!-- Sprache & Version -->
+      <div class="sidebar-footer">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn active" data-lang="de">DE</button>
+          <button class="lang-btn" data-lang="en">EN</button>
+        </div>
+        <div class="version-tag" id="version-tag">v1.0 · Proto 6</div>
+      </div>
+    </aside>
+
+    <!-- Hauptbereich -->
+    <main class="main-area">
+      <!-- ==================== VIEW: PLAY ==================== -->
+      <section class="view active" id="view-play">
+        <div class="hero-header">
+          <div class="hero-kicker">
+            <span class="pulse-dot off" id="hero-status-dot"></span>
+            <span id="hero-status-text">Verbinde mit Server…</span>
+            <span class="sep">·</span>
+            <span class="pvp-pill" id="hero-pvp">—</span>
+          </div>
+          <div class="hero-title-row">
+            <h1 class="hero-title" id="hero-server-name">Hogwarts LAN</h1>
+            <button class="ghost-btn" id="btn-refresh-hero" title="Aktualisieren">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              <span data-i18n="refresh">Aktualisieren</span>
+            </button>
+          </div>
+          <p class="hero-motd" id="hero-motd"></p>
+        </div>
+
+        <!-- Zertifikats-Warnung falls geändert -->
+        <div class="alert-card hidden" id="mismatch-banner">
+          <div class="alert-title" data-i18n="certChangedTitle">Server-Zertifikat hat sich geändert</div>
+          <div class="alert-body" id="mismatch-details"></div>
+          <button class="btn-secondary" id="btn-trust-cert" data-i18n="trustCert">Neuem Zertifikat vertrauen</button>
+        </div>
+
+        <!-- Inhalt in der Mitte: Auth ODER Charakter-Erstellung ODER Charakter-Hero -->
+        <div class="center-stage">
+          <!-- 1) LOGIN / REGISTRIEREN -->
+          <div class="glass-card auth-card" id="panel-auth">
+            <div class="segmented" id="auth-tabs">
+              <button class="seg-btn active" data-auth="login" data-i18n="signIn">Anmelden</button>
+              <button class="seg-btn" data-auth="register" data-i18n="createAccount">Account erstellen</button>
+            </div>
+            <p class="card-sub" id="auth-hint" data-i18n="signInHint">Melde dich mit deinem lokalen Account auf diesem Server an.</p>
+
+            <form id="auth-form" class="form-stack">
+              <label class="field">
+                <span data-i18n="username">Benutzername</span>
+                <input type="text" id="input-username" autocomplete="off" spellcheck="false" required />
+              </label>
+              <label class="field">
+                <span data-i18n="password">Passwort</span>
+                <input type="password" id="input-password" required />
+              </label>
+              <label class="field hidden" id="field-confirm">
+                <span data-i18n="confirmPassword">Passwort bestätigen</span>
+                <input type="password" id="input-confirm" />
+              </label>
+              <label class="field hidden" id="field-invite">
+                <span data-i18n="inviteCode">Einladungscode</span>
+                <input type="text" id="input-invite" autocomplete="off" />
+              </label>
+
+              <label class="remember-row">
+                <input type="checkbox" id="input-remember" checked />
+                <span data-i18n="rememberPassword">Passwort speichern</span>
+              </label>
+
+              <div class="form-error hidden" id="auth-error"></div>
+
+              <button type="submit" class="btn-gold full" id="btn-auth-submit">
+                <span id="btn-auth-label" data-i18n="signIn">Anmelden</span>
+              </button>
+            </form>
+            <div class="card-footnote" data-i18n="authFootnote">Verschlüsselt per TLS 1.3 · Kein openhl.app · Kein externes Konto nötig</div>
+          </div>
+
+          <!-- 2) CHARAKTER ERSTELLEN -->
+          <div class="glass-card creator-card hidden" id="panel-creator">
+            <div class="card-head">
+              <h2 data-i18n="createCharTitle">Wähle dein Haus</h2>
+              <p class="card-sub" data-i18n="createCharSub">Aussehen, Gesicht und Haare gestaltest du anschließend direkt im Spiel.</p>
+            </div>
+
+            <div class="house-grid" id="house-grid">
+              <button type="button" class="house-tile gryffindor" data-house="Gryffindor">
+                <div class="house-crest">G</div>
+                <div class="house-name">Gryffindor</div>
+                <div class="house-trait" data-i18n="traitGryf">Mut & Entschlossenheit</div>
+              </button>
+              <button type="button" class="house-tile slytherin" data-house="Slytherin">
+                <div class="house-crest">S</div>
+                <div class="house-name">Slytherin</div>
+                <div class="house-trait" data-i18n="traitSlyth">Ehrgeiz & List</div>
+              </button>
+              <button type="button" class="house-tile ravenclaw" data-house="Ravenclaw">
+                <div class="house-crest">R</div>
+                <div class="house-name">Ravenclaw</div>
+                <div class="house-trait" data-i18n="traitRaven">Weisheit & Scharfsinn</div>
+              </button>
+              <button type="button" class="house-tile hufflepuff" data-house="Hufflepuff">
+                <div class="house-crest">H</div>
+                <div class="house-name">Hufflepuff</div>
+                <div class="house-trait" data-i18n="traitHuff">Treue & Fleiß</div>
+              </button>
+            </div>
+
+            <div class="gender-row">
+              <button type="button" class="gender-btn active" data-gender="Male" data-i18n="wizard">Zauberer</button>
+              <button type="button" class="gender-btn" data-gender="Female" data-i18n="witch">Hexe</button>
+            </div>
+
+            <div class="form-error hidden" id="creator-error"></div>
+
+            <button type="button" class="btn-gold full" id="btn-create-char" data-i18n="createCharBtn">Charakter erstellen</button>
+          </div>
+
+          <!-- 3) BEREIT ZUM SPIELEN (CHARAKTER-HERO) -->
+          <div class="glass-card character-card hidden" id="panel-ready">
+            <div class="char-banner" id="char-banner">
+              <div class="char-emblem" id="char-emblem">G</div>
+              <div class="char-info">
+                <div class="char-kicker" data-i18n="readyLabel">BEREIT FÜR HOGWARTS</div>
+                <h2 class="char-name" id="char-name">—</h2>
+                <div class="char-tags">
+                  <span class="tag" id="char-house-tag">—</span>
+                  <span class="tag" id="char-gender-tag">—</span>
+                  <span class="tag soft" id="char-look-tag">—</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="meta-strip">
+              <div class="meta-item">
+                <span class="meta-label" data-i18n="gameInstall">Spielinstallation</span>
+                <span class="meta-val" id="meta-game-status">—</span>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label" data-i18n="serverAddr">Server-Adresse</span>
+                <span class="meta-val mono" id="meta-server-addr">—</span>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label" data-i18n="ratesLabel">Server-Rates</span>
+                <span class="meta-val" id="meta-rates">—</span>
+              </div>
+            </div>
+
+            <!-- Live-Startfortschritt -->
+            <div class="launch-progress hidden" id="launch-progress">
+              <div class="steps-row" id="steps-row"></div>
+              <div class="launch-msg" id="launch-msg"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Untere Action-Bar -->
+        <div class="action-bar">
+          <div class="action-left">
+            <div class="quick-host-pill hidden" id="quick-host-pill">
+              <span class="pulse-dot off" id="quick-host-dot"></span>
+              <span id="quick-host-text">LAN-Server aus</span>
+              <button class="mini-action" id="btn-quick-host">Starten</button>
+            </div>
+          </div>
+          <div class="action-right">
+            <button class="btn-play" id="btn-play" disabled>
+              <span class="btn-play-shimmer"></span>
+              <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <span data-i18n="playBtn">SPIELEN</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW: SERVERS ==================== -->
+      <section class="view" id="view-servers">
+        <div class="view-head">
+          <div>
+            <h1 class="view-title" data-i18n="serversTitle">Serverliste</h1>
+            <p class="view-sub" data-i18n="serversSub">Wähle deinen LAN-Server oder füge eine neue Adresse hinzu.</p>
+          </div>
+          <button class="btn-gold small" id="btn-toggle-add" data-i18n="addServer">+ Server hinzufügen</button>
+        </div>
+
+        <form class="glass-card add-server-form hidden" id="add-server-form">
+          <div class="form-row">
+            <label class="field">
+              <span data-i18n="serverName">Servername</span>
+              <input type="text" id="new-srv-name" placeholder="Hogwarts LAN" />
+            </label>
+            <label class="field">
+              <span data-i18n="serverAddr">Server-Adresse (IP:Port)</span>
+              <input type="text" id="new-srv-addr" placeholder="192.168.1.100:7777" required />
+            </label>
+            <button type="submit" class="btn-gold small" data-i18n="save">Speichern</button>
+          </div>
+        </form>
+
+        <div class="server-list" id="server-list"></div>
+      </section>
+
+      <!-- ==================== VIEW: LAN SERVER HOST ==================== -->
+      <section class="view" id="view-host">
+        <div class="view-head">
+          <div>
+            <h1 class="view-title" data-i18n="hostTitle">LAN-Server steuern</h1>
+            <p class="view-sub" data-i18n="hostSub">Hoste deine eigene Hogwarts-Welt direkt auf diesem PC (Port 7777 TCP & UDP).</p>
+          </div>
+          <div class="host-controls">
+            <button class="btn-gold small" id="btn-host-start" data-i18n="startServer">Server starten</button>
+            <button class="btn-danger small hidden" id="btn-host-stop" data-i18n="stopServer">Server beenden</button>
+          </div>
+        </div>
+
+        <div class="host-grid">
+          <div class="glass-card stat-card">
+            <div class="stat-label" data-i18n="status">Status</div>
+            <div class="stat-value-row">
+              <span class="pulse-dot off" id="host-dot"></span>
+              <span class="stat-value" id="host-status-label">Gestoppt</span>
+            </div>
+          </div>
+          <div class="glass-card stat-card">
+            <div class="stat-label" data-i18n="lanAddress">LAN-Adresse zum Weitergeben</div>
+            <div class="stat-value-row">
+              <span class="stat-value mono" id="host-address">192.168.1.100:7777</span>
+              <button class="ghost-btn small" id="btn-copy-addr" data-i18n="copy">Kopieren</button>
+            </div>
+          </div>
+          <div class="glass-card stat-card span-2">
+            <div class="stat-label" data-i18n="tlsFingerprint">TLS-Fingerprint (SHA-256)</div>
+            <div class="stat-value-row">
+              <span class="stat-value mono small-mono" id="host-fp">—</span>
+              <button class="ghost-btn small" id="btn-copy-fp" data-i18n="copy">Kopieren</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="glass-card admin-card" id="admin-players-card">
+          <div class="console-head">
+            <span data-i18n="adminPlayersTitle">Spieler & Charakter-Stats (Live)</span>
+            <button class="ghost-btn small" id="btn-admin-refresh" data-i18n="refresh">Aktualisieren</button>
+          </div>
+          <div class="admin-empty" id="admin-players-empty" data-i18n="adminStartFirst">Starte den LAN-Server, um Spieler-Stats (Gold, XP & Stufe) live zu bearbeiten.</div>
+          <div class="admin-list hidden" id="admin-players-list"></div>
+        </div>
+
+        <div class="glass-card console-card">
+          <div class="console-head">
+            <span data-i18n="serverLog">Live Server-Log</span>
+            <span class="console-hint" data-i18n="serverAutoClose">Beendet MySQL automatisch sauber beim Schließen</span>
+          </div>
+          <pre class="console-out" id="host-logs"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Elegante Toast-Benachrichtigung -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
