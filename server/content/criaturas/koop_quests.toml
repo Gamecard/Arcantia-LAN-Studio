@@ -1,10 +1,13 @@
-# Kreaturen & Bosse für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN)
-# Creatures & bosses for the co-op questline "Shadows over Hogsmeade" (DE / EN)
+# Kreaturen & Bosse für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN / FR / ES / PT / IT)
 
 [[creature]]
 id = "schattenwolf"
 name = "Schattenwolf"
 name_en = "Shadow Wolf"
+name_fr = "Loup des ombres"
+name_es = "Lobo sombrío"
+name_pt = "Lobo das sombras"
+name_it = "Lupo dell'ombra"
 archetype = "BP_Wolf_Black_C"
 level = 4
 health = 220.0
@@ -29,6 +32,10 @@ max = 1
 id = "goblin_spaeher"
 name = "Kobold-Späher"
 name_en = "Goblin Scout"
+name_fr = "Éclaireur gobelin"
+name_es = "Explorador duende"
+name_pt = "Duende batedor"
+name_it = "Esploratore goblin"
 archetype = "BP_Goblin_Grunt_C"
 level = 6
 health = 320.0
@@ -53,6 +60,10 @@ max = 1
 id = "spinnenkoenigin"
 name = "Brutmutter Arachna"
 name_en = "Broodmother Arachna"
+name_fr = "Mère couveuse Arachna"
+name_es = "Madre de la prole Arachna"
+name_pt = "Mãe da ninhada Arachna"
+name_it = "Madre della covata Arachna"
 archetype = "BP_Spider_VenomousTank_C"
 level = 12
 health = 1100.0
@@ -83,6 +94,10 @@ max = 4
 id = "goblin_hauptmann"
 name = "Kobold-Hauptmann Grimgar"
 name_en = "Goblin Captain Grimgar"
+name_fr = "Capitaine gobelin Grimgar"
+name_es = "Capitán duende Grimgar"
+name_pt = "Capitão duende Grimgar"
+name_it = "Capitano goblin Grimgar"
 archetype = "BP_Goblin_Chieftain_C"
 level = 14
 health = 1250.0

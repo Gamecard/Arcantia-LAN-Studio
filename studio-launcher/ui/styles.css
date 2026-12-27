@@ -258,27 +258,36 @@ body.mode-host .backdrop {
 
 .lang-switch {
   display: inline-flex;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid var(--border-soft);
+  align-items: center;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(223, 179, 85, 0.28);
   border-radius: 8px;
-  padding: 2px;
+  padding: 1px 4px;
 }
 
-.lang-btn {
+.lang-select {
+  appearance: none;
+  -webkit-appearance: none;
   border: none;
   background: transparent;
-  color: var(--text-dim);
+  color: var(--gold-bright);
   font: inherit;
   font-size: 11.5px;
   font-weight: 600;
-  padding: 4px 10px;
+  padding: 4px 18px 4px 6px;
   border-radius: 6px;
   cursor: pointer;
-  transition: 0.2s;
+  outline: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--gold-bright) 50%),
+    linear-gradient(135deg, var(--gold-bright) 50%, transparent 50%);
+  background-position: calc(100% - 9px) 52%, calc(100% - 5px) 52%;
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
 }
-.lang-btn.active {
-  background: rgba(223, 179, 85, 0.22);
-  color: var(--gold-bright);
+
+.lang-select option {
+  background: #101522;
+  color: #f4efe4;
 }
 
 .version-tag {

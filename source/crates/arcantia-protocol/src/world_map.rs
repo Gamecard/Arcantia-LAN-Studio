@@ -41,8 +41,8 @@ pub const MAP_EXPORT_MAX: usize = 20_000;
 pub const MAP_EXPORT_RADIUS_MAX: f32 = 200_000.0;
 /// Tamanho máximo de um nome de classe do jogo ou padrão de classe.
 pub const CLASS_NAME_MAX: usize = 128;
-/// Tamanho máximo de nomes e textos exibidos de objetos do mapa (inkl. zweisprachigem `"DE :: EN"`).
-pub const MAP_TEXT_MAX: usize = 320;
+/// Tamanho máximo de nomes e textos exibidos de objetos do mapa (inkl. mehrsprachigem `"DE :: xx: ..."`).
+pub const MAP_TEXT_MAX: usize = 1024;
 
 /// Posição, rotação e escala de um objeto (cm, graus, fator por eixo).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

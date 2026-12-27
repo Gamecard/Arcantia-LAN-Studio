@@ -1,40 +1,57 @@
-# Server-Inhalte / Server Content (`content/` — Deutsch & English)
+# Server-Inhalte / Server Content (`content/` — Multilingual: DE / EN / FR / ES / PT / IT + erweiterbar)
 
 In diesem Ordner (`server/content/`) werden alle **Kreaturen**, **NPCs & Händler**, **Spawnpunkte**, **Gegenstände** und **Zauber** des Servers über einfache `.toml`-Dateien definiert.
 *(This folder defines all server **creatures**, **NPCs & merchants**, **spawn points**, **items**, and **spells** in plain `.toml` files.)*
 
 ---
 
-## Zweisprachigkeit ohne Mehrarbeit & ohne Fehlerrisiko (`DE` + `EN`)
-## Zero-Hassle Bilingual Support (`DE` + `EN`)
+## Mehrsprachigkeit ohne Mehrarbeit & ohne Fehlerrisiko
+## Zero-Hassle Multilingual Support (`DE`, `EN`, `FR`, `ES`, `PT`, `IT` + any ISO language)
 
-Jeder Spieler wählt im Launcher seine Sprache (**Deutsch** oder **Englisch**). Damit man **niemals doppelte Dateien** pflegen muss (wo sonst IDs, Werte oder Koordinaten auseinanderlaufen), unterstützt der Server direkt in derselben `.toml`-Datei zwei komplett fehlertolerante Wege:
+Jeder Spieler wählt im Launcher-Dropdown seine Sprache (**Deutsch**, **English**, **Français**, **Español**, **Português**, **Italiano** — oder eine eigene Community-Sprachdatei). Damit man **niemals doppelte Dateien** pflegen muss (wo sonst IDs, Werte oder Koordinaten auseinanderlaufen), wird jeder Eintrag **nur ein einziges Mal** definiert:
 
-*(Every player picks **German** or **English** in the launcher. To avoid duplicating files or desyncing stats/IDs, you write everything once in a single `.toml` entry using either of two forgiving styles:)*
+### 1. Optionale `*_<sprache>`-Felder in `.toml` (empfohlen / recommended)
 
-### 1. Optionale `*_en`-Felder (empfohlen / recommended)
+Alle anerkannten 2-Buchstaben-ISO-Sprachcodes werden automatisch unterstützt:
+`en`, `fr`, `es`, `pt`, `it`, `nl`, `sv`, `da`, `no`, `fi`, `pl`, `cs`, `hu`, `ro`, `tr`, `ru`, `uk`, `ja`, `ko`, `zh`.
 
-| Standardfeld (Deutsch) | Optionales englisches Feld | Wo nutzbar / Where available |
+| Basisfeld (Deutsch) | Optionale Übersetzungsfelder | Wo nutzbar / Where available |
 |---|---|---|
-| `name = "Bergtroll"` | `name_en = "Mountain Troll"` | `[[creature]]`, `[[npc]]`, `[[item]]`, `[[spell]]`, `[[creature.abilities]]`, sowie `mapa/*.toml` |
-| `description = "..."` | `description_en = "..."` | `[[item]]` |
-| `dialogue = ["..."]` | `dialogue_en = ["..."]` | `[[npc]]` (zeilenweise / line-by-line) |
-| `text = "..."` | `text_en = "..."` | `mapa/*.toml` (`type = "label"`) |
+| `name = "Bergtroll"` | `name_en`, `name_fr`, `name_es`, `name_pt`, `name_it`, `name_nl`, … | `[[creature]]`, `[[npc]]`, `[[item]]`, `[[spell]]`, `[[creature.abilities]]`, `mapa/*.toml` |
+| `description = "..."` | `description_en`, `description_fr`, `description_es`, … | `[[item]]` |
+| `dialogue = ["..."]` | `dialogue_en`, `dialogue_fr`, `dialogue_es`, … | `[[npc]]` (zeilenweise / line-by-line) |
+| `text = "..."` | `text_en`, `text_fr`, `text_es`, … | `mapa/*.toml` (`type = "label"`) |
 
-**Kein Fehlerrisiko / Error-proof rules:**
-- **Fehlt `*_en` oder ist es leer?** Kein Fehler — englische Clients zeigen automatisch den deutschen Standardtext (`name` / `dialogue`). *(Missing `*_en`? No error — falls back to the base text.)*
-- **Heißt etwas in beiden Sprachen gleich** (z. B. `Confringo`, `Expelliarmus`, `Hogsmeade`)? Einfach nur `name = "Confringo"` schreiben! *(Identical in both languages? Just set `name` once!)*
-- **Hat `dialogue_en` weniger Zeilen als `dialogue`?** Kein Fehler — fehlende Zeilen fallen einzeln auf Deutsch zurück.
-- **Echte Tippfehler bei Feldnamen** (z. B. `helth = 100` oder `nam_en = "..."`) erkennt der Server weiterhin sofort beim Start mit Dateiname und Zeile!
+**Automatische Fallback-Kette (`Zielsprache → Englisch → Deutsch`):**
+- **Fehlt eine Sprache** bei einem Eintrag (z. B. `name_nl` oder `description_fr` ist nicht gesetzt)? **Kein Fehler!** Der Client zeigt automatisch **Englisch (`*_en`)** und falls auch das fehlt **Deutsch (`name`)** an.
+- **Heißt etwas überall gleich** (z. B. `Confringo`, `Expelliarmus`, `Bombarda`)? Einfach nur `name = "Confringo"` schreiben — fertig für alle Sprachen!
+- **Hat `dialogue_fr` weniger Zeilen als `dialogue`?** Kein Fehler — fehlende Zeilen fallen einzeln auf Englisch bzw. Deutsch zurück.
+- **Echte Tippfehler bei Feldnamen** (`helth = 100`, `nam_en = "..."`) erkennt der Server weiterhin sofort beim Start!
 
-### 2. Einzeiliger Trenner `" :: "` (überall nutzbar / inline shorthand)
+### 2. Einzeiliger Trenner `" :: "` (für `server.toml` & Server-Mods)
 
-Überall (auch in `server.toml` bei `motd` oder in Server-JS-Mods unter `mods/`) kann man Deutsch und Englisch direkt in einer Zeichenkette trennen:
+Überall (z. B. bei `motd` in `server.toml` oder in JS-Mods unter `mods/`) funktioniert auch die kompakte Inline-Schreibweise:
 
 ```toml
-name = "Bergtroll :: Mountain Troll"
-motd = "Willkommen in Hogwarts! :: Welcome to Hogwarts!"
+motd = "Willkommen in Hogwarts! :: en: Welcome to Hogwarts! :: fr: Bienvenue à Poudlard ! :: es: ¡Bienvenido a Hogwarts!"
 ```
+*(Auch das zweisprachige Kurzformat `"Deutsch :: English"` funktioniert weiterhin überall.)*
+
+### 3. Eigene neue Sprachen für Launcher & In-Game-HUD hinzufügen (ohne Neukompilierung!)
+
+1. **Launcher-Dropdown erweitern:** Lege eine Datei `locales/<code >.json` (z. B. `locales/nl.json`) neben den Launcher:
+   ```json
+   {
+     "label": "NL · Nederlands",
+     "strings": {
+       "navPlay": "Spelen",
+       "playBtn": "SPELEN",
+       "online": "Online"
+     }
+   }
+   ```
+   Alle nicht angegebenen Schlüssel fallen automatisch auf Englisch zurück; die Sprache erscheint sofort im Launcher-Dropdown!
+2. **In-Game-HUD erweitern:** Lege optional `<arcantia_data_dir>/locales/<code>.toml` (z. B. `nl.toml`) an (`"Fast Travel" = "Snel reizen"`, `"Inventory" = "Inventaris"`).
 
 ---
 
@@ -53,10 +70,10 @@ Maximal **64** Zauber. Jeder hier eingetragene Zauber wird beim Erreichen von `l
 | Feld / Field | Typ | Standard | Bedeutung / Meaning |
 |---|---|---|---|
 | `id` | Text | Pflicht | Eindeutige ID (`a-z`, `0-9`, `_`) |
-| `name` / `name_en` | Text | Pflicht / opt. | Anzeigename DE / EN (je 1–64 Zeichen) |
+| `name` / `name_<lang>` | Text | Pflicht / opt. | Anzeigename (je 1–64 Zeichen pro Sprache) |
 | `kind` | `"damage"` / `"heal"` | `"damage"` | Schaden oder Heilung |
 | `school` | Text | `"fisico"` | Magieschule (`fogo`, `gelo`, `fisico`, `forca`, `controle`, `fluch`, `veneno`, `cura`) — greift gegen `resistances` |
-| `effect` | Text | Pflicht | Interne Zauberklasse im Spiel (siehe Tabelle unten) |
+| `effect` | Text | Pflicht | Interne Zauberklasse im Spiel (siehe Liste unten) |
 | `amount` | Zahl | Pflicht | Basis-Schaden oder Basis-Heilung |
 | `range` | Zahl | Pflicht | Reichweite in cm (`> 0`) |
 | `cooldown_secs` | Zahl | `0` | Server-Abklingzeit in Sekunden (`0..3600`) |
@@ -69,25 +86,12 @@ Maximal **64** Zauber. Jeder hier eingetragene Zauber wird beim Erreichen von `l
 
 ## 2. `[[creature]]` — Kreaturen & Bosse / Creatures & Bosses (`criaturas/`)
 
-| Feld / Field | Typ | Standard | Bedeutung / Meaning |
-|---|---|---|---|
-| `id` | Text | Pflicht | Eindeutige ID |
-| `name` / `name_en` | Text | Pflicht / opt. | Anzeigename DE / EN |
-| `archetype` | Text | Pflicht | UE4-Klasse des Modells im Spiel (z. B. `BP_Troll_Forest_C`) |
-| `level` | Ganzzahl | `1` | Stufe (`1..100`) |
-| `health` | Zahl | Pflicht | Lebenspunkte (`> 0`) |
-| `attitude` | `"hostile"` / `"neutral"` / `"friendly"` | `"hostile"` | Angriffsverhalten |
-| `scale` | Zahl | `1.0` | Modellgröße (`0.1..10.0`) |
-| `speed` | Zahl | `300` | Geschwindigkeit in cm/s |
-| `aggro_radius` | Zahl | `1500` | Sicht-/Aggro-Radius in cm |
-| `leash_radius` | Zahl | `4000` | Rückkehrradius in cm (`>= aggro_radius`) |
-| `respawn_secs` | Ganzzahl | `300` | Respawn-Zeit nach Niederlage in Sekunden |
-| `damage` | `{ min, max }` | Pflicht | Basis-Nahkampfschaden |
-| `resistances` | `{ schule = 0..1 }` | `{}` | `0.0` = kein Schutz, `1.0` = immun (z. B. Inferi immun gegen Eis, verwundbar gegen `fogo = 0.0`) |
-| `experience` | Ganzzahl | `0` | Erfahrungspunkte beim Sieg |
-| `gold` | `{ min, max }` | `{ 0, 0 }` | Gold-Beute |
-| `[[creature.abilities]]` | Liste | `[]` | Spezialangriffe (`id`, `name`, `name_en`, `damage`, `range`, `cooldown_secs`, `school`) |
-| `[[creature.loot]]` | Liste | `[]` | Beute (`item`, `chance` `0..1`, `min`, `max`) |
+- `id`, `name` (+ optional `name_en`, `name_fr`, `name_es`, `name_pt`, `name_it`, …), `archetype`
+- `level` (`1..100`), `health` (`> 0`), `attitude` (`"hostile"` / `"neutral"` / `"friendly"`), `scale` (`0.1..10.0`), `speed` (cm/s)
+- `aggro_radius` (cm), `leash_radius` (`>= aggro_radius`), `respawn_secs`, `damage = { min, max }`
+- `resistances = { fogo = 0.0, gelo = 0.75 }`, `experience`, `gold = { min, max }`
+- `[[creature.abilities]]`: `id`, `name` (+ `name_<lang>`), `damage`, `range`, `cooldown_secs`, `school`
+- `[[creature.loot]]`: `item`, `chance` (`0..1`), `min`, `max`
 
 **Verifizierte Monster-`archetype`-Klassen:**
 - **Trolle / Trolls:** `BP_Troll_Forest_C`, `BP_Troll_River_C`, `BP_Troll_Armored_C`, `BP_Troll_Armored_02_C`, `BP_Troll_Armored_03_C`
@@ -98,46 +102,8 @@ Maximal **64** Zauber. Jeder hier eingetragene Zauber wird beim Erreichen von `l
 
 ---
 
-## 3. `[[npc]]` — NPCs & Händler / NPCs & Merchants (`npcs/`)
+## 3. `[[npc]]`, `[[item]]` & `[[spawn]]`
 
-- `id`, `name`, `name_en`, `archetype` (Format `"BP_Student_C:LeonaPeck"`, `"BP_Student_C:AugustusHill"`, `"BP_Student_C:ThaddeusTravers"`)
-- `role`: `"ambient"` / `"merchant"` / `"quest_giver"` / `"trainer"` / `"guard"`
-- `dialogue` (Liste deutscher Sätze) + optional `dialogue_en` (Liste englischer Sätze in derselben Reihenfolge)
-- `shop`: Liste `{ item = "id", price = 120, stock = 10 }` (nur bei `role = "merchant"`; ohne `stock` = unendlicher Vorrat)
-- `invulnerable`: `true` (Standard) oder `false`
-
----
-
-## 4. `[[item]]` — Gegenstände / Items (`itens/`)
-
-Maximal **256** Gegenstände im Katalog:
-`id`, `name`, `name_en`, `description`, `description_en`, `max_stack` (`1..9999`, Standard `99`), `value` (Referenzwert in Gold).
-
----
-
-## 5. `[[spawn]]` — Spawnpunkte / Spawn Points (`spawns/`)
-
-`id`, `entity` (ID einer Kreatur oder eines NPCs), `position = [x, y, z]` (in cm), `yaw` (Blickrichtung in Grad), `count` (`1..50`), `radius` (Verteilungsradius in cm), `respawn_secs` (optional), `enabled` (`true`/`false`).
-
-### Schnellbeispiel / Quick Example
-
-```toml
-[[creature]]
-id = "geisterwolf"
-name = "Geisterwolf"
-name_en = "Spectral Wolf"
-archetype = "BP_Wolf_White_C"
-level = 8
-health = 500.0
-damage = { min = 14.0, max = 24.0 }
-resistances = { gelo = 0.7 }
-experience = 130
-gold = { min = 12, max = 28 }
-
-[[spawn]]
-id = "geisterwolf_wald"
-entity = "geisterwolf"
-position = [388500.0, -518500.0, -81900.0]
-count = 3
-radius = 700.0
-```
+- **`[[npc]]` (`npcs/`):** `id`, `name` (+ `name_<lang>`), `archetype` (`"BP_Student_C:LeonaPeck"`, `"BP_Student_C:AugustusHill"`, `"BP_Student_C:ThaddeusTravers"`), `role` (`"merchant"` / `"quest_giver"` / `"trainer"` / `"guard"` / `"ambient"`), `dialogue` (+ `dialogue_<lang>`), `shop = [{ item, price, stock }]`, `invulnerable`.
+- **`[[item]]` (`itens/`):** `id`, `name` (+ `name_<lang>`), `description` (+ `description_<lang>`), `max_stack`, `value`.
+- **`[[spawn]]` (`spawns/`):** `id`, `entity`, `position = [x, y, z]`, `yaw`, `count`, `radius`, `respawn_secs`, `enabled`.

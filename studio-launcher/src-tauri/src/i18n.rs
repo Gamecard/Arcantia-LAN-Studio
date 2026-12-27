@@ -3,7 +3,8 @@ use arcantia_protocol::accounts::AccountError;
 use arcantia_protocol::handoff::ModStage;
 
 pub fn is_en(lang: &str) -> bool {
-    lang.eq_ignore_ascii_case("en")
+    // Alle nicht-deutschen Sprachen (en, fr, es, pt, it, ...) nutzen im Backend Englisch statt Deutsch als Basis.
+    !arcantia_protocol::normalize_lang(lang).eq_ignore_ascii_case("de")
 }
 
 pub fn tr<'a>(lang: &str, de: &'a str, en: &'a str) -> &'a str {

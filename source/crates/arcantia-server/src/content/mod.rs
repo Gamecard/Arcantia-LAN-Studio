@@ -263,12 +263,14 @@ fn collect_toml(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ContentError> 
     Ok(())
 }
 
-/// Parst eine TOML-Datei und führt optionale englische Übersetzungsfelder (`name_en`,
-/// `description_en`, `text_en`, `dialogue_en`) vor der `#[serde(deny_unknown_fields)]`-Prüfung
-/// automatisch mit ihrem Basisfeld über [`arcantia_protocol::BILINGUAL_SEP`] (`" :: "`) zusammen.
+/// Parst eine TOML-Datei und führt optionale Übersetzungsfelder (`name_<lang>`,
+/// `description_<lang>`, `text_<lang>`, `dialogue_<lang>` für alle ISO-Sprachen in
+/// [`arcantia_protocol::SUPPORTED_LANGS`], z. B. `en`, `fr`, `es`, `pt`, `it`, `nl`, ...) vor der
+/// `#[serde(deny_unknown_fields)]`-Prüfung automatisch mit ihrem Basisfeld zusammen.
 ///
-/// Dadurch bleiben Tippfehler-Prüfungen zu 100 % scharf, während Übersetzungen komplett optional
-/// sind (fehlt `*_en` oder hat `dialogue_en` weniger Zeilen, greift automatisch der Basistext).
+/// Dadurch bleiben Tippfehler-Prüfungen zu 100 % scharf, während beliebige Sprachen komplett
+/// optional sind (fehlt eine Sprache oder hat `dialogue_<lang>` weniger Zeilen, greift die
+/// Fallback-Kette `Zielsprache → Englisch → Deutsch`).
 pub(crate) fn parse_bilingual_toml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     let mut value: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
     merge_bilingual_value(&mut value)?;
@@ -278,63 +280,98 @@ pub(crate) fn parse_bilingual_toml<T: serde::de::DeserializeOwned>(text: &str) -
 fn merge_bilingual_value(value: &mut toml::Value) -> Result<(), String> {
     match value {
         toml::Value::Table(table) => {
-            for (base_key, en_key) in [
-                ("name", "name_en"),
-                ("description", "description_en"),
-                ("text", "text_en"),
-            ] {
-                if let Some(en_val) = table.remove(en_key) {
-                    let Some(en_str) = en_val.as_str() else {
-                        return Err(format!("Feld `{en_key}` muss ein Text (String) sein"));
-                    };
-                    let en_trim = en_str.trim();
-                    if !en_trim.is_empty() {
-                        match table.get_mut(base_key) {
-                            Some(toml::Value::String(base_str)) => {
-                                *base_str =
-                                    arcantia_protocol::make_bilingual(base_str, Some(en_trim));
-                            }
-                            None => {
-                                table.insert(
-                                    base_key.to_owned(),
-                                    toml::Value::String(en_trim.to_owned()),
-                                );
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "Feld `{base_key}` muss ein Text (String) sein"
-                                ));
-                            }
+            for base_key in ["name", "description", "text"] {
+                let mut translations: Vec<(&'static str, String)> = Vec::new();
+                for &lang in arcantia_protocol::SUPPORTED_LANGS {
+                    if lang == "de" {
+                        continue;
+                    }
+                    let lang_key = format!("{base_key}_{lang}");
+                    if let Some(val) = table.remove(&lang_key) {
+                        let Some(s) = val.as_str() else {
+                            return Err(format!("Feld `{lang_key}` muss ein Text (String) sein"));
+                        };
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            translations.push((lang, trimmed.to_owned()));
+                        }
+                    }
+                }
+                if !translations.is_empty() {
+                    match table.get_mut(base_key) {
+                        Some(toml::Value::String(base_str)) => {
+                            let refs: Vec<(&str, &str)> = translations
+                                .iter()
+                                .map(|(c, t)| (*c, t.as_str()))
+                                .collect();
+                            *base_str = arcantia_protocol::make_multilingual(base_str, &refs);
+                        }
+                        None => {
+                            let fallback = translations
+                                .iter()
+                                .find(|(c, _)| *c == "en")
+                                .unwrap_or(&translations[0])
+                                .1
+                                .clone();
+                            let refs: Vec<(&str, &str)> = translations
+                                .iter()
+                                .map(|(c, t)| (*c, t.as_str()))
+                                .collect();
+                            table.insert(
+                                base_key.to_owned(),
+                                toml::Value::String(arcantia_protocol::make_multilingual(
+                                    &fallback, &refs,
+                                )),
+                            );
+                        }
+                        _ => {
+                            return Err(format!("Feld `{base_key}` muss ein Text (String) sein"));
                         }
                     }
                 }
             }
-            if let Some(en_diag) = table.remove("dialogue_en") {
-                let Some(en_arr) = en_diag.as_array() else {
-                    return Err("Feld `dialogue_en` muss eine Liste von Texten sein".into());
+
+            let mut diag_langs: Vec<(&'static str, Vec<String>)> = Vec::new();
+            for &lang in arcantia_protocol::SUPPORTED_LANGS {
+                if lang == "de" {
+                    continue;
+                }
+                let diag_key = format!("dialogue_{lang}");
+                if let Some(val) = table.remove(&diag_key) {
+                    let Some(arr) = val.as_array() else {
+                        return Err(format!("Feld `{diag_key}` muss eine Liste von Texten sein"));
+                    };
+                    let mut lines = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(format!(
+                                "Jeder Eintrag in `{diag_key}` muss ein Text (String) sein"
+                            ));
+                        };
+                        lines.push(s.to_owned());
+                    }
+                    diag_langs.push((lang, lines));
+                }
+            }
+            if !diag_langs.is_empty()
+                && let Some(base_diag) = table.get_mut("dialogue")
+            {
+                let Some(base_arr) = base_diag.as_array_mut() else {
+                    return Err("Feld `dialogue` muss eine Liste von Texten sein".into());
                 };
-                let mut en_lines = Vec::with_capacity(en_arr.len());
-                for item in en_arr {
-                    let Some(s) = item.as_str() else {
-                        return Err(
-                            "Jeder Eintrag in `dialogue_en` muss ein Text (String) sein".into()
-                        );
-                    };
-                    en_lines.push(s);
-                }
-                if let Some(base_diag) = table.get_mut("dialogue") {
-                    let Some(base_arr) = base_diag.as_array_mut() else {
-                        return Err("Feld `dialogue` muss eine Liste von Texten sein".into());
-                    };
-                    for (i, base_item) in base_arr.iter_mut().enumerate() {
-                        if let (Some(toml::Value::String(de)), Some(en)) =
-                            (Some(base_item), en_lines.get(i))
-                        {
-                            *de = arcantia_protocol::make_bilingual(de, Some(en));
+                for (i, base_item) in base_arr.iter_mut().enumerate() {
+                    if let toml::Value::String(de) = base_item {
+                        let per_line: Vec<(&str, &str)> = diag_langs
+                            .iter()
+                            .filter_map(|(lang, lines)| Some((*lang, lines.get(i)?.as_str())))
+                            .collect();
+                        if !per_line.is_empty() {
+                            *de = arcantia_protocol::make_multilingual(de, &per_line);
                         }
                     }
                 }
             }
+
             for (_, child) in table.iter_mut() {
                 merge_bilingual_value(child)?;
             }

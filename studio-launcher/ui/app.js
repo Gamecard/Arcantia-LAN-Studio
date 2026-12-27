@@ -203,6 +203,410 @@ const STRINGS = {
     updateNoNotes: "No release notes provided.",
     updateBadgeNew: "NEW",
   },
+  fr: {
+    brandSub: "HOGWARTS MULTIJOUEUR",
+    navPlay: "Jouer",
+    navServers: "Serveurs",
+    navHost: "Serveur LAN",
+    refresh: "Actualiser",
+    certChangedTitle: "Le certificat du serveur a changé",
+    trustCert: "Faire confiance au nouveau certificat",
+    signIn: "Connexion",
+    createAccount: "Créer un compte",
+    signInHint: "Connectez-vous avec votre compte local sur ce serveur.",
+    registerHint: "Votre compte est enregistré sur votre serveur. Choisissez ensuite votre maison.",
+    username: "Nom d'utilisateur",
+    password: "Mot de passe",
+    confirmPassword: "Confirmer le mot de passe",
+    inviteCode: "Code d'invitation",
+    authFootnote: "Chiffré via TLS 1.3 · Aucun compte externe requis",
+    createCharTitle: "Choisissez votre Maison",
+    createCharSub: "Vous personnaliserez votre visage et vos cheveux en jeu lors de la première entrée.",
+    traitGryf: "Courage & Bravoure",
+    traitSlyth: "Ambition & Ruse",
+    traitRaven: "Sagesse & Esprit",
+    traitHuff: "Loyauté & Dévouement",
+    wizard: "Sorcier",
+    witch: "Sorcière",
+    createCharBtn: "Créer le personnage",
+    readyLabel: "PRÊT POUR POUDLARD",
+    gameInstall: "Installation du jeu",
+    serverAddr: "Adresse du serveur",
+    ratesLabel: "Taux du serveur",
+    playBtn: "JOUER",
+    serversTitle: "Liste des serveurs",
+    serversSub: "Sélectionnez votre serveur LAN ou ajoutez une adresse.",
+    addServer: "+ Ajouter un serveur",
+    serverName: "Nom du serveur",
+    save: "Enregistrer",
+    hostTitle: "Contrôle du serveur LAN",
+    hostSub: "Hébergez votre propre monde Poudlard sur ce PC (Port 7777 TCP & UDP).",
+    startServer: "Démarrer le serveur",
+    stopServer: "Arrêter le serveur",
+    status: "Statut",
+    lanAddress: "Adresse LAN à partager",
+    copy: "Copier",
+    tlsFingerprint: "Empreinte TLS (SHA-256)",
+    serverLog: "Journal du serveur en direct",
+    serverAutoClose: "Arrête proprement MySQL à la fermeture",
+    online: "En ligne",
+    offline: "Serveur hors ligne",
+    checking: "Vérification…",
+    players: "joueurs",
+    noPvp: "Sans JcJ",
+    pvp: "JcJ",
+    pvpEnforced: "JcJ intégral",
+    gameOk: "Hogwarts Legacy prêt",
+    gameMissing: "Introuvable",
+    lookSaved: "Apparence enregistrée",
+    lookNew: "Éditeur ouvert en jeu",
+    passMismatch: "Les mots de passe ne correspondent pas.",
+    pickHouse: "Veuillez d'abord choisir une maison.",
+    hostRunning: "Actif (Port 7777)",
+    hostStarting: "Démarrage (MySQL & monde)…",
+    hostStopped: "Arrêté",
+    copied: "Copié dans le presse-papiers !",
+    steps: ["Lancement", "Mod chargé", "Connecté", "Monde", "En jeu"],
+    remove: "Supprimer",
+    selected: "Actif",
+    hostQuickOn: "Serveur LAN actif",
+    hostQuickOff: "Serveur LAN arrêté",
+    stop: "Arrêter",
+    start: "Démarrer",
+    certOld: "Ancien",
+    certNew: "Nouveau",
+    rememberPassword: "Mémoriser le mot de passe",
+    adminPlayersTitle: "Joueurs & Statistiques (En direct)",
+    adminStartFirst: "Démarrez le serveur LAN pour modifier l'or, l'XP et le niveau en direct.",
+    adminNoPlayers: "Aucun compte enregistré sur ce serveur.",
+    adminLevel: "Niveau",
+    adminXp: "XP",
+    adminGold: "Or",
+    adminOnline: "En ligne en jeu",
+    adminOffline: "Hors ligne",
+    adminSavedLive: "Statistiques mises à jour en direct et dans MySQL !",
+    adminSavedDb: "Statistiques enregistrées dans MySQL.",
+    adminDelChar: "Suppr. perso",
+    adminDelCharConfirm: "Confirmer la suppression ?",
+    adminDelCharDone: "Personnage supprimé !",
+    adminDelAccTip: "Supprimer le compte et le personnage",
+    adminDelAccConfirm: "Supprimer le compte ?",
+    adminDelAccDone: "Compte et personnage supprimés.",
+    updateCheck: "Vérifier les mises à jour",
+    updateChecking: "Vérification GitHub…",
+    updateAvailable: "Mise à jour disponible",
+    updateOpen: "Voir & mettre à jour",
+    updateModalKicker: "MISE À JOUR GITHUB",
+    updateLater: "Plus tard",
+    updateInstall: "Mettre à jour et redémarrer",
+    updateInstalling: "Mise à jour…",
+    updateUpToDate: "Arcantia est à jour",
+    updateNoNotes: "Aucune note de version.",
+    updateBadgeNew: "NOUVEAU",
+  },
+  es: {
+    brandSub: "HOGWARTS MULTIJUGADOR",
+    navPlay: "Jugar",
+    navServers: "Servidores",
+    navHost: "Servidor LAN",
+    refresh: "Actualizar",
+    certChangedTitle: "El certificado del servidor ha cambiado",
+    trustCert: "Confiar en el nuevo certificado",
+    signIn: "Iniciar sesión",
+    createAccount: "Crear cuenta",
+    signInHint: "Inicia sesión con tu cuenta local en este servidor.",
+    registerHint: "Tu cuenta se guarda localmente en el servidor. Luego elegirás tu casa.",
+    username: "Usuario",
+    password: "Contraseña",
+    confirmPassword: "Confirmar contraseña",
+    inviteCode: "Código de invitación",
+    authFootnote: "Cifrado con TLS 1.3 · Sin cuentas externas",
+    createCharTitle: "Elige tu Casa",
+    createCharSub: "Personalizarás tu rostro y cabello dentro del juego al entrar.",
+    traitGryf: "Valor y Coraje",
+    traitSlyth: "Ambición y Astucia",
+    traitRaven: "Sabiduría e Ingenio",
+    traitHuff: "Lealtad y Dedicación",
+    wizard: "Mago",
+    witch: "Bruja",
+    createCharBtn: "Crear personaje",
+    readyLabel: "LISTO PARA HOGWARTS",
+    gameInstall: "Instalación del juego",
+    serverAddr: "Dirección del servidor",
+    ratesLabel: "Tasas del servidor",
+    playBtn: "JUGAR",
+    serversTitle: "Lista de servidores",
+    serversSub: "Selecciona tu servidor LAN o añade una nueva dirección.",
+    addServer: "+ Añadir servidor",
+    serverName: "Nombre del servidor",
+    save: "Guardar",
+    hostTitle: "Control del servidor LAN",
+    hostSub: "Aloja tu propio mundo de Hogwarts en este PC (Puerto 7777 TCP y UDP).",
+    startServer: "Iniciar servidor",
+    stopServer: "Detener servidor",
+    status: "Estado",
+    lanAddress: "Dirección LAN para compartir",
+    copy: "Copiar",
+    tlsFingerprint: "Huella TLS (SHA-256)",
+    serverLog: "Registro del servidor en vivo",
+    serverAutoClose: "Cierra MySQL limpiamente al salir",
+    online: "En línea",
+    offline: "Servidor desconectado",
+    checking: "Comprobando servidor…",
+    players: "jugadores",
+    noPvp: "Sin JcJ",
+    pvp: "JcJ",
+    pvpEnforced: "JcJ con XP",
+    gameOk: "Hogwarts Legacy listo",
+    gameMissing: "No encontrado",
+    lookSaved: "Apariencia guardada",
+    lookNew: "Editor en el juego",
+    passMismatch: "Las contraseñas no coinciden.",
+    pickHouse: "Elige una casa primero.",
+    hostRunning: "Activo (Puerto 7777)",
+    hostStarting: "Iniciando (MySQL y mundo)…",
+    hostStopped: "Detenido",
+    copied: "¡Copiado al portapapeles!",
+    steps: ["Iniciando", "Mod cargado", "Conectado", "Mundo", "En el juego"],
+    remove: "Eliminar",
+    selected: "Activo",
+    hostQuickOn: "Servidor LAN activo",
+    hostQuickOff: "Servidor LAN apagado",
+    stop: "Detener",
+    start: "Iniciar",
+    certOld: "Antiguo",
+    certNew: "Nuevo",
+    rememberPassword: "Recordar contraseña",
+    adminPlayersTitle: "Jugadores y Estadísticas (En vivo)",
+    adminStartFirst: "Inicia el servidor LAN para editar oro, XP y nivel en vivo.",
+    adminNoPlayers: "Aún no hay cuentas registradas.",
+    adminLevel: "Nivel",
+    adminXp: "XP",
+    adminGold: "Oro",
+    adminOnline: "En línea",
+    adminOffline: "Desconectado",
+    adminSavedLive: "¡Estadísticas actualizadas en vivo y en MySQL!",
+    adminSavedDb: "Estadísticas guardadas en MySQL.",
+    adminDelChar: "Borrar pers.",
+    adminDelCharConfirm: "¿Confirmar borrado?",
+    adminDelCharDone: "¡Personaje eliminado!",
+    adminDelAccTip: "Eliminar cuenta y personaje",
+    adminDelAccConfirm: "¿Eliminar cuenta?",
+    adminDelAccDone: "Cuenta y personaje eliminados.",
+    updateCheck: "Buscar actualizaciones",
+    updateChecking: "Comprobando GitHub…",
+    updateAvailable: "Actualización disponible",
+    updateOpen: "Ver y actualizar",
+    updateModalKicker: "ACTUALIZADOR GITHUB",
+    updateLater: "Más tarde",
+    updateInstall: "Actualizar y reiniciar ahora",
+    updateInstalling: "Actualizando…",
+    updateUpToDate: "Arcantia está actualizado",
+    updateNoNotes: "Sin notas de versión.",
+    updateBadgeNew: "NUEVO",
+  },
+  pt: {
+    brandSub: "HOGWARTS MULTIJOGADOR",
+    navPlay: "Jogar",
+    navServers: "Servidores",
+    navHost: "Servidor LAN",
+    refresh: "Atualizar",
+    certChangedTitle: "O certificado do servidor mudou",
+    trustCert: "Confiar no novo certificado",
+    signIn: "Entrar",
+    createAccount: "Criar conta",
+    signInHint: "Entre com sua conta local neste servidor.",
+    registerHint: "Sua conta fica salva localmente no servidor. Em seguida, escolha sua casa.",
+    username: "Usuário",
+    password: "Senha",
+    confirmPassword: "Confirmar senha",
+    inviteCode: "Código de convite",
+    authFootnote: "Criptografado via TLS 1.3 · Sem conta externa",
+    createCharTitle: "Escolha sua Casa",
+    createCharSub: "Você personalizará rosto e cabelo dentro do jogo ao entrar.",
+    traitGryf: "Coragem e Bravura",
+    traitSlyth: "Ambição e Astúcia",
+    traitRaven: "Sabedoria e Engenho",
+    traitHuff: "Lealdade e Dedicação",
+    wizard: "Bruxo",
+    witch: "Bruxa",
+    createCharBtn: "Criar personagem",
+    readyLabel: "PRONTO PARA HOGWARTS",
+    gameInstall: "Instalação do jogo",
+    serverAddr: "Endereço do servidor",
+    ratesLabel: "Taxas do servidor",
+    playBtn: "JOGAR",
+    serversTitle: "Lista de servidores",
+    serversSub: "Selecione seu servidor LAN ou adicione um endereço.",
+    addServer: "+ Adicionar servidor",
+    serverName: "Nome do servidor",
+    save: "Salvar",
+    hostTitle: "Controle do servidor LAN",
+    hostSub: "Hospede seu próprio mundo de Hogwarts neste PC (Porta 7777 TCP e UDP).",
+    startServer: "Iniciar servidor",
+    stopServer: "Parar servidor",
+    status: "Status",
+    lanAddress: "Endereço LAN para compartilhar",
+    copy: "Copiar",
+    tlsFingerprint: "Impressão digital TLS (SHA-256)",
+    serverLog: "Log do servidor ao vivo",
+    serverAutoClose: "Encerra o MySQL com segurança ao fechar",
+    online: "Online",
+    offline: "Servidor offline",
+    checking: "Verificando servidor…",
+    players: "jogadores",
+    noPvp: "Sem PvP",
+    pvp: "PvP",
+    pvpEnforced: "PvP com XP",
+    gameOk: "Hogwarts Legacy pronto",
+    gameMissing: "Não encontrado",
+    lookSaved: "Aparência salva",
+    lookNew: "Criador abre no jogo",
+    passMismatch: "As senhas não coincidem.",
+    pickHouse: "Escolha uma casa primeiro.",
+    hostRunning: "Ativo (Porta 7777)",
+    hostStarting: "Iniciando (MySQL e mundo)…",
+    hostStopped: "Parado",
+    copied: "Copiado para a área de transferência!",
+    steps: ["Iniciando", "Mod carregado", "Conectado", "Mundo", "No jogo"],
+    remove: "Remover",
+    selected: "Ativo",
+    hostQuickOn: "Servidor LAN ativo",
+    hostQuickOff: "Servidor LAN desligado",
+    stop: "Parar",
+    start: "Iniciar",
+    certOld: "Antigo",
+    certNew: "Novo",
+    rememberPassword: "Lembrar senha",
+    adminPlayersTitle: "Jogadores e Atributos (Ao vivo)",
+    adminStartFirst: "Inicie o servidor LAN para editar ouro, XP e nível ao vivo.",
+    adminNoPlayers: "Nenhuma conta registrada ainda.",
+    adminLevel: "Nível",
+    adminXp: "XP",
+    adminGold: "Ouro",
+    adminOnline: "Online no jogo",
+    adminOffline: "Offline",
+    adminSavedLive: "Atributos atualizados ao vivo e no MySQL!",
+    adminSavedDb: "Atributos salvos no MySQL.",
+    adminDelChar: "Excluir pers.",
+    adminDelCharConfirm: "Confirmar exclusão?",
+    adminDelCharDone: "Personagem excluído!",
+    adminDelAccTip: "Excluir conta e personagem",
+    adminDelAccConfirm: "Excluir conta?",
+    adminDelAccDone: "Conta e personagem excluídos.",
+    updateCheck: "Verificar atualizações",
+    updateChecking: "Verificando GitHub…",
+    updateAvailable: "Atualização disponível",
+    updateOpen: "Ver e atualizar",
+    updateModalKicker: "ATUALIZADOR GITHUB",
+    updateLater: "Depois",
+    updateInstall: "Atualizar e reiniciar agora",
+    updateInstalling: "Atualizando…",
+    updateUpToDate: "Arcantia está atualizado",
+    updateNoNotes: "Sem notas da versão.",
+    updateBadgeNew: "NOVO",
+  },
+  it: {
+    brandSub: "HOGWARTS MULTIGIOCATORE",
+    navPlay: "Gioca",
+    navServers: "Server",
+    navHost: "Server LAN",
+    refresh: "Aggiorna",
+    certChangedTitle: "Il certificato del server è cambiato",
+    trustCert: "Fidati del nuovo certificato",
+    signIn: "Accedi",
+    createAccount: "Crea account",
+    signInHint: "Accedi con il tuo account locale su questo server.",
+    registerHint: "L'account viene salvato localmente sul server. Poi sceglierai la tua Casa.",
+    username: "Nome utente",
+    password: "Password",
+    confirmPassword: "Conferma password",
+    inviteCode: "Codice invito",
+    authFootnote: "Crittografato con TLS 1.3 · Nessun account esterno richiesto",
+    createCharTitle: "Scegli la tua Casa",
+    createCharSub: "Personalizzerai volto e capelli direttamente nel gioco al primo accesso.",
+    traitGryf: "Coraggio e Audacia",
+    traitSlyth: "Ambizione e Astuzia",
+    traitRaven: "Saggezza e Ingegno",
+    traitHuff: "Lealtà e Dedizione",
+    wizard: "Mago",
+    witch: "Strega",
+    createCharBtn: "Crea personaggio",
+    readyLabel: "PRONTO PER HOGWARTS",
+    gameInstall: "Installazione gioco",
+    serverAddr: "Indirizzo server",
+    ratesLabel: "Moltiplicatori server",
+    playBtn: "GIOCA",
+    serversTitle: "Elenco server",
+    serversSub: "Seleziona il tuo server LAN o aggiungi un indirizzo.",
+    addServer: "+ Aggiungi server",
+    serverName: "Nome server",
+    save: "Salva",
+    hostTitle: "Controllo Server LAN",
+    hostSub: "Ospita il tuo mondo di Hogwarts su questo PC (Porta 7777 TCP e UDP).",
+    startServer: "Avvia server",
+    stopServer: "Ferma server",
+    status: "Stato",
+    lanAddress: "Indirizzo LAN da condividere",
+    copy: "Copia",
+    tlsFingerprint: "Impronta TLS (SHA-256)",
+    serverLog: "Log server in tempo reale",
+    serverAutoClose: "Chiude MySQL in modo pulito all'uscita",
+    online: "Online",
+    offline: "Server offline",
+    checking: "Verifica server…",
+    players: "giocatori",
+    noPvp: "No PvP",
+    pvp: "PvP",
+    pvpEnforced: "PvP con XP",
+    gameOk: "Hogwarts Legacy pronto",
+    gameMissing: "Non trovato",
+    lookSaved: "Aspetto salvato",
+    lookNew: "Editor nel gioco",
+    passMismatch: "Le password non coincidono.",
+    pickHouse: "Scegli prima una Casa.",
+    hostRunning: "Attivo (Porta 7777)",
+    hostStarting: "Avvio (MySQL e mondo)…",
+    hostStopped: "Fermo",
+    copied: "Copiato negli appunti!",
+    steps: ["Avvio", "Mod caricato", "Connesso", "Mondo", "In gioco"],
+    remove: "Rimuovi",
+    selected: "Attivo",
+    hostQuickOn: "Server LAN attivo",
+    hostQuickOff: "Server LAN spento",
+    stop: "Ferma",
+    start: "Avvia",
+    certOld: "Vecchio",
+    certNew: "Nuovo",
+    rememberPassword: "Ricorda password",
+    adminPlayersTitle: "Giocatori e Statistiche (Live)",
+    adminStartFirst: "Avvia il server LAN per modificare oro, XP e livello in tempo reale.",
+    adminNoPlayers: "Nessun account registrato su questo server.",
+    adminLevel: "Livello",
+    adminXp: "XP",
+    adminGold: "Oro",
+    adminOnline: "Online in gioco",
+    adminOffline: "Offline",
+    adminSavedLive: "Statistiche aggiornate in gioco e su MySQL!",
+    adminSavedDb: "Statistiche salvate su MySQL.",
+    adminDelChar: "Elimina pers.",
+    adminDelCharConfirm: "Confermi eliminazione?",
+    adminDelCharDone: "Personaggio eliminato!",
+    adminDelAccTip: "Elimina account e personaggio",
+    adminDelAccConfirm: "Eliminare account?",
+    adminDelAccDone: "Account e personaggio eliminati.",
+    updateCheck: "Controlla aggiornamenti",
+    updateChecking: "Controllo GitHub…",
+    updateAvailable: "Aggiornamento disponibile",
+    updateOpen: "Vedi e aggiorna",
+    updateModalKicker: "AGGIORNAMENTO GITHUB",
+    updateLater: "Più tardi",
+    updateInstall: "Aggiorna e riavvia ora",
+    updateInstalling: "Aggiornamento…",
+    updateUpToDate: "Arcantia è aggiornato",
+    updateNoNotes: "Nessuna nota di rilascio.",
+    updateBadgeNew: "NUOVO",
+  },
 };
 
 const HOUSE_COLORS = {
@@ -234,7 +638,50 @@ let state = {
 };
 
 const $ = (id) => document.getElementById(id);
-const t = (key) => (STRINGS[state.lang] || STRINGS.de)[key] || key;
+const SUPPORTED_ISO_TAGS = new Set([
+  "de", "en", "fr", "es", "pt", "it", "nl", "sv", "da", "no", "fi", "pl", "cs", "hu", "ro", "tr", "ru", "uk", "ja", "ko", "zh",
+]);
+const t = (key) => {
+  const dict = STRINGS[state.lang];
+  if (dict && dict[key] !== undefined) return dict[key];
+  if (state.lang !== "de" && STRINGS.en && STRINGS.en[key] !== undefined) return STRINGS.en[key];
+  return STRINGS.de[key] || key;
+};
+
+function localizeMultilingual(raw) {
+  if (!raw || typeof raw !== "string" || !raw.includes(" :: ")) return raw || "";
+  const wanted = state.lang || "de";
+  let baseDe = null;
+  let enFallback = null;
+  let exact = null;
+  const parts = raw.split(" :: ");
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i].trim();
+    if (!p) continue;
+    const colon = p.indexOf(":");
+    if (colon > 0) {
+      const tag = p.slice(0, colon);
+      if (SUPPORTED_ISO_TAGS.has(tag)) {
+        const body = p.slice(colon + 1).trim();
+        if (!body) continue;
+        if (tag === wanted && !exact) exact = body;
+        if (tag === "en" && !enFallback) enFallback = body;
+        if (tag === "de" && !baseDe) baseDe = body;
+        continue;
+      }
+    }
+    if (i === 0) {
+      baseDe = p;
+      if (wanted === "de" && !exact) exact = p;
+    } else if (i === 1 && !enFallback) {
+      enFallback = p;
+      if (wanted === "en" && !exact) exact = p;
+    }
+  }
+  if (exact) return exact;
+  if (wanted !== "de" && enFallback) return enFallback;
+  return baseDe || enFallback || raw;
+}
 
 let toastTimer = null;
 function showToast(msg, isError = false) {
@@ -247,13 +694,15 @@ function showToast(msg, isError = false) {
 }
 
 function applyI18n() {
+  document.documentElement.lang = state.lang || "de";
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const key = el.getAttribute("data-i18n");
     el.textContent = t(key);
   });
-  document.querySelectorAll(".lang-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.lang === state.lang);
-  });
+  const sel = $("lang-select");
+  if (sel && sel.value !== state.lang) {
+    sel.value = state.lang;
+  }
   renderAll();
 }
 
@@ -301,7 +750,8 @@ function renderAll() {
   renderUpdateUi();
 
   // Hero Header
-  $("hero-server-name").textContent = (probe && probe.status === "online" && probe.server_name) || (srv ? srv.name : "Arcantia");
+  const rawServerName = (probe && probe.status === "online" && probe.server_name) || (srv ? srv.name : "Arcantia");
+  $("hero-server-name").textContent = localizeMultilingual(rawServerName);
   const dot = $("hero-status-dot");
   dot.className = "pulse-dot";
   if (!probe) {
@@ -313,7 +763,7 @@ function renderAll() {
     dot.classList.add("on");
     $("hero-status-text").textContent = `${t("online")} · ${probe.players_online}/${probe.max_players} ${t("players")} · ${probe.ping_ms} ms`;
     $("hero-pvp").textContent = pvpLabel(probe.pvp_mode);
-    $("hero-motd").textContent = probe.motd || "";
+    $("hero-motd").textContent = localizeMultilingual(probe.motd || "");
   } else if (probe.status === "mismatch") {
     dot.classList.add("warn");
     $("hero-status-text").textContent = t("certChangedTitle");
@@ -681,7 +1131,22 @@ async function pollModStatus() {
 async function init() {
   const data = await invoke("get_init_state");
   state.config = data.config;
-  state.lang = data.config.lang === "en" ? "en" : "de";
+  if (data.custom_locales && typeof data.custom_locales === "object") {
+    const sel = $("lang-select");
+    for (const [code, entry] of Object.entries(data.custom_locales)) {
+      if (entry && typeof entry.strings === "object") {
+        STRINGS[code] = Object.assign({}, STRINGS.en, STRINGS[code] || {}, entry.strings);
+        if (sel && !sel.querySelector(`option[value="${code}"]`)) {
+          const opt = document.createElement("option");
+          opt.value = code;
+          opt.textContent = entry.label || `${code.toUpperCase()} · ${code}`;
+          sel.appendChild(opt);
+        }
+      }
+    }
+  }
+  const savedLang = (data.config.lang || "de").toLowerCase();
+  state.lang = STRINGS[savedLang] ? savedLang : "de";
   state.session = data.session;
   state.canHost = data.can_host;
   state.lanIp = data.lan_ip;
@@ -824,14 +1289,15 @@ document.querySelectorAll(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
 
-document.querySelectorAll(".lang-btn").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    state.lang = btn.dataset.lang;
+const langSelect = $("lang-select");
+if (langSelect) {
+  langSelect.addEventListener("change", async () => {
+    state.lang = langSelect.value || "de";
     await invoke("set_language", { lang: state.lang });
     applyI18n();
     pollHost();
   });
-});
+}
 
 $("btn-refresh-hero").addEventListener("click", () => probeOne(state.config.selected));
 

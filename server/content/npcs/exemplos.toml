@@ -1,10 +1,13 @@
-# NPCs & Händler (DE / EN) — siehe content/README.md
-# NPCs & merchants (DE / EN) — see content/README.md
+# NPCs & Händler (DE / EN / FR / ES / PT / IT) — siehe content/README.md
 
 [[npc]]
 id = "vendedor_de_pocoes"
 name = "Meister-Alchemistin Ilda"
 name_en = "Master Alchemist Ilda"
+name_fr = "Maître alchimiste Ilda"
+name_es = "Maestra alquimista Ilda"
+name_pt = "Mestre alquimista Ilda"
+name_it = "Maestra alchimista Ilda"
 archetype = "BP_Student_C:LeonaPeck"
 role = "merchant"
 dialogue = [
@@ -14,6 +17,22 @@ dialogue = [
 dialogue_en = [
   "Welcome! Fresh potions, straight from the cauldron.",
   "Only fire harms the Inferi to the north — stock up before heading out!",
+]
+dialogue_fr = [
+  "Bienvenue ! Des potions fraîches, tout droit sorties du chaudron.",
+  "Seul le feu blesse les Inferi au nord — faites le plein avant de partir !",
+]
+dialogue_es = [
+  "¡Bienvenidos! Pociones frescas, recién salidas del caldero.",
+  "Solo el fuego daña a los Inferi del norte — ¡abasteceos bien antes de salir!",
+]
+dialogue_pt = [
+  "Bem-vindos! Poções frescas, direto do caldeirão.",
+  "Só o fogo fere os Inferi ao norte — abasteçam-se antes de partir!",
+]
+dialogue_it = [
+  "Benvenuti! Pozioni fresche, appena tolte dal calderone.",
+  "Solo il fuoco ferisce gli Inferi a nord — fate scorta prima di partire!",
 ]
 shop = [
   { item = "pocao_wiggenweld", price = 120 },
@@ -27,6 +46,10 @@ shop = [
 id = "kuriositaeten_haendler"
 name = "Kuriositätenhändler Crispin"
 name_en = "Curio Merchant Crispin"
+name_fr = "Marchand de curiosités Crispin"
+name_es = "Mercader de curiosidades Crispin"
+name_pt = "Mercador de curiosidades Crispin"
+name_it = "Mercante di curiosità Crispin"
 archetype = "BP_Student_C:AugustusHill"
 role = "merchant"
 dialogue = [
@@ -36,6 +59,22 @@ dialogue = [
 dialogue_en = [
   "Rare elixirs and adventurer supplies for the bold!",
   "Anyone facing the Acromantula or the Armored Troll needs top reserves.",
+]
+dialogue_fr = [
+  "Élixirs rares et provisions d'aventuriers pour les audacieux !",
+  "Face à l'Acromantule ou au Troll en armure, il faut les meilleures réserves.",
+]
+dialogue_es = [
+  "¡Elixires raros y provisiones para aventureros valientes!",
+  "Quien se enfrente a la Acromántula o al Trol acorazado necesita buenas reservas.",
+]
+dialogue_pt = [
+  "Elixires raros e suprimentos para aventureiros ousados!",
+  "Quem enfrentar a Acromântula ou o Trasgo blindado precisa das melhores reservas.",
+]
+dialogue_it = [
+  "Elisir rari e scorte per avventurieri coraggiosi!",
+  "Chi affronta l'Acromantula o il Troll corazzato ha bisogno delle migliori riserve.",
 ]
 shop = [
   { item = "pocao_wiggenweld", price = 115 },
@@ -47,6 +86,10 @@ shop = [
 id = "kampfmeister_lucan"
 name = "Duellmeister Lucan"
 name_en = "Duel Master Lucan"
+name_fr = "Maître de duel Lucan"
+name_es = "Maestro de duelo Lucan"
+name_pt = "Mestre de duelo Lucan"
+name_it = "Maestro di duello Lucan"
 archetype = "BP_Student_C:AugustusHill"
 role = "trainer"
 attitude = "friendly"
@@ -58,14 +101,38 @@ dialogue_en = [
   "Practice makes perfect! Every new level unlocks stronger combat spells.",
   "Combine Levioso, Accio, and Descendo with fire magic like Confringo or Bombarda.",
 ]
+dialogue_fr = [
+  "C'est en forgeant qu'on devient sorcier ! Chaque niveau débloque des sorts plus puissants.",
+  "Combinez Levioso, Accio et Descendo avec la magie du feu comme Confringo ou Bombarda.",
+]
+dialogue_es = [
+  "¡La práctica hace al maestro! Cada nivel desbloquea hechizos más poderosos.",
+  "Combinad Levioso, Accio y Descendo con magia de fuego como Confringo o Bombarda.",
+]
+dialogue_pt = [
+  "A prática leva à perfeição! Cada novo nível libera feitiços mais fortes.",
+  "Combinem Levioso, Accio e Descendo com magia de fogo como Confringo ou Bombarda.",
+]
+dialogue_it = [
+  "La pratica rende perfetti! Ogni livello sblocca incantesimi più potenti.",
+  "Combinate Levioso, Accio e Descendo con la magia del fuoco come Confringo o Bombarda.",
+]
 
 [[npc]]
 id = "guarda_da_ponte"
 name = "Brückenwächter"
 name_en = "Bridge Warden"
+name_fr = "Gardien du pont"
+name_es = "Guardián del puente"
+name_pt = "Guardião da ponte"
+name_it = "Guardiano del ponte"
 archetype = "BP_Student_C:AugustusHill"
 role = "guard"
 attitude = "neutral"
 invulnerable = false
 dialogue = ["Haltet eure Zauberstäbe bereit — hinter Hogsmeade lauern Trolle und Kobolde."]
 dialogue_en = ["Keep your wands ready — trolls and goblins lurk beyond Hogsmeade."]
+dialogue_fr = ["Gardez vos baguettes prêtes — trolls et gobelins rôdent au-delà de Pré-au-Lard."]
+dialogue_es = ["Mantened las varitas listas — troles y duendes acechan más allá de Hogsmeade."]
+dialogue_pt = ["Mantenham as varinhas prontas — trasgos e duendes espreitam além de Hogsmeade."]
+dialogue_it = ["Tenete pronte le bacchette — troll e goblin si aggirano oltre Hogsmeade."]

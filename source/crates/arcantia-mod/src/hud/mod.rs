@@ -810,12 +810,7 @@ impl Hud {
             ConnectionState::Connected => (None, EMERALD_TOP),
             ConnectionState::Reconnecting { attempt, retry_at } => {
                 let secs = retry_at.saturating_duration_since(now).as_secs();
-                let txt = if crate::lang::is_en() {
-                    format!("Reconnecting #{attempt} ({secs}s)")
-                } else {
-                    format!("Neuverbindung #{attempt} ({secs}s)")
-                };
-                (Some(txt), palette::WARN)
+                (Some(crate::lang::fmt_reconnecting(*attempt, secs)), palette::WARN)
             }
             ConnectionState::Disconnected(reason) => (
                 Some(format!(
@@ -872,11 +867,7 @@ impl Hud {
             TextStyle::heading(19.0, title_color),
         );
         if self.level > 0 {
-            let lvl = if crate::lang::is_en() {
-                format!("Lv. {}", self.level)
-            } else {
-                format!("St. {}", self.level)
-            };
+            let lvl = crate::lang::fmt_level_badge(self.level);
             f.text(
                 x + w - 18.0,
                 y + 5.0,
@@ -1663,16 +1654,8 @@ impl Hud {
         );
         let hint = if offers.is_empty() {
             crate::lang::t("Esc schließt", "Esc to close").to_owned()
-        } else if crate::lang::is_en() {
-            format!(
-                "1–9 buy  ·  Esc close  ·  you have {} Gold",
-                self.inventory.gold
-            )
         } else {
-            format!(
-                "1–9 kaufen  ·  Esc schließt  ·  du hast {} Gold",
-                self.inventory.gold
-            )
+            crate::lang::fmt_shop_footer(self.inventory.gold)
         };
         f.text(
             x + width / 2.0,

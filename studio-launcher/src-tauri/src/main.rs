@@ -47,6 +47,14 @@ struct SessionDto {
     character: Option<CharacterDto>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomLocaleDto {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    strings: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
 #[derive(Serialize)]
 struct InitStateDto {
     config: LauncherConfig,
@@ -57,6 +65,7 @@ struct InitStateDto {
     os: &'static str,
     protocol_version: u16,
     app_version: String,
+    custom_locales: std::collections::BTreeMap<String, CustomLocaleDto>,
 }
 
 #[derive(Serialize)]
@@ -152,6 +161,43 @@ fn session_to_dto(s: &SessionState) -> SessionDto {
     }
 }
 
+fn load_custom_locales() -> std::collections::BTreeMap<String, CustomLocaleDto> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.join("locales"));
+        if let Some(grand) = parent.parent() {
+            dirs.push(grand.join("locales"));
+        }
+    }
+    if let Some(proj) = directories::ProjectDirs::from("org", "arcantia", "launcher") {
+        dirs.push(proj.config_dir().join("locales"));
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let code = arcantia_protocol::normalize_lang(stem);
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(dto) = serde_json::from_str::<CustomLocaleDto>(&text)
+            {
+                out.insert(code, dto);
+            }
+        }
+    }
+    out
+}
+
 #[tauri::command]
 fn get_init_state(state: State<'_, AppState>) -> InitStateDto {
     let cfg = state.config.lock().unwrap().clone();
@@ -170,13 +216,14 @@ fn get_init_state(state: State<'_, AppState>) -> InitStateDto {
         os: if cfg!(windows) { "Windows" } else { "Linux" },
         protocol_version: PROTOCOL_VERSION,
         app_version: updater::CURRENT_VERSION.to_owned(),
+        custom_locales: load_custom_locales(),
     }
 }
 
 #[tauri::command]
 fn set_language(lang: String, state: State<'_, AppState>) -> Result<(), String> {
     let mut cfg = state.config.lock().unwrap();
-    cfg.lang = if lang == "en" { "en".into() } else { "de".into() };
+    cfg.lang = arcantia_protocol::normalize_lang(&lang);
     cfg.save()
 }
 

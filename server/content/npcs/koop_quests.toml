@@ -1,20 +1,43 @@
-# Quest-NPC für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN)
-# Quest NPC for the co-op questline "Shadows over Hogsmeade" (DE / EN)
+# Quest-NPC für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN / FR / ES / PT / IT)
 
 [[npc]]
 id = "chronist_thaddeus"
 name = "Chronist Thaddeus"
 name_en = "Chronicler Thaddeus"
+name_fr = "Chroniqueur Thaddeus"
+name_es = "Cronista Thaddeus"
+name_pt = "Cronista Thaddeus"
+name_it = "Cronista Thaddeus"
 archetype = "BP_Student_C:ThaddeusTravers"
 role = "quest_giver"
 attitude = "friendly"
 dialogue = [
   "Endlich seid ihr hier! Rund um Hogsmeade sammeln sich dunkle Kreaturen.",
   "Tippt /quest im Chat für euer Koop-Kapitel oder /tpquest für die Schnellreise zum Ziel.",
-  "Mit /zusammen könnt ihr euch außerdem jederzeit direkt zueinander teleportieren!",
+  "Mit /zusammen (/together) könnt ihr euch jederzeit direkt zueinander teleportieren!",
 ]
 dialogue_en = [
   "At last you are here! Dark creatures are gathering all around Hogsmeade.",
   "Type /quest in chat to view your co-op chapter, or /tpquest to fast-travel to the objective.",
-  "Use /zusammen anytime to teleport straight to your partner!",
+  "Use /together (/zusammen) anytime to teleport straight to your partner!",
+]
+dialogue_fr = [
+  "Enfin vous voilà ! Des créatures obscures se rassemblent autour de Pré-au-Lard.",
+  "Tapez /quest dans le chat pour voir votre chapitre coop ou /tpquest pour vous y rendre.",
+  "Utilisez /together à tout moment pour vous téléporter auprès de votre partenaire !",
+]
+dialogue_es = [
+  "¡Por fin estáis aquí! Criaturas oscuras se reúnen alrededor de Hogsmeade.",
+  "Escribid /quest en el chat para ver vuestro capítulo cooperativo o /tpquest para viajar al objetivo.",
+  "¡Usad /together en cualquier momento para teletransportaros junto a vuestro compañero!",
+]
+dialogue_pt = [
+  "Finalmente chegaram! Criaturas sombrias estão se reunindo ao redor de Hogsmeade.",
+  "Digitem /quest no chat para ver o capítulo cooperativo ou /tpquest para viajar até o objetivo.",
+  "Usem /together a qualquer momento para se teleportar diretamente ao seu parceiro!",
+]
+dialogue_it = [
+  "Finalmente siete qui! Creature oscure si stanno radunando intorno a Hogsmeade.",
+  "Scrivete /quest in chat per vedere il capitolo coop o /tpquest per viaggiare all'obiettivo.",
+  "Usate /together in qualsiasi momento per teletrasportarvi dal vostro compagno!",
 ]

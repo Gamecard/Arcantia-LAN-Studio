@@ -61,8 +61,8 @@ pub fn write_launch_ticket(
     std::fs::rename(&tmp, &path).map_err(|e| {
         format!("{}: {e}", i18n::tr(lang, "Ticket konnte nicht gespeichert werden", "Could not save ticket"))
     })?;
-    // Gewählte Sprache und Host-NPC-Sync-Flag für arcantia_mod.dll mitschreiben
-    let _ = std::fs::write(dir.join("lang.txt"), if i18n::is_en(lang) { "en" } else { "de" });
+    // Gewählte Sprache (z. B. de, en, fr, es, pt, it oder eigene Locale) und Host-NPC-Sync-Flag für arcantia_mod.dll mitschreiben
+    let _ = std::fs::write(dir.join("lang.txt"), arcantia_protocol::normalize_lang(lang));
     let _ = std::fs::write(dir.join("host_npc_sync.txt"), if host_npc_sync { "1" } else { "0" });
     Ok(path)
 }

@@ -1,12 +1,15 @@
-# Kartenschicht für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN)
-# Map layer for the co-op questline "Shadows over Hogsmeade" (DE / EN)
+# Kartenschicht für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN / FR / ES / PT / IT)
 
-# --- Schnellreise-Wegpunkte (Menü im Spiel: F8) / Fast-travel waypoints (F8) ---
+# --- Schnellreise-Wegpunkte (Menü im Spiel: F8) ---
 
 [[waypoint]]
 id = "wp_treffplatz"
 name = "Treffplatz"
 name_en = "Meeting Square"
+name_fr = "Place de rencontre"
+name_es = "Plaza de encuentro"
+name_pt = "Praça do Encontro"
+name_it = "Piazza del ritrovo"
 position = [357102.0, -455967.0, -78069.0]
 unlocked = true
 
@@ -14,6 +17,10 @@ unlocked = true
 id = "wp_hogsmeade"
 name = "Hogsmeade-Dorfplatz"
 name_en = "Hogsmeade Village Square"
+name_fr = "Place du village de Pré-au-Lard"
+name_es = "Plaza de Hogsmeade"
+name_pt = "Praça de Hogsmeade"
+name_it = "Piazza di Hogsmeade"
 position = [385297.0, -521900.0, -81896.0]
 yaw = 180.0
 discover_radius = 2000.0
@@ -25,6 +32,10 @@ archetype = "BP_FastTravel_Brazier_C"
 id = "wp_nordruinen"
 name = "Nördlicher Waldpfad"
 name_en = "Northern Forest Trail"
+name_fr = "Sentier forestier du nord"
+name_es = "Sendero del bosque norte"
+name_pt = "Trilha da floresta norte"
+name_it = "Sentiero della foresta nord"
 position = [393250.0, -513400.0, -82620.0]
 yaw = 45.0
 discover_radius = 2000.0
@@ -32,12 +43,12 @@ arrival = [393100.0, -513200.0, -82620.0]
 arrival_yaw = 45.0
 archetype = "BP_FastTravel_Brazier_C"
 
-# --- Quest- & Jagd-Zonen / Quest & hunting zones ---
+# --- Quest- & Jagd-Zonen ---
 
 [[zone]]
 id = "zone_hogsmeade"
 name = "Hogsmeade"
-name_en = "Hogsmeade"
+name_fr = "Pré-au-Lard"
 shape = "circle"
 center = [385400.0, -521800.0, -81900.0]
 radius = 2600.0
@@ -49,6 +60,10 @@ respawn = [385297.0, -521600.0, -81896.0]
 id = "zone_spinnenwald"
 name = "Spinnennest am Waldrand"
 name_en = "Spider Nest at Forest Edge"
+name_fr = "Nid d'araignées à l'orée"
+name_es = "Nido de arañas del bosque"
+name_pt = "Ninho de aranhas na orla"
+name_it = "Nido di ragni al margine"
 shape = "circle"
 center = [388500.0, -518500.0, -81900.0]
 radius = 2200.0
@@ -60,6 +75,10 @@ respawn = [385297.0, -521600.0, -81896.0]
 id = "zone_trollbruecke"
 name = "Trollbrücke"
 name_en = "Troll Bridge"
+name_fr = "Pont du troll"
+name_es = "Puente del trol"
+name_pt = "Ponte do trasgo"
+name_it = "Ponte del troll"
 shape = "circle"
 center = [386500.0, -524500.0, -81900.0]
 radius = 2200.0
@@ -71,6 +90,10 @@ respawn = [385297.0, -521600.0, -81896.0]
 id = "zone_hochtal"
 name = "Östliches Hochtal"
 name_en = "Eastern High Valley"
+name_fr = "Haute vallée de l'est"
+name_es = "Valle alto oriental"
+name_pt = "Vale alto oriental"
+name_it = "Alta valle orientale"
 shape = "circle"
 center = [398000.0, -516000.0, -82250.0]
 radius = 2600.0
@@ -78,13 +101,17 @@ safe = false
 announce = true
 respawn = [385297.0, -521600.0, -81896.0]
 
-# --- Koop-Schatztruhen / Co-op treasure chests ---
+# --- Koop-Schatztruhen ---
 
 [[object]]
 id = "truhe_hogsmeade"
 type = "chest"
 name = "Versteckte Truhe von Hogsmeade"
 name_en = "Hidden Chest of Hogsmeade"
+name_fr = "Coffre caché de Pré-au-Lard"
+name_es = "Cofre oculto de Hogsmeade"
+name_pt = "Baú escondido de Hogsmeade"
+name_it = "Forziere nascosto di Hogsmeade"
 archetype = "BP_M_TreasureChest_C"
 position = [385650.0, -521300.0, -81896.0]
 [object.chest]
@@ -101,6 +128,10 @@ id = "truhe_spinnenwald"
 type = "chest"
 name = "Beutetruhe im Spinnennest"
 name_en = "Spider Nest Spoils Chest"
+name_fr = "Coffre du nid d'araignées"
+name_es = "Cofre del nido de arañas"
+name_pt = "Baú do ninho de aranhas"
+name_it = "Forziere del nido di ragni"
 archetype = "BP_M_TreasureChest_C"
 position = [388700.0, -518200.0, -81900.0]
 [object.chest]
@@ -118,6 +149,10 @@ id = "truhe_ruinen"
 type = "chest"
 name = "Verfluchte Waldpfad-Truhe"
 name_en = "Cursed Forest Trail Chest"
+name_fr = "Coffre maudit du sentier"
+name_es = "Cofre maldito del sendero"
+name_pt = "Baú amaldiçoado da trilha"
+name_it = "Forziere maledetto del sentiero"
 archetype = "BP_M_TreasureChest_C"
 position = [393320.0, -513050.0, -82625.0]
 [object.chest]
@@ -129,16 +164,24 @@ gold = { min = 120, max = 200 }
 respawn_secs = 600
 shared = false
 
-# --- Wegweiser am Treffplatz / Quest signpost at Meeting Square ---
+# --- Wegweiser am Treffplatz ---
 
 [[object]]
 id = "schild_quests"
 type = "label"
 name = "Quest-Hinweis"
 name_en = "Quest Guide"
+name_fr = "Guide de quête"
+name_es = "Guía de misión"
+name_pt = "Guia de missão"
+name_it = "Guida missione"
 position = [357102.0, -455550.0, -77900.0]
 collision = false
 [object.label]
 text = "Koop-Story: Tippe /quest im Chat! (/tpquest & /zusammen)"
 text_en = "Co-op Story: Type /quest in chat! (/tpquest & /together)"
+text_fr = "Histoire Coop : Tapez /quest dans le chat ! (/tpquest & /together)"
+text_es = "Historia Coop: ¡Escribe /quest en el chat! (/tpquest y /together)"
+text_pt = "História Coop: Digite /quest no chat! (/tpquest e /together)"
+text_it = "Storia Coop: Scrivi /quest in chat! (/tpquest e /together)"
 color = [180, 235, 255, 255]

@@ -932,12 +932,8 @@ impl<'a> Client<'a> {
                 ));
                 self.hud.notify(text, NoticeKind::Good, now);
                 if level > self.level {
-                    let lvl_msg = if crate::lang::is_en() {
-                        format!("You reached level {level}!")
-                    } else {
-                        format!("Du hast Stufe {level} erreicht!")
-                    };
-                    self.hud.notify(lvl_msg, NoticeKind::Good, now);
+                    self.hud
+                        .notify(crate::lang::fmt_level_up(level), NoticeKind::Good, now);
                     self.loadout_at = Some(now);
                     self.announce = true;
                 }
@@ -970,20 +966,15 @@ impl<'a> Client<'a> {
                         .source
                         .map(|s| format!(" ({})", self.actor_name(s)))
                         .unwrap_or_default();
-                    let msg = if crate::lang::is_en() {
-                        format!("-{amount} HP{by}")
-                    } else {
-                        format!("-{amount} Leben{by}")
-                    };
-                    self.hud.notify(msg, NoticeKind::Bad, now);
+                    self.hud
+                        .notify(crate::lang::fmt_hp_loss(amount, &by), NoticeKind::Bad, now);
                 } else if event.source.is_some_and(|s| self.is_local(s)) {
                     let name = self.actor_name(event.target);
-                    let msg = if crate::lang::is_en() {
-                        format!("{amount} damage to {name}")
-                    } else {
-                        format!("{amount} Schaden an {name}")
-                    };
-                    self.hud.notify(msg, NoticeKind::Good, now);
+                    self.hud.notify(
+                        crate::lang::fmt_damage_dealt(amount, &name),
+                        NoticeKind::Good,
+                        now,
+                    );
                 }
             }
             ServerMessage::VitalsChanged { actor, vitals } => self.apply_vitals(actor, vitals),
@@ -993,12 +984,8 @@ impl<'a> Client<'a> {
                     .unwrap_or_default();
                 if self.is_local(actor) {
                     self.hud.set_dead(true);
-                    let msg = if crate::lang::is_en() {
-                        format!("You were defeated{by}")
-                    } else {
-                        format!("Du wurdest besiegt{by}")
-                    };
-                    self.hud.notify(msg, NoticeKind::Bad, now);
+                    self.hud
+                        .notify(crate::lang::fmt_you_defeated(&by), NoticeKind::Bad, now);
                 } else {
                     if let Actor::Entity(id) = actor
                         && let Some(e) = self.entities.get(id)
@@ -1025,11 +1012,7 @@ impl<'a> Client<'a> {
                     } else {
                         NoticeKind::Info
                     };
-                    let msg = if crate::lang::is_en() {
-                        format!("{name} was defeated{by}")
-                    } else {
-                        format!("{name} wurde besiegt{by}")
-                    };
+                    let msg = crate::lang::fmt_actor_defeated(&name, &by);
                     self.hud.notify(msg, kind, now);
                 }
             }
@@ -1105,6 +1088,9 @@ impl<'a> Client<'a> {
                 for line in &mut dialogue.lines {
                     *line = crate::lang::localize(line);
                 }
+                for offer in &mut dialogue.shop {
+                    offer.name = crate::lang::localize(&offer.name);
+                }
                 // Einheitlich ALLE NPC-Dialoge (reine Gespräche UND Händler wie Meister-Alchemistin
                 // Ilda) über das echte Hogwarts-Legacy-Popup (`ShowOkPopup`) öffnen; das 2D-Overlay
                 // dient nur noch als Notfall-Fallback, falls das native Popup gerade blockiert ist.
@@ -1123,11 +1109,7 @@ impl<'a> Client<'a> {
                 total_price,
             } => {
                 let name = self.hud.item_name(&item);
-                let msg = if crate::lang::is_en() {
-                    format!("Purchased: {quantity}× {name} for {total_price} Gold")
-                } else {
-                    format!("Gekauft: {quantity}× {name} für {total_price} Gold")
-                };
+                let msg = crate::lang::fmt_purchased(quantity, &name, total_price);
                 self.hud.notify(msg, NoticeKind::Good, now);
                 if let Some(dialogue) = self.native_dialogue.as_mut() {
                     for offer in &mut dialogue.shop {
@@ -2216,34 +2198,15 @@ fn format_native_dialogue_body(dialogue: &arcantia_protocol::Dialogue, gold: u64
     }
     let offers: Vec<_> = dialogue.shop.iter().take(9).collect();
     if !offers.is_empty() {
-        let mut block = String::new();
-        if crate::lang::is_en() {
-            block.push_str(&format!("— Offers  (Your Gold: {gold}) —"));
-        } else {
-            block.push_str(&format!("— Angebote  (Dein Gold: {gold}) —"));
-        }
+        let mut block = crate::lang::fmt_popup_offers_header(gold);
         for (i, offer) in offers.iter().enumerate() {
             let num = i + 1;
             block.push_str(&format!("\n[{num}]  {}  ·  {} Gold", offer.name, offer.price));
             if let Some(stock) = offer.stock {
-                if crate::lang::is_en() {
-                    block.push_str(&format!("  (Stock: {stock})"));
-                } else {
-                    block.push_str(&format!("  (Vorrat: {stock})"));
-                }
+                block.push_str(&crate::lang::fmt_popup_stock(stock));
             }
         }
-        let hint = if offers.len() == 1 {
-            if crate::lang::is_en() {
-                "Press 1 to buy  ·  OK / Esc to close".to_owned()
-            } else {
-                "Taste 1 zum Kaufen  ·  OK / Esc zum Schließen".to_owned()
-            }
-        } else if crate::lang::is_en() {
-            format!("Press 1–{} to buy  ·  OK / Esc to close", offers.len())
-        } else {
-            format!("Taste 1–{} zum Kaufen  ·  OK / Esc zum Schließen", offers.len())
-        };
+        let hint = crate::lang::fmt_popup_buy_hint(offers.len());
         block.push_str("\n\n");
         block.push_str(&hint);
         parts.push(block);

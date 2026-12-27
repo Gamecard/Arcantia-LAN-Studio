@@ -1,11 +1,5 @@
-# Basiskarte des Servers (DE / EN) — alle .toml in mapa/ werden als Schichten zusammengeführt.
-# Base server map (DE / EN) — all .toml files in mapa/ are merged as layers.
-#
-# Zweisprachigkeit / Bilingual fields:
-#   `name` + optionales `name_en` (oder `name = "Deutsch :: English"`)
-#   `text` + optionales `text_en` bei `type = "label"`
-#
-# Koordinaten in cm [x, y, z] im Koordinatensystem von Hogwarts Legacy.
+# Basiskarte des Servers (DE / EN / FR / ES / PT / IT) — alle .toml in mapa/ werden zusammengeführt.
+# Base server map — all .toml files in mapa/ are merged as layers.
 
 # ---------------------------------------------------------------------------------------------
 # Sichere Startzone am Treffplatz / Safe starter zone at Meeting Square
@@ -14,6 +8,10 @@
 id = "praca_segura"
 name = "Treffplatz"
 name_en = "Meeting Square"
+name_fr = "Place de rencontre"
+name_es = "Plaza de encuentro"
+name_pt = "Praça do Encontro"
+name_it = "Piazza del ritrovo"
 shape = "circle"
 center = [357102.0, -455967.0, -78069.0]
 radius = 2500.0
@@ -26,20 +24,32 @@ id = "placa_da_praca"
 type = "label"
 name = "Willkommensschild"
 name_en = "Welcome Sign"
+name_fr = "Panneau de bienvenue"
+name_es = "Cartel de bienvenida"
+name_pt = "Placa de boas-vindas"
+name_it = "Cartello di benvenuto"
 position = [357102.0, -455700.0, -77900.0]
 collision = false
 [object.label]
 text = "Willkommen! Portal nach Hogsmeade im Süden."
 text_en = "Welcome! Portal to Hogsmeade to the south."
+text_fr = "Bienvenue ! Portail vers Pré-au-Lard au sud."
+text_es = "¡Bienvenidos! Portal a Hogsmeade al sur."
+text_pt = "Bem-vindos! Portal para Hogsmeade ao sul."
+text_it = "Benvenuti! Portale per Hogsmeade a sud."
 color = [255, 220, 150, 255]
 
 # ---------------------------------------------------------------------------------------------
-# Portale zwischen Treffplatz und Hogsmeade / Portals between Meeting Square and Hogsmeade
+# Portale zwischen Treffplatz und Hogsmeade
 # ---------------------------------------------------------------------------------------------
 [[teleport]]
 id = "praca_para_hogsmeade"
 name = "Nach Hogsmeade"
 name_en = "To Hogsmeade"
+name_fr = "Vers Pré-au-Lard"
+name_es = "Hacia Hogsmeade"
+name_pt = "Para Hogsmeade"
+name_it = "Verso Hogsmeade"
 position = [357102.0, -456700.0, -78069.0]
 radius = 150.0
 destination = [385297.0, -521400.0, -81896.0]
@@ -57,12 +67,20 @@ collision = false
 [object.label]
 text = "[Portal] Nach Hogsmeade"
 text_en = "[Portal] To Hogsmeade"
+text_fr = "[Portail] Vers Pré-au-Lard"
+text_es = "[Portal] Hacia Hogsmeade"
+text_pt = "[Portal] Para Hogsmeade"
+text_it = "[Portale] Verso Hogsmeade"
 color = [110, 225, 255, 255]
 
 [[teleport]]
 id = "hogsmeade_para_praca"
 name = "Zum Treffplatz"
 name_en = "To Meeting Square"
+name_fr = "Vers la Place de rencontre"
+name_es = "A la Plaza de encuentro"
+name_pt = "Para a Praça do Encontro"
+name_it = "Alla Piazza del ritrovo"
 position = [385800.0, -522500.0, -81952.0]
 radius = 150.0
 destination = [357102.0, -456200.0, -78069.0]
@@ -80,6 +98,10 @@ collision = false
 [object.label]
 text = "[Portal] Zum Treffplatz"
 text_en = "[Portal] To Meeting Square"
+text_fr = "[Portail] Place de rencontre"
+text_es = "[Portal] Plaza de encuentro"
+text_pt = "[Portal] Praça do Encontro"
+text_it = "[Portale] Piazza del ritrovo"
 color = [110, 225, 255, 255]
 
 # ---------------------------------------------------------------------------------------------

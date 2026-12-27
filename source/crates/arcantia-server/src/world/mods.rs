@@ -369,10 +369,20 @@ fn validate_mod_line(line: &str) -> Result<String, String> {
 }
 
 fn validate_bilingual_segment(seg: &str) -> Result<String, String> {
-    if let Some((de, en)) = seg.split_once(arcantia_protocol::BILINGUAL_SEP) {
-        let clean_de = validate::chat(de)?;
-        let clean_en = validate::chat(en)?;
-        Ok(format!("{clean_de}{}{clean_en}", arcantia_protocol::BILINGUAL_SEP))
+    if seg.contains(arcantia_protocol::BILINGUAL_SEP) {
+        let mut cleaned = Vec::new();
+        for part in seg.split(arcantia_protocol::BILINGUAL_SEP) {
+            if let Some((tag, body)) = arcantia_protocol::split_lang_tag(part) {
+                let c = validate::chat(body)?;
+                cleaned.push(format!("{tag}: {c}"));
+            } else {
+                cleaned.push(validate::chat(part)?);
+            }
+        }
+        if cleaned.is_empty() {
+            return Err("mensagem vazia".into());
+        }
+        Ok(cleaned.join(arcantia_protocol::BILINGUAL_SEP))
     } else {
         validate::chat(seg)
     }

@@ -78,39 +78,143 @@ pub const DEFAULT_PORT: u16 = 7777;
 /// Identificador de jogador atribuído pelo servidor durante a sessão.
 pub type PlayerId = u32;
 
-/// Einheitlicher Zweisprach-Trenner (`"Deutsch :: English"`) für Server-Inhalte, Karten-Texte und
-/// Quest-Meldungen. Fehlt der Trenner oder eine Seite, wird automatisch der vorhandene Text genutzt.
+/// Einheitlicher Mehrsprachen-Trenner (`"Deutsch :: en: English :: fr: Français ..."`) für
+/// Server-Inhalte, Karten-Texte und Quest-Meldungen. Auch das Kurzformat `"Deutsch :: English"`
+/// wird zu 100 % abwärtskompatibel unterstützt.
 pub const BILINGUAL_SEP: &str = " :: ";
 
-/// Wählt aus einem optional zweisprachigen Text (`"Deutsch :: English"`) die gewünschte Sprache
-/// (`is_en = false` → Deutsch, `is_en = true` → Englisch) mit automatischem Fallback.
-pub fn localize_bilingual(raw: &str, is_en: bool) -> &str {
-    if let Some((de, en)) = raw.split_once(BILINGUAL_SEP) {
-        let de = de.trim();
-        let en = en.trim();
-        if is_en {
-            if !en.is_empty() { en } else { de }
-        } else if !de.is_empty() {
-            de
-        } else {
-            en
-        }
+/// Anerkannte ISO-639-1-Sprachcodes für optionale `*_<code>`-Felder in Server-TOMLs
+/// (`name_en`, `name_fr`, `name_es`, `name_pt`, `name_it`, `name_nl`, ...) und `<code>:`-Segmente.
+pub const SUPPORTED_LANGS: &[&str] = &[
+    "de", "en", "fr", "es", "pt", "it", "nl", "sv", "da", "no", "fi", "pl", "cs", "hu", "ro", "tr",
+    "ru", "uk", "ja", "ko", "zh",
+];
+
+/// Normalisiert einen Sprachcode (`"EN"`, `"fr-FR"`, `"pt_BR"`) auf den kleingeschriebenen
+/// Primärcode (`"en"`, `"fr"`, `"pt"`). Ungültige/leere Eingaben fallen auf `"de"` zurück.
+pub fn normalize_lang(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let primary = trimmed
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if (2..=5).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_lowercase()) {
+        primary
     } else {
-        raw
+        "de".to_owned()
     }
 }
 
-/// Kombiniert einen deutschen Basistext mit einer optionalen englischen Übersetzung zu `"DE :: EN"`.
-/// Ist `en` leer, gleich `de` oder enthält `de` bereits `BILINGUAL_SEP`, bleibt `de` unverändert.
-pub fn make_bilingual(de: &str, en: Option<&str>) -> String {
-    let de_trim = de.trim();
-    let Some(en_raw) = en else {
-        return de.to_owned();
-    };
-    let en_trim = en_raw.trim();
-    if en_trim.is_empty() || de_trim.is_empty() || de_trim == en_trim || de.contains(BILINGUAL_SEP)
-    {
-        return de.to_owned();
+/// Trennt ein getaggtes Sprachsegment `"fr: Troll des montagnes"` in `("fr", "Troll des montagnes")`.
+/// Normale Wörter mit Doppelpunkt (`"BOSS: ..."`, `"Ziel: ..."`) werden nicht als Tag gewertet.
+pub fn split_lang_tag(seg: &str) -> Option<(&str, &str)> {
+    let trimmed = seg.trim();
+    let (tag, rest) = trimmed.split_once(':')?;
+    if SUPPORTED_LANGS.contains(&tag) {
+        Some((tag, rest.trim()))
+    } else {
+        None
     }
-    format!("{de_trim}{BILINGUAL_SEP}{en_trim}")
+}
+
+/// Wählt aus einem optional mehrsprachigen Text die gewünschte Sprache `lang` mit automatischer
+/// Fallback-Kette: **`Zielsprache → Englisch (en) → Deutsch (Basis)`**.
+///
+/// Unterstützt sowohl `"Deutsch :: English"` als auch beliebig viele Sprachen wie
+/// `"Bergtroll :: en: Mountain Troll :: fr: Troll des montagnes :: es: Trol de montaña"`.
+pub fn localize_multilingual<'a>(raw: &'a str, lang: &str) -> &'a str {
+    if !raw.contains(BILINGUAL_SEP) {
+        return raw;
+    }
+    let wanted = normalize_lang(lang);
+    let mut base_de: Option<&'a str> = None;
+    let mut en_fallback: Option<&'a str> = None;
+    let mut exact: Option<&'a str> = None;
+
+    for (idx, part) in raw.split(BILINGUAL_SEP).enumerate() {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((code, text)) = split_lang_tag(part) {
+            if text.is_empty() {
+                continue;
+            }
+            if code == wanted && exact.is_none() {
+                exact = Some(text);
+            }
+            if code == "en" && en_fallback.is_none() {
+                en_fallback = Some(text);
+            }
+            if code == "de" && base_de.is_none() {
+                base_de = Some(text);
+            }
+        } else if idx == 0 {
+            base_de = Some(part);
+            if wanted == "de" && exact.is_none() {
+                exact = Some(part);
+            }
+        } else if idx == 1 && en_fallback.is_none() {
+            // Abwärtskompatibles Kurzformat `"Deutsch :: English"`
+            en_fallback = Some(part);
+            if wanted == "en" && exact.is_none() {
+                exact = Some(part);
+            }
+        }
+    }
+
+    if let Some(hit) = exact {
+        return hit;
+    }
+    if wanted != "de"
+        && let Some(en) = en_fallback
+    {
+        return en;
+    }
+    base_de.or(en_fallback).unwrap_or(raw)
+}
+
+/// Wählt aus einem optional mehrsprachigen Text Deutsch (`false`) oder Englisch (`true`).
+pub fn localize_bilingual(raw: &str, is_en: bool) -> &str {
+    localize_multilingual(raw, if is_en { "en" } else { "de" })
+}
+
+/// Baut aus einem deutschen Basistext und beliebig vielen `(lang, text)`-Übersetzungen einen
+/// kompakten Mehrsprachen-String. Leere Übersetzungen werden übersprungen; sind alle angegebenen
+/// Übersetzungen identisch mit `base_de` (z. B. `"Confringo"`), bleibt `base_de` unverändert.
+pub fn make_multilingual(base_de: &str, translations: &[(&str, &str)]) -> String {
+    let de_trim = base_de.trim();
+    if de_trim.is_empty() || base_de.contains(BILINGUAL_SEP) {
+        return base_de.to_owned();
+    }
+    let non_empty: Vec<(&str, &str)> = translations
+        .iter()
+        .map(|(code, txt)| (*code, txt.trim()))
+        .filter(|(code, txt)| *code != "de" && !txt.is_empty())
+        .collect();
+    if non_empty.is_empty() || non_empty.iter().all(|(_, txt)| *txt == de_trim) {
+        return de_trim.to_owned();
+    }
+    // Wenn ausschließlich `en` gesetzt ist, bleibt das kompakte Kurzformat `"DE :: EN"` erhalten.
+    if non_empty.len() == 1 && non_empty[0].0 == "en" {
+        return format!("{de_trim}{BILINGUAL_SEP}{}", non_empty[0].1);
+    }
+    let mut out = de_trim.to_owned();
+    for (code, txt) in non_empty {
+        out.push_str(BILINGUAL_SEP);
+        out.push_str(code);
+        out.push_str(": ");
+        out.push_str(txt);
+    }
+    out
+}
+
+/// Kombiniert einen deutschen Basistext mit einer optionalen englischen Übersetzung zu `"DE :: EN"`.
+pub fn make_bilingual(de: &str, en: Option<&str>) -> String {
+    match en {
+        Some(e) => make_multilingual(de, &[("en", e)]),
+        None => de.to_owned(),
+    }
 }

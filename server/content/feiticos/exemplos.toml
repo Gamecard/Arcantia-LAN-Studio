@@ -1,20 +1,18 @@
-# Server-Zauberkatalog (DE / EN) — siehe content/README.md
-# Server spell catalog (DE / EN) — see content/README.md
+# Server-Zauberkatalog (Mehrsprachig: DE / EN / FR / ES / PT / IT) — siehe content/README.md
 #
-# Zweisprachigkeit ohne Mehrarbeit / Easy bilingual format:
-#   - `name` = Deutsch (Pflicht / required), `name_en` = Englisch (optional; fehlt es oder ist es
-#     gleich `name`, wird automatisch `name` verwendet — kein Fehler!).
-#   - Alternativ geht auch einzeilig: `name = "Deutsch :: English"`.
-#
-# Alle Zauber hier werden beim Erreichen von `level_required` automatisch im Spiel freigeschaltet
-# und vom Server mit Schaden/Heilung, Reichweite und Abklingzeit ausgewertet (maximal 64 Zauber).
+# Zaubernamen, die international identisch sind (z. B. Confringo, Expelliarmus, Bombarda), brauchen
+# nur `name = "..."` — kein unnötiges Kopieren nötig! Nur abweichende Namen setzen `name_<lang>`.
 
-# --- Stufe 1: Grundausstattung / Level 1: Core Spells ---
+# --- Stufe 1: Grundausstattung ---
 
 [[spell]]
 id = "atordoar"
 name = "Stupor"
 name_en = "Stupefy"
+name_fr = "Stupéfix"
+name_es = "Desmaius"
+name_pt = "Estupefaça"
+name_it = "Stupeficium"
 kind = "damage"
 school = "fisico"
 effect = "StupefySpellTool"
@@ -27,6 +25,10 @@ level_required = 1
 id = "basis_finisher"
 name = "Schwerer Basiszauber"
 name_en = "Heavy Basic Cast"
+name_fr = "Sort de base puissant"
+name_es = "Hechizo básico pesado"
+name_pt = "Feitiço básico pesado"
+name_it = "Incantesimo base pesante"
 kind = "damage"
 school = "fisico"
 effect = "BP_StupefyHeavySpell_C"
@@ -38,7 +40,6 @@ level_required = 1
 [[spell]]
 id = "rajada_explosiva"
 name = "Confringo"
-name_en = "Confringo"
 kind = "damage"
 school = "fogo"
 effect = "ConfringoSpellTool"
@@ -51,6 +52,10 @@ level_required = 1
 id = "remendo"
 name = "Reparo (Heilung)"
 name_en = "Reparo (Heal)"
+name_fr = "Reparo (Soin)"
+name_es = "Reparo (Curación)"
+name_pt = "Reparo (Cura)"
+name_it = "Reparo (Cura)"
 kind = "heal"
 school = "cura"
 effect = "ReparoSpellTool"
@@ -62,7 +67,6 @@ level_required = 1
 [[spell]]
 id = "accio"
 name = "Accio"
-name_en = "Accio"
 kind = "damage"
 school = "forca"
 effect = "AccioSpellTool"
@@ -74,7 +78,6 @@ level_required = 1
 [[spell]]
 id = "levioso"
 name = "Levioso"
-name_en = "Levioso"
 kind = "damage"
 school = "controle"
 effect = "LeviosoSpellTool"
@@ -87,6 +90,10 @@ level_required = 1
 id = "oppugno"
 name = "Alte-Magie-Wurf"
 name_en = "Ancient Magic Throw"
+name_fr = "Lancer de magie ancienne"
+name_es = "Lanzamiento de magia antigua"
+name_pt = "Arremesso de Magia Antiga"
+name_it = "Lancio di magia antica"
 kind = "damage"
 school = "fisico"
 effect = "OppugnoSpellTool"
@@ -95,12 +102,11 @@ range = 2300.0
 cooldown_secs = 4.0
 level_required = 1
 
-# --- Stufe 2–4: Kampf-, Macht- & Kontrollzauber / Level 2–4: Combat, Force & Control ---
+# --- Stufe 2–4: Kampf-, Macht- & Kontrollzauber ---
 
 [[spell]]
 id = "expelliarmus"
 name = "Expelliarmus"
-name_en = "Expelliarmus"
 kind = "damage"
 school = "fisico"
 effect = "ExpelliarmusSpellTool"
@@ -112,7 +118,6 @@ level_required = 2
 [[spell]]
 id = "flipendo"
 name = "Flipendo"
-name_en = "Flipendo"
 kind = "damage"
 school = "forca"
 effect = "FlipendoSpellTool"
@@ -124,7 +129,6 @@ level_required = 2
 [[spell]]
 id = "petrificus"
 name = "Petrificus Totalus"
-name_en = "Petrificus Totalus"
 kind = "damage"
 school = "controle"
 effect = "BP_StealthTakedownSpell_C"
@@ -136,7 +140,6 @@ level_required = 2
 [[spell]]
 id = "labareda"
 name = "Incendio"
-name_en = "Incendio"
 kind = "damage"
 school = "fogo"
 effect = "IncendioSpellTool"
@@ -148,7 +151,6 @@ level_required = 3
 [[spell]]
 id = "depulso"
 name = "Depulso"
-name_en = "Depulso"
 kind = "damage"
 school = "forca"
 effect = "DepulsoSpellTool"
@@ -160,7 +162,6 @@ level_required = 3
 [[spell]]
 id = "sopro_gelido"
 name = "Glacius"
-name_en = "Glacius"
 kind = "damage"
 school = "gelo"
 effect = "GlaciusSpellTool"
@@ -172,7 +173,6 @@ level_required = 4
 [[spell]]
 id = "descendo"
 name = "Descendo"
-name_en = "Descendo"
 kind = "damage"
 school = "forca"
 effect = "DescendoSpellTool"
@@ -181,12 +181,11 @@ range = 1950.0
 cooldown_secs = 6.0
 level_required = 4
 
-# --- Stufe 5–9: Fortgeschrittene Zauber / Level 5–9: Advanced Spells ---
+# --- Stufe 5–9: Fortgeschrittene Zauber ---
 
 [[spell]]
 id = "lamina_invisivel"
 name = "Diffindo"
-name_en = "Diffindo"
 kind = "damage"
 school = "fisico"
 effect = "DiffindoSpellTool"
@@ -198,7 +197,6 @@ level_required = 5
 [[spell]]
 id = "arresto_momentum"
 name = "Arresto Momentum"
-name_en = "Arresto Momentum"
 kind = "damage"
 school = "controle"
 effect = "ArrestoMomentumSpellTool"
@@ -211,6 +209,10 @@ level_required = 5
 id = "transformation"
 name = "Verwandlung"
 name_en = "Transformation"
+name_fr = "Métamorphose"
+name_es = "Transformación"
+name_pt = "Transformação"
+name_it = "Trasformazione"
 kind = "damage"
 school = "controle"
 effect = "TransformationSpellTool"
@@ -222,7 +224,6 @@ level_required = 7
 [[spell]]
 id = "bombarda"
 name = "Bombarda"
-name_en = "Bombarda"
 kind = "damage"
 school = "fogo"
 effect = "BP_ExpulsoSpell_C"
@@ -231,12 +232,12 @@ range = 2400.0
 cooldown_secs = 9.0
 level_required = 9
 
-# --- Stufe 12–20: Unverzeihliche Flüche / Level 12–20: Unforgivable Curses ---
+# --- Stufe 12–20: Unverzeihliche Flüche ---
 
 [[spell]]
 id = "crucio"
 name = "Crucio"
-name_en = "Crucio"
+name_fr = "Endoloris"
 kind = "damage"
 school = "fluch"
 effect = "CrucioSpellTool"
@@ -248,7 +249,7 @@ level_required = 12
 [[spell]]
 id = "imperio"
 name = "Imperio"
-name_en = "Imperio"
+name_fr = "Impero"
 kind = "damage"
 school = "fluch"
 effect = "ImperiusSpellTool"
@@ -260,7 +261,6 @@ level_required = 15
 [[spell]]
 id = "avada_kedavra"
 name = "Avada Kedavra"
-name_en = "Avada Kedavra"
 kind = "damage"
 school = "fluch"
 effect = "AvadaKedavraSpellTool"

@@ -1,10 +1,13 @@
-# Quest-Gegenstände für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN)
-# Quest items for the co-op questline "Shadows over Hogsmeade" (DE / EN)
+# Quest-Gegenstände für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN / FR / ES / PT / IT)
 
 [[item]]
 id = "relikt_spinnenauge"
 name = "Glühendes Spinnenauge"
 name_en = "Glowing Spider Eye"
+name_fr = "Œil d'araignée luisant"
+name_es = "Ojo de araña brillante"
+name_pt = "Olho de aranha brilhante"
+name_it = "Occhio di ragno lucente"
 description = "Trophäe der Brutmutter Arachna aus dem Spinnennest bei Hogsmeade."
 description_en = "Trophy from Broodmother Arachna in the Hogsmeade spider nest."
 max_stack = 10
@@ -14,6 +17,10 @@ value = 180
 id = "schluessel_hogsmeade"
 name = "Verrosteter Brückenschlüssel"
 name_en = "Rusted Bridge Key"
+name_fr = "Clé rouillée du pont"
+name_es = "Llave oxidada del puente"
+name_pt = "Chave enferrujada da ponte"
+name_it = "Chiave arrugginita del ponte"
 description = "Vom Kobold-Hauptmann Grimgar erbeutet. Öffnet uralte Schlösser rund um die Brücke."
 description_en = "Taken from Goblin Captain Grimgar. Opens ancient locks near the bridge."
 max_stack = 5
@@ -23,6 +30,10 @@ value = 250
 id = "troll_amulett"
 name = "Amulett des Brückentrolls"
 name_en = "Amulet of the Bridge Troll"
+name_fr = "Amulette du troll du pont"
+name_es = "Amuleto del trol del puente"
+name_pt = "Amuleto do trasgo da ponte"
+name_it = "Amuleto del troll del ponte"
 description = "Beweis, dass ihr gemeinsam den Bergtroll an der Brücke bezwungen habt."
 description_en = "Proof that you defeated the Mountain Troll at the bridge together."
 max_stack = 5
@@ -32,6 +43,10 @@ value = 500
 id = "meister_elixier"
 name = "Goldenes Koop-Elixier"
 name_en = "Golden Co-op Elixir"
+name_fr = "Élixir d'or coopératif"
+name_es = "Elixir dorado cooperativo"
+name_pt = "Elixir dourado cooperativo"
+name_it = "Elisir d'oro cooperativo"
 description = "Seltenes Ehren-Elixier für tapfere Gefährten von Hogsmeade."
 description_en = "Rare elixir of honor awarded to brave companions of Hogsmeade."
 max_stack = 20

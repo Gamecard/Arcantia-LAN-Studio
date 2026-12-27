@@ -103,14 +103,27 @@ pub(crate) fn creature(c: &CreatureDef, errors: &mut Vec<String>) {
     }
 }
 
+fn strip_tag(seg: &str) -> &str {
+    arcantia_protocol::split_lang_tag(seg)
+        .map(|(_, body)| body)
+        .unwrap_or_else(|| seg.trim())
+}
+
 fn single_name_ok(s: &str) -> bool {
-    let t = s.trim();
+    let t = strip_tag(s);
     !t.is_empty() && t.chars().count() <= 64
 }
 
 fn name_ok(name: &str) -> bool {
-    if let Some((de, en)) = name.split_once(arcantia_protocol::BILINGUAL_SEP) {
-        single_name_ok(de) && single_name_ok(en)
+    if name.contains(arcantia_protocol::BILINGUAL_SEP) {
+        let mut count = 0usize;
+        for seg in name.split(arcantia_protocol::BILINGUAL_SEP) {
+            if !single_name_ok(seg) {
+                return false;
+            }
+            count += 1;
+        }
+        count > 0
     } else {
         single_name_ok(name)
     }
@@ -118,11 +131,18 @@ fn name_ok(name: &str) -> bool {
 
 fn text_len_ok(text: &str, allow_empty: bool) -> bool {
     let check = |s: &str| {
-        let t = s.trim();
-        (allow_empty || !t.is_empty()) && s.len() <= MAX_TEXT
+        let t = strip_tag(s);
+        (allow_empty || !t.is_empty()) && t.len() <= MAX_TEXT
     };
-    if let Some((de, en)) = text.split_once(arcantia_protocol::BILINGUAL_SEP) {
-        check(de) && check(en)
+    if text.contains(arcantia_protocol::BILINGUAL_SEP) {
+        let mut count = 0usize;
+        for seg in text.split(arcantia_protocol::BILINGUAL_SEP) {
+            if !check(seg) {
+                return false;
+            }
+            count += 1;
+        }
+        count > 0
     } else {
         check(text)
     }
