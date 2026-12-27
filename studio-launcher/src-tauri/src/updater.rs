@@ -384,6 +384,17 @@ fn atomic_install_file(tmp: &Path, dst: &Path, executable: bool) -> Result<(), S
 }
 
 #[cfg(not(windows))]
+fn clean_current_exe() -> Result<PathBuf, String> {
+    let raw = std::env::current_exe()
+        .map_err(|e| format!("Eigener Programmpfad unbekannt: {e}"))?;
+    let s = raw.to_string_lossy();
+    if let Some(stripped) = s.strip_suffix(" (deleted)") {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(raw)
+}
+
+#[cfg(not(windows))]
 pub async fn install_update(
     app: &AppHandle,
     server_dir: &str,
@@ -391,8 +402,7 @@ pub async fn install_update(
 ) -> Result<UpdateInstallResultDto, String> {
     let release = fetch_latest_release(lang).await?;
     let client = http_client(300)?;
-    let exe_path = std::env::current_exe()
-        .map_err(|e| format!("Eigener Programmpfad unbekannt: {e}"))?;
+    let exe_path = clean_current_exe()?;
 
     let mut updated_files = Vec::new();
     let mut launcher_updated = false;
