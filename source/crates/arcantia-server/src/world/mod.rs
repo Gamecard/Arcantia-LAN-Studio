@@ -2672,26 +2672,37 @@ impl World {
             return Err(CastError::InvalidTarget);
         }
         // Reine Effekt-Zauber (`fx_*`, z. B. BasicCast/StupefyHeavy, Accio, Levioso, Lumos,
-        // Protego, Revelio): kein Schaden/Level-Check, nur Broadcast an Zuschauer in Sichtweite.
+        // Protego, Revelio) sowie Welt-Tür- & Ausweich-Events (`fx_worlddoor*`, `fx_dodgeroll`,
+        // `fx_shadowblink`): kein Schaden/Level-Check, nur Broadcast an Zuschauer in Sichtweite.
         if spell_id.starts_with("fx_") && !self.content.spells.contains_key(spell_id) {
             let caster = self.players.get(&player_id).ok_or(CastError::CasterDead)?;
             if caster.life.is_dead() {
                 return Err(CastError::CasterDead);
             }
             let origin = caster.position().ok_or(CastError::NoPosition)?;
-            let remaining = caster.cooldowns.remaining("__fx_visual", now);
-            if remaining > 0.0 {
-                return Err(CastError::Cooldown {
-                    remaining_secs: remaining as f32,
-                });
+            let is_world_door = spell_id.starts_with("fx_worlddoor");
+            let cooldown_key = if spell_id == "fx_dodgeroll" || spell_id == "fx_shadowblink" {
+                "__fx_dodge"
+            } else {
+                "__fx_visual"
+            };
+            if !is_world_door {
+                let remaining = caster.cooldowns.remaining(cooldown_key, now);
+                if remaining > 0.0 {
+                    return Err(CastError::Cooldown {
+                        remaining_secs: remaining as f32,
+                    });
+                }
             }
             if let Target::Point(p) = target
                 && !combat::in_range(origin, p, 10_000.0)
             {
                 return Err(CastError::OutOfRange);
             }
-            if let Some(caster) = self.players.get_mut(&player_id) {
-                caster.cooldowns.start("__fx_visual", now, 0.12);
+            if !is_world_door
+                && let Some(caster) = self.players.get_mut(&player_id)
+            {
+                caster.cooldowns.start(cooldown_key, now, 0.10);
             }
             let to = self.player_watchers(player_id, &[], Some(player_id));
             debug!(

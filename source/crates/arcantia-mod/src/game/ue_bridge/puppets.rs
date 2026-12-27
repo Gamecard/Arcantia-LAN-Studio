@@ -64,8 +64,31 @@ const SPAWN_BURST: u32 = 2;
 const ANIM_SETTLE: Duration = Duration::from_millis(400);
 /// Vertikaler Versatz (cm) des visuellen Besen-Props unter dem fliegenden Remote-Spieler.
 const BROOM_Z_OFFSET: f32 = -28.0;
+/// Vertikaler Versatz (cm) eines Reittiers (`Hippogreif`/`Thestral`/`Graphorn`) unter dem Reiter.
+const MOUNT_Z_OFFSET: f32 = -88.0;
+/// Mindestzeit (ms) des Kernschwungs einer Zauber-Animation, ab der ein loslaufender Spieler
+/// sofort ohne Boden-Gleiten in `Walk`/`Jog`/`Sprint` übergeht.
+const CAST_MIN_COMMIT: Duration = Duration::from_millis(380);
+/// Dauer einer Ausweich-Rolle (`Clip::Dodge`).
+const DODGE_TIME: Duration = Duration::from_millis(560);
 /// Bevorzugte Besen-Blueprint-Klassen für die visuelle Darstellung fliegender Mitspieler.
 const BROOM_CLASSES: [&str; 2] = ["BP_FlyingBroomProp_C", "BP_FlyingBroomCapsule_C"];
+/// Bevorzugte Reittier-Blueprint-Klassen nach `state_flags::MOUNT_*`.
+const HIPPOGRIFF_CLASSES: [&str; 3] = [
+    "BP_Hippogriff_Mount_C",
+    "BP_Hippogriff_Creature_C",
+    "BP_Hippogriff_C",
+];
+const THESTRAL_CLASSES: [&str; 3] = [
+    "BP_Thestral_Mount_C",
+    "BP_Thestral_Creature_C",
+    "BP_Thestral_C",
+];
+const GRAPHORN_CLASSES: [&str; 3] = [
+    "BP_Graphorn_Mount_C",
+    "BP_Graphorn_Creature_C",
+    "BP_Graphorn_C",
+];
 /// Bevorzugte Zauberstab-Blueprint-Klassen für die sichtbare Darstellung in der Hand von Mitspielern.
 const WAND_CLASSES: [&str; 2] = ["BP_CustomizableWand_C", "BP_PlayerWand_SR_C"];
 /// Wartezeit nach einem fehlgeschlagenen/verschobenen Zauberstab-Spawn-Versuch (z. B. Mesh lädt noch).
@@ -146,11 +169,13 @@ struct TimedFx {
     until: Instant,
 }
 
-/// Laufendes Zauber-/Angriffs-Animationsfenster inkl. fixierter Blickrichtung zum Zauber-Ziel.
+/// Laufendes Zauber-/Ausweich-Animationsfenster inkl. Startzeit und Ziel-Blickrichtung.
 #[derive(Debug, Clone, Copy)]
 struct AttackWindow {
+    started: Instant,
     until: Instant,
     yaw: Option<f32>,
+    clip: Clip,
 }
 
 /// Classe do boneco: já carregada (mit FName-Identität gegen GC-Recycling), ou um caminho (`/Game/...`).
@@ -198,6 +223,13 @@ enum Op {
         class: ClassRef,
         pose: Pose,
     },
+    SpawnMount {
+        key: PuppetKey,
+        mount_flag: u16,
+        archetype: String,
+        class: ClassRef,
+        pose: Pose,
+    },
     SpawnWand {
         key: PuppetKey,
         actor: ObjectPtr,
@@ -216,6 +248,7 @@ enum Op {
         key: PuppetKey,
         actor: ObjectPtr,
         broom: Option<ObjectPtr>,
+        mount: Option<(ObjectPtr, String)>,
         archetype: Option<String>,
         pose: Pose,
         animate: bool,
@@ -260,6 +293,7 @@ impl Op {
             | Op::LoadHumanCast { .. } => 1,
             Op::Spawn { .. }
             | Op::SpawnBroom { .. }
+            | Op::SpawnMount { .. }
             | Op::SpawnWand { .. }
             | Op::UpdateWand { .. } => 2,
             Op::Fx(_) | Op::MoveFx { .. } | Op::StopFx { .. } | Op::FinishFx { .. } => 3,
@@ -280,6 +314,15 @@ enum Feedback {
         broom: Option<ObjectPtr>,
     },
     BroomLost {
+        key: PuppetKey,
+    },
+    MountSpawned {
+        key: PuppetKey,
+        mount_flag: u16,
+        archetype: String,
+        mount: Option<ObjectPtr>,
+    },
+    MountLost {
         key: PuppetKey,
     },
     WandSpawned {
@@ -369,6 +412,14 @@ pub(super) struct Puppets {
     player_brooms: HashMap<PuppetKey, ObjectPtr>,
     /// Laufende Besen-Spawns (verhindert doppelte Besen-Spawns pro Spieler).
     broom_spawning: HashSet<PuppetKey>,
+    /// Aktuell gewünschtes Reittier-Flag (`MOUNT_HIPPOGRIFF`/`THESTRAL`/`GRAPHORN`) pro Spieler.
+    wanted_mounts: HashMap<PuppetKey, u16>,
+    /// Gespawnte visuelle Reittiere `(mount_actor, mount_flag, archetype_short)`.
+    player_mounts: HashMap<PuppetKey, (ObjectPtr, u16, String)>,
+    /// Laufende Reittier-Spawns pro Spieler.
+    mount_spawning: HashSet<PuppetKey>,
+    /// Drosselung nach fehlgeschlagenem Reittier-Spawn.
+    mount_retry_at: HashMap<PuppetKey, Instant>,
     /// Visuelle Zauberstäbe in der rechten Hand von Remote-Spielern `(wand_actor, style, hidden)`.
     player_wands: HashMap<PuppetKey, (ObjectPtr, String, bool)>,
     /// Laufende Zauberstab-Spawns (verhindert doppelte Spawns pro Spieler).
@@ -436,6 +487,10 @@ impl Puppets {
             player_outfits: HashMap::new(),
             player_brooms: HashMap::new(),
             broom_spawning: HashSet::new(),
+            wanted_mounts: HashMap::new(),
+            player_mounts: HashMap::new(),
+            mount_spawning: HashSet::new(),
+            mount_retry_at: HashMap::new(),
             player_wands: HashMap::new(),
             wand_spawning: HashSet::new(),
             wand_retry_at: HashMap::new(),
@@ -477,6 +532,7 @@ impl Puppets {
         self.key_of(actor).is_some()
             || self.bodies.iter().any(|b| b.actor == actor)
             || self.player_brooms.values().any(|&b| b == actor)
+            || self.player_mounts.values().any(|(m, _, _)| *m == actor)
             || self.player_wands.values().any(|(w, _, _)| *w == actor)
     }
 
@@ -564,6 +620,16 @@ impl Puppets {
 
     pub fn apply_player(&mut self, player_id: PlayerId, state: &PlayerState, now: Instant) {
         let key = PuppetKey::Player(player_id);
+        let mount_flag = if (state.flags & arcantia_protocol::state_flags::ON_MOUNT) != 0 {
+            state.flags & arcantia_protocol::state_flags::MOUNT_CREATURE_MASK
+        } else {
+            0
+        };
+        if mount_flag != 0 {
+            self.wanted_mounts.insert(key, mount_flag);
+        } else {
+            self.wanted_mounts.remove(&key);
+        }
         let pose = Pose {
             position: state.position,
             yaw: state.rotation.yaw,
@@ -655,8 +721,29 @@ impl Puppets {
         self.attacks.insert(
             key,
             AttackWindow {
+                started: now,
                 until: now + dur,
                 yaw: prev_yaw,
+                clip: Clip::Cast,
+            },
+        );
+        self.restart_anim.insert(key);
+        self.sent.remove(&key);
+        self.emit_attack_move_now(key, now);
+    }
+
+    /// Der Mitspieler führt eine Ausweich-Rolle oder einen `ShadowBlink`-Dash aus.
+    pub fn dodge(&mut self, key: PuppetKey, now: Instant) {
+        if self.registry.get(key).is_none() {
+            return;
+        }
+        self.attacks.insert(
+            key,
+            AttackWindow {
+                started: now,
+                until: now + DODGE_TIME,
+                yaw: None,
+                clip: Clip::Dodge,
             },
         );
         self.restart_anim.insert(key);
@@ -683,8 +770,10 @@ impl Puppets {
             self.attacks.insert(
                 key,
                 AttackWindow {
+                    started: now,
                     until: now + dur,
                     yaw: Some(aimed_yaw),
+                    clip: Clip::Cast,
                 },
             );
         }
@@ -709,11 +798,22 @@ impl Puppets {
         if let (Some(actor), Some(mut pose)) = (actor, self.poses.get(&key).copied())
             && !self.defeated.contains(&key)
         {
-            if let Some(aimed_yaw) = self.attacks.get(&key).and_then(|w| w.yaw) {
-                pose.yaw = aimed_yaw;
-            }
-            pose.motion.clip = Clip::Cast;
-            pose.motion.rate = CAST_PLAY_RATE;
+            let active_clip = self
+                .attacks
+                .get(&key)
+                .map(|w| {
+                    if let Some(aimed_yaw) = w.yaw {
+                        pose.yaw = aimed_yaw;
+                    }
+                    w.clip
+                })
+                .unwrap_or(Clip::Cast);
+            pose.motion.clip = active_clip;
+            pose.motion.rate = if active_clip == Clip::Dodge {
+                1.15
+            } else {
+                CAST_PLAY_RATE
+            };
             self.poses.insert(key, pose);
             let entity_arch = match &desired {
                 Desired::Entity { archetype, .. } => {
@@ -723,12 +823,17 @@ impl Puppets {
                 Desired::Player { .. } => None,
             };
             let broom = self.player_brooms.get(&key).copied();
+            let mount = self
+                .player_mounts
+                .get(&key)
+                .map(|(m, _, arch)| (*m, arch.clone()));
             self.restart_anim.remove(&key);
             self.sent.insert(key, (pose, now));
             self.ops.push(Op::Move {
                 key,
                 actor,
                 broom,
+                mount,
                 archetype: entity_arch,
                 pose,
                 animate: true,
@@ -754,6 +859,7 @@ impl Puppets {
         }
         self.sent.remove(&key);
         self.despawn_broom(key);
+        self.despawn_mount(key);
         self.despawn_wand(key);
         self.registry.actor_lost(key);
     }
@@ -764,6 +870,55 @@ impl Puppets {
         self.broom_spawning.remove(&key);
         if let Some(broom) = self.player_brooms.remove(&key) {
             self.ops.push(Op::Destroy { actor: broom });
+        }
+    }
+
+    fn despawn_mount(&mut self, key: PuppetKey) {
+        self.mount_spawning.remove(&key);
+        self.mount_retry_at.remove(&key);
+        if let Some((mount, _, _)) = self.player_mounts.remove(&key) {
+            self.ops.push(Op::Destroy { actor: mount });
+        }
+    }
+
+    fn ensure_mount_for(&mut self, key: PuppetKey, mount_flag: u16, pose: Pose, now: Instant) {
+        use arcantia_protocol::state_flags;
+
+        if let Some(&(mount_actor, current_flag, ref arch)) = self.player_mounts.get(&key) {
+            if current_flag == mount_flag {
+                let arch_clone = arch.clone();
+                self.scan_creature_clips(key, &arch_clone, mount_actor, now);
+                return;
+            }
+            self.despawn_mount(key);
+        }
+        if self.mount_spawning.contains(&key)
+            || calls::in_fast_travel_window()
+            || self.mount_retry_at.get(&key).is_some_and(|at| now < *at)
+        {
+            return;
+        }
+        let candidates: &[&str] = if (mount_flag & state_flags::MOUNT_THESTRAL) != 0 {
+            &THESTRAL_CLASSES
+        } else if (mount_flag & state_flags::MOUNT_GRAPHORN) != 0 {
+            &GRAPHORN_CLASSES
+        } else {
+            &HIPPOGRIFF_CLASSES
+        };
+        let picked = candidates
+            .iter()
+            .find_map(|&name| Some((name.to_owned(), self.resolve_class(name, now)?)));
+        if let Some((archetype, class)) = picked {
+            self.mount_spawning.insert(key);
+            self.ops.push(Op::SpawnMount {
+                key,
+                mount_flag,
+                archetype,
+                class,
+                pose,
+            });
+        } else {
+            self.mount_retry_at.insert(key, now + Duration::from_secs(3));
         }
     }
 
@@ -883,7 +1038,7 @@ impl Puppets {
         };
         let mut best: Option<(u8, ObjectPtr, String)> = None;
         for obj in self.engine.instances_of(anim_class) {
-            if calls::clip_skeleton(obj) != Some(skeleton) {
+            if calls::clip_skeleton(obj) != Some(skeleton) || !calls::is_fullbody_anim(obj, 4) {
                 continue;
             }
             // SAFETY: `obj` ist ein lebendes UObject aus GObjects.
@@ -897,6 +1052,12 @@ impl Puppets {
             if lower.contains("dismount")
                 || lower.contains("mount")
                 || lower.contains("hit")
+                || lower.contains("rct")
+                || lower.contains("impact")
+                || lower.contains("flinch")
+                || lower.contains("knock")
+                || lower.contains("turn")
+                || lower.contains("add")
                 || lower.contains("death")
                 || lower.contains("barrel")
                 || lower.contains("hitch")
@@ -944,7 +1105,9 @@ impl Puppets {
         self.reapply_look_at.remove(&key);
         self.attacks.remove(&key);
         self.restart_anim.remove(&key);
+        self.wanted_mounts.remove(&key);
         self.despawn_broom(key);
+        self.despawn_mount(key);
         self.despawn_wand(key);
         if let Some(actor) = self.registry.forget(key) {
             self.ops.push(Op::Destroy {
@@ -962,6 +1125,10 @@ impl Puppets {
         self.reapply_look_at.clear();
         self.player_brooms.clear();
         self.broom_spawning.clear();
+        self.wanted_mounts.clear();
+        self.player_mounts.clear();
+        self.mount_spawning.clear();
+        self.mount_retry_at.clear();
         self.player_wands.clear();
         self.wand_spawning.clear();
         self.wand_retry_at.clear();
@@ -1004,6 +1171,12 @@ impl Puppets {
             self.ops.push(Op::Destroy { actor: broom });
         }
         self.broom_spawning.clear();
+        self.wanted_mounts.clear();
+        for (_, (mount, _, _)) in self.player_mounts.drain() {
+            self.ops.push(Op::Destroy { actor: mount });
+        }
+        self.mount_spawning.clear();
+        self.mount_retry_at.clear();
         for (_, (wand, _, _)) in self.player_wands.drain() {
             self.ops.push(Op::Destroy { actor: wand });
         }
@@ -1103,11 +1276,26 @@ impl Puppets {
     /// Movimento/criação do boneco `key` com a pose nova.
     fn drive(&mut self, key: PuppetKey, mut pose: Pose, now: Instant) {
         if let Some(win) = self.attacks.get(&key).copied() {
-            if now < win.until {
-                pose.motion.clip = Clip::Cast;
-                pose.motion.rate = CAST_PLAY_RATE;
+            let speed = pose.motion.velocity.x.hypot(pose.motion.velocity.y);
+            // Wenn der Zaubernde nach Abschluss des Kernschwungs (`>= 380 ms`) losrennt, sofort
+            // aus der Stand-Cast-Animation ausblenden, damit er nicht über den Boden gleitet!
+            let cancel_for_locomotion = win.clip == Clip::Cast
+                && now.saturating_duration_since(win.started) >= CAST_MIN_COMMIT
+                && (speed >= 95.0
+                    || matches!(
+                        pose.motion.clip,
+                        Clip::BroomFly | Clip::MountRide | Clip::Dodge | Clip::Fall
+                    ));
+            if now < win.until && !cancel_for_locomotion {
+                pose.motion.clip = win.clip;
+                pose.motion.rate = if win.clip == Clip::Dodge {
+                    1.15
+                } else {
+                    CAST_PLAY_RATE
+                };
                 if let Some(aimed_yaw) = win.yaw
-                    && pose.motion.velocity.x.hypot(pose.motion.velocity.y) < 480.0
+                    && win.clip == Clip::Cast
+                    && speed < 480.0
                 {
                     pose.yaw = aimed_yaw;
                 }
@@ -1171,18 +1359,37 @@ impl Puppets {
             {
                 self.scan_creature_clips(key, arch, actor, now);
             }
-            let is_flying_player = matches!(key, PuppetKey::Player(_))
-                && pose.motion.movement_mode == movement_mode::FLYING;
-            if is_flying_player {
+            let wanted_mount = if matches!(key, PuppetKey::Player(_)) {
+                self.wanted_mounts.get(&key).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let is_mount_player = wanted_mount != 0;
+            let is_broom_player = matches!(key, PuppetKey::Player(_))
+                && !is_mount_player
+                && pose.motion.clip == Clip::BroomFly;
+            if is_broom_player {
+                self.despawn_mount(key);
                 self.ensure_broom_for(key, actor, pose, now);
+            } else if is_mount_player {
+                self.despawn_broom(key);
+                self.ensure_mount_for(key, wanted_mount, pose, now);
             } else if matches!(key, PuppetKey::Player(_)) {
                 self.despawn_broom(key);
+                self.despawn_mount(key);
             }
             if matches!(key, PuppetKey::Player(_)) {
-                self.ensure_wand_for(key, actor, is_flying_player, now);
+                self.ensure_wand_for(key, actor, is_broom_player || is_mount_player, now);
             }
-            let broom = if is_flying_player {
+            let broom = if is_broom_player {
                 self.player_brooms.get(&key).copied()
+            } else {
+                None
+            };
+            let mount = if is_mount_player {
+                self.player_mounts
+                    .get(&key)
+                    .map(|(m, _, arch)| (*m, arch.clone()))
             } else {
                 None
             };
@@ -1200,6 +1407,7 @@ impl Puppets {
                     key,
                     actor,
                     broom,
+                    mount,
                     archetype: entity_arch,
                     pose,
                     animate,
@@ -1380,6 +1588,121 @@ impl Puppets {
                         name: obj_name,
                     },
                 );
+            }
+        }
+
+        // Dynamische Suche nach geladenen Vollkörper-Clips für Ausweich-Rolle (`Dodge`),
+        // Schleich-Haltung (`CrouchIdle`/`CrouchWalk`) und Reittier-Sitz (`MountRide`).
+        if let Some(skel) = human_skel
+            && let Some(anim_class) = self
+                .engine
+                .find_class(arcantia_sdk::engine::anim_sequence::FULL_NAME)
+        {
+            let mut best_dodge: Option<(u8, ObjectPtr, String)> = None;
+            let mut best_crouch_idle: Option<(u8, ObjectPtr, String)> = None;
+            let mut best_crouch_walk: Option<(u8, ObjectPtr, String)> = None;
+            let mut best_mount: Option<(u8, ObjectPtr, String)> = None;
+
+            let need_dodge = !found.contains_key(&(ClipKey::Skeleton(skel), Clip::Dodge));
+            let need_ci = !found.contains_key(&(ClipKey::Skeleton(skel), Clip::CrouchIdle));
+            let need_cw = !found.contains_key(&(ClipKey::Skeleton(skel), Clip::CrouchWalk));
+            let need_mount = !found.contains_key(&(ClipKey::Skeleton(skel), Clip::MountRide));
+
+            if need_dodge || need_ci || need_cw || need_mount {
+                for obj in self.engine.instances_of(anim_class) {
+                    if calls::clip_skeleton(obj) != Some(skel) || !calls::is_fullbody_anim(obj, 5) {
+                        continue;
+                    }
+                    // SAFETY: `obj` ist ein lebendes UObject aus GObjects.
+                    let Some(name) = (unsafe { self.engine.name_of(obj) }) else {
+                        continue;
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    if !lower.starts_with("hu_") && !lower.starts_with("stu") {
+                        continue;
+                    }
+                    if lower.contains("add")
+                        || lower.contains("rct")
+                        || lower.contains("death")
+                        || lower.contains("pose")
+                    {
+                        continue;
+                    }
+                    if need_dodge
+                        && (lower.contains("dodge")
+                            || lower.contains("ddge")
+                            || lower.contains("evade"))
+                    {
+                        let s = if lower.contains("fwd") && lower.contains("roll") {
+                            100
+                        } else if lower.contains("fwd") {
+                            90
+                        } else {
+                            75
+                        };
+                        if best_dodge.as_ref().is_none_or(|(b, _, _)| s > *b) {
+                            best_dodge = Some((s, obj, name.clone()));
+                        }
+                    }
+                    if (need_ci || need_cw)
+                        && (lower.contains("crouch")
+                            || lower.contains("stealth")
+                            || lower.contains("sneak"))
+                    {
+                        if need_ci && lower.contains("idle") {
+                            let s = if lower.contains("loop") { 100 } else { 80 };
+                            if best_crouch_idle.as_ref().is_none_or(|(b, _, _)| s > *b) {
+                                best_crouch_idle = Some((s, obj, name.clone()));
+                            }
+                        } else if need_cw
+                            && (lower.contains("walk") || lower.contains("fwd") || lower.contains("move"))
+                        {
+                            let s = if lower.contains("fwd") && lower.contains("loop") {
+                                100
+                            } else if lower.contains("fwd") {
+                                85
+                            } else {
+                                70
+                            };
+                            if best_crouch_walk.as_ref().is_none_or(|(b, _, _)| s > *b) {
+                                best_crouch_walk = Some((s, obj, name.clone()));
+                            }
+                        }
+                    }
+                    if need_mount
+                        && (lower.contains("mount")
+                            || lower.contains("hippogriff")
+                            || lower.contains("graphorn"))
+                        && !lower.contains("dismount")
+                    {
+                        let s = if lower.contains("idle") && lower.contains("loop") {
+                            100
+                        } else if lower.contains("idle") || lower.contains("ride") {
+                            80
+                        } else {
+                            60
+                        };
+                        if best_mount.as_ref().is_none_or(|(b, _, _)| s > *b) {
+                            best_mount = Some((s, obj, name));
+                        }
+                    }
+                }
+                for (clip_kind, hit) in [
+                    (Clip::Dodge, best_dodge),
+                    (Clip::CrouchIdle, best_crouch_idle),
+                    (Clip::CrouchWalk, best_crouch_walk),
+                    (Clip::MountRide, best_mount),
+                ] {
+                    if let Some((_, ptr, clip_name)) = hit
+                        && let Some(obj_name) = calls::object_name(ptr)
+                    {
+                        info!(clip = %clip_name, ?clip_kind, "dynamische Spieler-Animation gewählt");
+                        found.insert(
+                            (ClipKey::Skeleton(skel), clip_kind),
+                            CachedClip { ptr, name: obj_name },
+                        );
+                    }
+                }
             }
         }
         if found.is_empty() {
@@ -1740,6 +2063,41 @@ impl Puppets {
                     self.player_brooms.remove(&key);
                     self.broom_spawning.remove(&key);
                 }
+                Feedback::MountSpawned {
+                    key,
+                    mount_flag,
+                    archetype,
+                    mount,
+                } => {
+                    self.mount_spawning.remove(&key);
+                    let still_wanted = self.wanted_mounts.get(&key) == Some(&mount_flag)
+                        && self.registry.actor(key).is_some()
+                        && !self.defeated.contains(&key);
+                    match (mount, still_wanted) {
+                        (Some(m), true) => {
+                            if let Some((old, _, _)) =
+                                self.player_mounts.insert(key, (m, mount_flag, archetype.clone()))
+                                && old != m
+                            {
+                                self.ops.push(Op::Destroy { actor: old });
+                            }
+                            self.sent.remove(&key);
+                            info!(?key, archetype, "visuelles Remote-Reittier gespawnt");
+                        }
+                        (Some(m), false) => {
+                            self.ops.push(Op::Destroy { actor: m });
+                        }
+                        (None, true) => {
+                            self.mount_retry_at.insert(key, now + Duration::from_secs(3));
+                        }
+                        (None, false) => {}
+                    }
+                }
+                Feedback::MountLost { key } => {
+                    self.player_mounts.remove(&key);
+                    self.mount_spawning.remove(&key);
+                    self.mount_retry_at.insert(key, now + Duration::from_secs(1));
+                }
                 Feedback::WandSpawned { key, wand, style } => {
                     self.wand_spawning.remove(&key);
                     let still_alive =
@@ -1789,6 +2147,7 @@ impl Puppets {
                     self.spawned_at.remove(&key);
                     self.reapply_look_at.remove(&key);
                     self.despawn_broom(key);
+                    self.despawn_mount(key);
                     self.despawn_wand(key);
                     self.registry.actor_lost(key);
                 }
@@ -1899,11 +2258,16 @@ impl Puppets {
                 Desired::Player { .. } => None,
             };
             let broom = self.player_brooms.get(&key).copied();
+            let mount = self
+                .player_mounts
+                .get(&key)
+                .map(|(m, _, arch)| (*m, arch.clone()));
             self.sent.insert(key, (pose, now));
             self.ops.push(Op::Move {
                 key,
                 actor,
                 broom,
+                mount,
                 archetype: entity_arch,
                 pose,
                 animate: true,
@@ -2323,9 +2687,15 @@ fn execute(
                 let class = match class {
                     ClassRef::Loaded(c, saved_name) => Some(c)
                         .filter(|c| engine.is_live(*c) && calls::object_name(*c) == Some(saved_name)),
-                    ClassRef::Path(path) => calls::load_class_now(engine, &path)
-                        .inspect_err(|e| debug!(?key, path, "Besen-Klasse nicht geladen: {e:#}"))
-                        .ok(),
+                    ClassRef::Path(path) => {
+                        if calls::is_fast_traveling_now(engine) {
+                            None
+                        } else {
+                            calls::load_class_now(engine, &path)
+                                .inspect_err(|e| debug!(?key, path, "Besen-Klasse nicht geladen: {e:#}"))
+                                .ok()
+                        }
+                    }
                 };
                 let broom_pos = Vec3::new(
                     pose.position.x,
@@ -2345,6 +2715,59 @@ fn execute(
                     _ => None,
                 };
                 let _ = tx.send(Feedback::BroomSpawned { key, broom });
+            }
+            Op::SpawnMount {
+                key,
+                mount_flag,
+                archetype,
+                class,
+                pose,
+            } => {
+                if calls::in_fast_travel_window() {
+                    let _ = tx.send(Feedback::MountSpawned {
+                        key,
+                        mount_flag,
+                        archetype,
+                        mount: None,
+                    });
+                    continue;
+                }
+                let class = match class {
+                    ClassRef::Loaded(c, saved_name) => Some(c)
+                        .filter(|c| engine.is_live(*c) && calls::object_name(*c) == Some(saved_name)),
+                    ClassRef::Path(path) => {
+                        if calls::is_fast_traveling_now(engine) {
+                            None
+                        } else {
+                            calls::load_class_now(engine, &path)
+                                .inspect_err(|e| debug!(?key, path, "Reittier-Klasse nicht geladen: {e:#}"))
+                                .ok()
+                        }
+                    }
+                };
+                let mount_pos = Vec3::new(
+                    pose.position.x,
+                    pose.position.y,
+                    pose.position.z + MOUNT_Z_OFFSET,
+                );
+                let mount = match (context, class) {
+                    (Some(ctx), Some(cls)) => {
+                        match calls::spawn_mount_prop_now(engine, ctx, cls, mount_pos, pose.yaw) {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                debug!(?key, "Remote-Reittier-Spawn fehlgeschlagen: {e:#}");
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let _ = tx.send(Feedback::MountSpawned {
+                    key,
+                    mount_flag,
+                    archetype,
+                    mount,
+                });
             }
             Op::SpawnWand {
                 key,
@@ -2407,17 +2830,17 @@ fn execute(
                 key,
                 actor,
                 broom,
+                mount,
                 archetype,
                 pose,
                 animate,
                 restart_anim,
             } => {
-                // Spieler-Puppets und aktive Zauber-Animationen (`Clip::Cast` / `restart_anim`)
-                // dürfen NIEMALS vom Game-Thread-Budget übersprungen werden (sonst würde der
-                // Zauber-VFX-Spawn im selben Tick die Cast-Animation verdrängen!).
+                // Spieler-Puppets und aktive Zauber-/Dodge-Animationen (`Clip::Cast` / `Clip::Dodge`)
+                // dürfen NIEMALS vom Game-Thread-Budget übersprungen werden.
                 let high_priority = matches!(key, PuppetKey::Player(_))
                     || restart_anim
-                    || pose.motion.clip == Clip::Cast;
+                    || matches!(pose.motion.clip, Clip::Cast | Clip::Dodge);
                 if !high_priority && start.elapsed() > GAME_THREAD_BUDGET {
                     skipped += 1;
                     let _ = tx.send(Feedback::Skipped { key });
@@ -2449,6 +2872,45 @@ fn execute(
                             calls::set_pose_now(engine, broom_actor, broom_pos, pose.yaw, false);
                     } else {
                         let _ = tx.send(Feedback::BroomLost { key });
+                    }
+                }
+                if let Some((mount_actor, mount_arch)) = mount {
+                    if engine.is_live(mount_actor) {
+                        let raw_mount_pos = Vec3::new(
+                            position.x,
+                            position.y,
+                            position.z + MOUNT_Z_OFFSET,
+                        );
+                        let mount_pos = if pose.motion.movement_mode == movement_mode::FLYING {
+                            raw_mount_pos
+                        } else {
+                            calls::on_ground_now(engine, mount_actor, raw_mount_pos)
+                        };
+                        let _ =
+                            calls::set_pose_now(engine, mount_actor, mount_pos, pose.yaw, false);
+                        let speed = pose.motion.velocity.x.hypot(pose.motion.velocity.y);
+                        let mount_clip = if speed >= 340.0 {
+                            Clip::Jog
+                        } else if speed >= 25.0 {
+                            Clip::Walk
+                        } else {
+                            Clip::Idle
+                        };
+                        let mount_motion = PuppetMotion {
+                            velocity: pose.motion.velocity,
+                            movement_mode: pose.motion.movement_mode,
+                            clip: mount_clip,
+                            rate: 1.0,
+                        };
+                        let _ = calls::apply_motion_now(
+                            engine,
+                            mount_actor,
+                            Some(&mount_arch),
+                            mount_motion,
+                            clips,
+                        );
+                    } else {
+                        let _ = tx.send(Feedback::MountLost { key });
                     }
                 }
                 if animate

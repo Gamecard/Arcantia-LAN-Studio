@@ -22,6 +22,7 @@ pub(crate) mod map;
 mod population;
 mod puppets;
 mod spells;
+mod world_doors;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -45,6 +46,7 @@ use self::map::MapActors;
 use self::population::Population;
 use self::puppets::{FxOp, PuppetKey, Puppets};
 use self::spells::SpellFx;
+use self::world_doors::WorldDoorSync;
 use super::{
     CreatedCharacter, GameBridge, GameLock, HostNpcDelta, MapActor, MapSpawnRequest,
     MapSpawnResult, MovementSample, MovementThresholds, NativeCandidate, SpellVisual, WorldPhase,
@@ -272,6 +274,12 @@ pub struct UeBridge {
     pending_gender: Option<u8>,
     /// Letzte Prüfung auf hängengebliebenes `AController::IgnoreMoveInput` nach Cutscene/Login.
     last_move_unlock_check: Option<Instant>,
+    /// Aktives Ausweich-Fenster des lokalen Spielers (`state_flags::DODGING`).
+    local_dodge_until: Option<Instant>,
+    /// Synthetische Ereignisse (z. B. `DodgeRoll`, `ShadowBlink`, Welt-Tür-Aktionen) für `poll_local_casts`.
+    synthetic_casts: Vec<LocalCast>,
+    /// Live-Synchronisation der Welt-Türen & `Alohomora`-Schlösser (`Phoenix.Door` / `Phoenix.Lockable`).
+    world_doors: WorldDoorSync,
 }
 
 impl std::fmt::Debug for UeBridge {
@@ -297,6 +305,7 @@ impl UeBridge {
         let mut population = Population::default();
         population.host_mirror = config.host_npc_sync;
         let host_npcs = HostNpcMirror::new(Arc::clone(&engine), config.host_npc_sync);
+        let world_doors = WorldDoorSync::new(Arc::clone(&engine));
         if config.host_npc_sync {
             info!("Host-NPC-Sync aktiv: Welt-NPCs bleiben sichtbar und werden an Mitspieler gespiegelt");
         }
@@ -331,6 +340,9 @@ impl UeBridge {
             pending_game_state: None,
             pending_gender: None,
             last_move_unlock_check: None,
+            local_dodge_until: None,
+            synthetic_casts: Vec::new(),
+            world_doors,
         }
     }
 
@@ -956,11 +968,12 @@ impl GameBridge for UeBridge {
         // PlayerController das Reittier/den Besen, während `ABiped_Player` nur angehängt ist
         // (dessen `RelativeLocation` wäre sonst nur das lokale Offset zum Besen!).
         if let Some(mount) = pawn.filter(|p| *p != actor) {
+            let now = Instant::now();
             let position = actor_position(mount).or_else(|| actor_position(actor))?;
             let root: usize = read_checked(mount + engine::actor::offsets::ROOT_COMPONENT)?;
             let rotation: FRotator =
                 read_checked(root + engine::scene_component::offsets::RELATIVE_ROTATION)?;
-            let velocity = self.mount_velocity.update(Instant::now(), position);
+            let velocity = self.mount_velocity.update(now, position);
             let is_broom = calls::is_flying_broom(&self.engine, mount);
             let (movement, flags) = if is_broom {
                 (
@@ -968,10 +981,18 @@ impl GameBridge for UeBridge {
                     state_flags::FLYING | state_flags::ON_MOUNT,
                 )
             } else {
-                (
-                    arcantia_protocol::MovementMode::Mounted,
-                    state_flags::ON_MOUNT,
-                )
+                let mount_flag = calls::detect_creature_mount_flag(&self.engine, mount);
+                let (mount_mode, _) = self.local_movement(mount);
+                let mount_flying =
+                    EMovementMode(mount_mode) == EMovementMode::MOVE_Flying || velocity.z.abs() > 140.0;
+                let mut f = state_flags::ON_MOUNT | mount_flag;
+                let mv = if mount_flying {
+                    f |= state_flags::FLYING;
+                    arcantia_protocol::MovementMode::Fly
+                } else {
+                    arcantia_protocol::MovementMode::Mounted
+                };
+                (mv, f)
             };
             return Some(PlayerState {
                 seq: 0,
@@ -983,17 +1004,92 @@ impl GameBridge for UeBridge {
             });
         }
 
+        let now = Instant::now();
         let position = actor_position(actor)?;
         let root: usize = read_checked(actor + engine::actor::offsets::ROOT_COMPONENT)?;
         let rotation: FRotator =
             read_checked(root + engine::scene_component::offsets::RELATIVE_ROTATION)?;
         let (mode, velocity) = self.local_movement(actor);
-        let movement = classify_movement_with(EMovementMode(mode), velocity, &self.thresholds);
+
+        // Ausweich-Rollen (`SetDodgeDirection`) und `ShadowBlink`-Dashes einsammeln.
+        for dodge in events::drain_dodges() {
+            if dodge.actor == actor {
+                self.local_dodge_until = Some(now + Duration::from_millis(560));
+                let horiz = velocity.x.hypot(velocity.y);
+                let dash_yaw = if horiz > 20.0 {
+                    velocity.y.atan2(velocity.x).to_degrees()
+                } else {
+                    rotation.yaw
+                };
+                let rad = dash_yaw.to_radians();
+                let dash_end = Vec3::new(
+                    position.x + rad.cos() * 420.0,
+                    position.y + rad.sin() * 420.0,
+                    position.z,
+                );
+                let spell_name = if dodge.shadow_blink {
+                    "ShadowBlink"
+                } else {
+                    "DodgeRoll"
+                };
+                if self.synthetic_casts.len() < 16 {
+                    self.synthetic_casts.push(LocalCast {
+                        game_spell: spell_name.into(),
+                        target: crate::sync::spells::CastTarget::Point(dash_end),
+                        aim: Some(rot3(rotation)),
+                    });
+                }
+            }
+        }
+
+        // Welt-Türen & `Alohomora`-Schlösser in unmittelbarer Nähe auf lokale Änderungen prüfen.
+        let door_events = self.world_doors.poll_local_changes(position, now);
+        for ev in door_events {
+            if self.synthetic_casts.len() < 24 {
+                self.synthetic_casts.push(ev);
+            }
+        }
+
+        let raw_movement = classify_movement_with(EMovementMode(mode), velocity, &self.thresholds);
+        // WICHTIGER FIX (Live-Log 16:55): Zu Fuß setzt Hogwarts Legacy beim Ausweichen/Klettern
+        // kurz `EMovementMode::MOVE_Flying (5)`. Ohne echten Besen (`pawn == actor`) darf das
+        // NIEMALS als `MovementMode::Fly` oder `state_flags::FLYING` gesendet werden!
+        let movement = if raw_movement == arcantia_protocol::MovementMode::Fly {
+            let speed = velocity.x.hypot(velocity.y);
+            if velocity.z.abs() > 140.0 {
+                arcantia_protocol::MovementMode::Jump
+            } else if speed >= self.thresholds.sprint {
+                arcantia_protocol::MovementMode::Sprint
+            } else if speed >= self.thresholds.jog {
+                arcantia_protocol::MovementMode::Jog
+            } else if speed >= self.thresholds.idle {
+                arcantia_protocol::MovementMode::Walk
+            } else {
+                arcantia_protocol::MovementMode::Idle
+            }
+        } else {
+            raw_movement
+        };
+
         let mut flags = 0u16;
-        if movement == arcantia_protocol::MovementMode::Fly {
-            flags |= state_flags::FLYING;
-        } else if movement == arcantia_protocol::MovementMode::Swim {
+        if movement == arcantia_protocol::MovementMode::Swim {
             flags |= state_flags::SWIMMING;
+        }
+        let crouch_bf = engine::character::offsets::B_IS_CROUCHED;
+        if read_checked::<u8>(actor + crouch_bf.offset)
+            .is_some_and(|b| (b & crouch_bf.mask()) != 0)
+        {
+            flags |= state_flags::CROUCHING;
+        }
+        if read_checked::<u8>(actor + phoenix::biped_player::offsets::IN_STEALTH_MODE)
+            .is_some_and(|b| b != 0)
+        {
+            flags |= state_flags::STEALTH | state_flags::CROUCHING;
+        }
+        if self.local_dodge_until.is_some_and(|until| now < until) {
+            flags |= state_flags::DODGING;
+        } else {
+            self.local_dodge_until = None;
         }
         Some(PlayerState {
             seq: 0,
@@ -1137,10 +1233,14 @@ impl GameBridge for UeBridge {
         self.pending_host_despawn.extend(self.host_npcs.reset());
         self.map.world_unloaded();
         self.spell_fx.clear();
+        self.world_doors.clear();
+        self.synthetic_casts.clear();
+        self.local_dodge_until = None;
         self.weather_presets = None;
         self.time_frozen = None;
         // Descarta feitiços capturados no mapa anterior.
         let _ = events::drain_casts();
+        let _ = events::drain_dodges();
     }
 
     fn clear_remotes(&mut self) {
@@ -1190,9 +1290,10 @@ impl GameBridge for UeBridge {
     }
 
     fn poll_local_casts(&mut self) -> Vec<LocalCast> {
+        let mut out = std::mem::take(&mut self.synthetic_casts);
         let raw = events::drain_casts();
         if raw.is_empty() {
-            return Vec::new();
+            return out;
         }
         let local = self.local_player;
         let mine: Vec<_> = raw
@@ -1200,7 +1301,7 @@ impl GameBridge for UeBridge {
             .filter(|r| Some(r.caster) == local)
             .collect();
         if mine.is_empty() {
-            return Vec::new();
+            return out;
         }
         let mut distinct_classes = Vec::with_capacity(mine.len());
         for r in &mine {
@@ -1217,7 +1318,7 @@ impl GameBridge for UeBridge {
                 distinct = distinct_classes.len(),
                 "WandTool-Equip-Burst beim Loadout ignoriert"
             );
-            return Vec::new();
+            return out;
         }
         let aim = self
             .player_controller()
@@ -1257,12 +1358,10 @@ impl GameBridge for UeBridge {
             });
         let (targets, aim_hit) = targets_and_hit;
         let puppets = &self.puppets;
-        mine.iter()
-            .zip(targets)
-            .filter_map(|(r, target)| {
-                spells::local_cast(&self.engine, r, target, aim_hit, aim, |a| puppets.key_of(a))
-            })
-            .collect()
+        out.extend(mine.iter().zip(targets).filter_map(|(r, target)| {
+            spells::local_cast(&self.engine, r, target, aim_hit, aim, |a| puppets.key_of(a))
+        }));
+        out
     }
 
     fn game_locks(&mut self) -> Vec<GameLock> {
@@ -1471,6 +1570,10 @@ impl GameBridge for UeBridge {
         self.puppets.attack(Self::puppet_key(actor), Instant::now());
     }
 
+    fn on_dodge(&mut self, actor: Actor) {
+        self.puppets.dodge(Self::puppet_key(actor), Instant::now());
+    }
+
     fn set_local_vitals(&mut self, vitals: Vitals) {
         let Some(player) = self.local_player.filter(|_| hooks::is_installed()) else {
             return;
@@ -1496,6 +1599,14 @@ impl GameBridge for UeBridge {
 
     fn play_spell_effect(&mut self, visual: &SpellVisual) {
         let now = Instant::now();
+        // Welt-Türen & `Alohomora`-Schlösser (`WorldDoorUnlock` / `WorldDoorOpen` / `WorldDoorClose`)
+        // direkt auf die echte `Phoenix.Door`-Instanz anwenden (kein Zauber-Projektil!).
+        if self
+            .world_doors
+            .try_apply_remote(&visual.effect, visual.target_position, now)
+        {
+            return;
+        }
         let key = Self::puppet_key(visual.caster);
         // Puppet sofort zum Zielpunkt drehen & Cast-Animation sicherstellen (selbst wenn das VFX-Budget
         // drosselt oder das Asset erst geladen wird!).

@@ -1467,6 +1467,53 @@ pub(super) fn is_flying_broom(engine: &Engine, actor: ObjectPtr) -> bool {
     engine.is_live(actor) && unsafe { engine.is_a(actor, broom_class) }
 }
 
+/// Ermittelt den Reittier-Flag (`MOUNT_THESTRAL`, `MOUNT_GRAPHORN` oder `MOUNT_HIPPOGRIFF`) für
+/// ein nicht-Besen-Reittier anhand seiner UE4-Klassenhierarchie.
+pub(super) fn detect_creature_mount_flag(engine: &Engine, mount_actor: ObjectPtr) -> u16 {
+    use arcantia_protocol::state_flags;
+    if !engine.is_live(mount_actor) {
+        return state_flags::MOUNT_HIPPOGRIFF;
+    }
+    let class = read_checked::<UObjectBase>(mount_actor)
+        .map(|h| h.class_private as ObjectPtr)
+        .unwrap_or(0);
+    for name in engine.class_chain_names(class) {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("thestral") {
+            return state_flags::MOUNT_THESTRAL;
+        }
+        if lower.contains("graphorn") {
+            return state_flags::MOUNT_GRAPHORN;
+        }
+        if lower.contains("hippogriff") {
+            return state_flags::MOUNT_HIPPOGRIFF;
+        }
+    }
+    state_flags::MOUNT_HIPPOGRIFF
+}
+
+/// Spawnt ein rein visuelles, KI-deaktiviertes Reittier (`Hippogreif`, `Thestral`, `Graphorn`)
+/// ohne Kollision und ohne eigenen AIController für einen reitenden Mitspieler.
+pub(super) fn spawn_mount_prop_now(
+    engine: &Engine,
+    world_context: ObjectPtr,
+    class: ObjectPtr,
+    position: Vec3,
+    yaw: f32,
+) -> Result<ObjectPtr> {
+    let mount = spawn_now(engine, world_context, class, position, yaw, 1.0, false)?;
+    stop_npc_ai_now(engine, mount);
+    let _ = set_native_damage_now(engine, mount, false);
+    if let Ok(mut tick) = engine.frame(&engine::actor::functions::SET_ACTOR_TICK_ENABLED)
+        && tick.set_bool("bEnabled", false).is_ok()
+    {
+        // SAFETY: game thread; mount vivo.
+        unsafe { engine.invoke(mount, &mut tick) };
+    }
+    let _ = show_now(engine, mount);
+    Ok(mount)
+}
+
 pub(super) fn set_collision_now(engine: &Engine, actor: ObjectPtr, enabled: bool) -> Result<()> {
     let mut frame = engine.frame(&engine::actor::functions::SET_ACTOR_ENABLE_COLLISION)?;
     frame.set_bool("bNewActorEnableCollision", enabled)?;
@@ -1630,6 +1677,10 @@ fn clip_for(
         Clip::Walk => &[Clip::Walk, Clip::Jog],
         Clip::Jog | Clip::Sprint => &[Clip::Sprint, Clip::Jog, Clip::Walk],
         Clip::BroomFly => &[Clip::BroomFly, Clip::Fall],
+        Clip::Dodge => &[Clip::Dodge, Clip::Sprint, Clip::Jog],
+        Clip::CrouchIdle => &[Clip::CrouchIdle, Clip::Idle],
+        Clip::CrouchWalk => &[Clip::CrouchWalk, Clip::Walk, Clip::Jog],
+        Clip::MountRide => &[Clip::MountRide, Clip::BroomFly, Clip::Idle],
         _ => &[],
     };
     if let Some(arch) = archetype {
@@ -2098,7 +2149,7 @@ fn play_clip_now(
         // SAFETY: game thread; mesh vivo.
         unsafe { write::<u8>(mesh + pause_bf.offset, byte & !pause_bf.mask()) };
     }
-    let looping = kind != Clip::Cast;
+    let looping = !matches!(kind, Clip::Cast | Clip::Dodge);
     // Eigener Cache: welche Animation läuft auf welchem Mesh. `AnimationData` wird von
     // PlayAnimation in der Shipping-Version nicht aktualisiert -> ohne Cache würde die
     // Animation bei jeder Bewegung neu gestartet (Monster frieren im 1. Frame ein / gleiten).

@@ -914,6 +914,9 @@ impl<'a> Client<'a> {
                 target,
             } => self.on_spell_cast(caster, &spell, target),
             ServerMessage::SpellRejected { spell, reason } => {
+                if spell.starts_with("fx_") {
+                    return; // reine Visual-/Tür-/Dodge-Events brauchen keine HUD-Warnung
+                }
                 let name = self.spell_label(&spell);
                 let reason = crate::lang::translate_server_text(&reason);
                 self.hud
@@ -1315,10 +1318,23 @@ impl<'a> Client<'a> {
 
     /// Feitiço lançado por alguém por perto: só o efeito visual.
     fn on_spell_cast(&mut self, caster: Actor, spell: &str, target: Target) {
-        if self.is_local(caster) || !self.config.spell_effects {
+        if self.is_local(caster) {
             return; // o jogo já desenhou o nosso
         }
-        self.bridge.on_attack(caster);
+        let lower = spell.to_ascii_lowercase();
+        let is_world_door = lower.starts_with("fx_worlddoor");
+        let is_dodge = lower == "fx_dodgeroll" || lower == "fx_shadowblink";
+        if is_dodge {
+            self.bridge.on_dodge(caster);
+            if lower == "fx_dodgeroll" {
+                return; // reine Ausweich-Rolle braucht kein Zauber-Projektil
+            }
+        } else if !is_world_door {
+            if !self.config.spell_effects {
+                return;
+            }
+            self.bridge.on_attack(caster);
+        }
         let Some(effect) = self
             .spells
             .by_id(spell)
@@ -1407,7 +1423,7 @@ impl<'a> Client<'a> {
                 debug!(game_spell = %cast.game_spell, "feitiço do jogo sem id visual válido");
                 continue;
             };
-            if !self.gate.allow_visual(&visual_id, now) {
+            if !visual_id.starts_with("fx_worlddoor") && !self.gate.allow_visual(&visual_id, now) {
                 continue;
             }
             let target = if is_self_visual_spell(&cast.game_spell) {

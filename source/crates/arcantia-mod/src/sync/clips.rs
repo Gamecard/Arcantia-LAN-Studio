@@ -79,7 +79,14 @@ fn score(name: &str, clip: Clip) -> Option<i32> {
                 return None;
             }
         }
-        Clip::Sprint | Clip::Fall | Clip::Swim | Clip::BroomFly => return None,
+        Clip::Sprint
+        | Clip::Fall
+        | Clip::Swim
+        | Clip::BroomFly
+        | Clip::Dodge
+        | Clip::CrouchIdle
+        | Clip::CrouchWalk
+        | Clip::MountRide => return None,
     }
     Some(points)
 }

@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use arcantia_sdk::engine::actor;
-use arcantia_sdk::phoenix::{spell_tool, wand_tool};
+use arcantia_sdk::phoenix::{biped_player, spell_tool, wand_tool};
 use arcantia_sdk::ue::{FName, UObjectBase};
 
 use super::memory::read_checked;
@@ -32,11 +32,19 @@ pub struct RawCast {
     pub caster: ObjectPtr,
 }
 
+/// Rohdaten einer Ausweich-Rolle (`SetDodgeDirection`) oder eines Alte-Magie-Dashes (`ShadowBlinkTeleport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawDodge {
+    pub actor: ObjectPtr,
+    pub shadow_blink: bool,
+}
+
 /// Posição do parâmetro `ActivatedSpell`.
 static ACTIVATED: OnceLock<usize> = OnceLock::new();
 static CASTS: Mutex<Vec<RawCast>> = Mutex::new(Vec::new());
+static DODGES: Mutex<Vec<RawDodge>> = Mutex::new(Vec::new());
 
-/// Passa a observar `WandTool.OnActiveSpellToolChanged`.
+/// Passa a observar `WandTool.OnActiveSpellToolChanged` sowie Ausweich-Rollen & `ShadowBlink`.
 pub fn install_cast_capture(engine: &Engine) -> Result<()> {
     let frame = engine.frame(&wand_tool::functions::ON_ACTIVE_SPELL_TOOL_CHANGED)?;
     if frame.size_of("ActivatedSpell")? != 8 {
@@ -45,7 +53,38 @@ pub fn install_cast_capture(engine: &Engine) -> Result<()> {
     let _ = ACTIVATED.set(frame.offset_of("ActivatedSpell")?);
     engine.ensure_actor_hook();
     hooks::watch(frame.function, on_spell_activated, hooks::Phase::Pre)
-        .context("observar WandTool.OnActiveSpellToolChanged")
+        .context("observar WandTool.OnActiveSpellToolChanged")?;
+    if let Ok(dodge_fn) = engine.frame(&biped_player::functions::SET_DODGE_DIRECTION) {
+        let _ = hooks::watch(dodge_fn.function, on_dodge_roll, hooks::Phase::Pre);
+    }
+    if let Ok(blink_fn) = engine.frame(&biped_player::functions::SHADOW_BLINK_TELEPORT) {
+        let _ = hooks::watch(blink_fn.function, on_shadow_blink, hooks::Phase::Pre);
+    }
+    Ok(())
+}
+
+fn on_dodge_roll(actor: usize, _params: usize) {
+    if actor != 0
+        && let Ok(mut q) = DODGES.try_lock()
+        && q.len() < QUEUE_MAX
+    {
+        q.push(RawDodge {
+            actor,
+            shadow_blink: false,
+        });
+    }
+}
+
+fn on_shadow_blink(actor: usize, _params: usize) {
+    if actor != 0
+        && let Ok(mut q) = DODGES.try_lock()
+        && q.len() < QUEUE_MAX
+    {
+        q.push(RawDodge {
+            actor,
+            shadow_blink: true,
+        });
+    }
 }
 
 /// Observador (game thread): só copia valores.
@@ -76,6 +115,14 @@ fn on_spell_activated(wand: usize, params: usize) {
 /// Lançamentos desde a última chamada.
 pub fn drain_casts() -> Vec<RawCast> {
     CASTS
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+/// Ausweich-Rollen & `ShadowBlink`-Dashes seit dem letzten Aufruf.
+pub fn drain_dodges() -> Vec<RawDodge> {
+    DODGES
         .lock()
         .map(|mut q| std::mem::take(&mut *q))
         .unwrap_or_default()

@@ -215,6 +215,10 @@ fn spell_search_terms(core: &str) -> Vec<&str> {
         "stupefy" | "stupify" | "wandcast" | "basiccast" | "pewpew" => {
             vec!["stupefy", "stupify", "wandcast", "basiccast", "pewpew"]
         }
+        "shadowblink" | "blink" | "swift" => {
+            vec!["shadowblink", "blink", "apparition", "ancientmagic", "depulso"]
+        }
+        "dodgeroll" | "dodge" => vec!["dodge", "apparition", "depulso"],
         "imperius" | "imperio" => vec!["imperius", "imperio"],
         "avadakedavra" | "avada" => vec!["avadakedavra", "avada"],
         "arrestomomentum" | "arresto" => vec!["arrestomomentum", "arresto"],
@@ -419,6 +423,10 @@ impl SpellFx {
             "oppugno",
             "petrificus",
             "disillusion",
+            "apparition",
+            "shadowblink",
+            "blink",
+            "ancientmagic",
             "spell_",
         ];
         const EXCLUDE_KEYWORDS: &[&str] = &[

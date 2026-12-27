@@ -146,6 +146,11 @@ pub trait GameBridge {
         let _ = actor;
     }
 
+    /// Der Mitspieler ist ausgewichen (`Dodge`-Rolle oder `ShadowBlink`-Dash).
+    fn on_dodge(&mut self, actor: Actor) {
+        let _ = actor;
+    }
+
     /// Vida do jogador local na barra do próprio jogo. O dano do jogo não vale: só o do servidor.
     fn set_local_vitals(&mut self, vitals: Vitals) {
         let _ = vitals;

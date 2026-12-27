@@ -1194,3 +1194,193 @@ async fn full_game_state_and_spell_slots_persist_in_server_db_across_relogin() {
         applied_slots.lock().unwrap()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn world_door_dodge_stealth_and_mount_sync_end_to_end() {
+    use arcantia_protocol::state_flags;
+
+    let content = ContentPack::from_sources([(PathBuf::from("c.toml"), CONTENT)]).unwrap();
+    let server = TestServer::start_with_content(ServerConfig::default(), content)
+        .await
+        .unwrap();
+
+    let token_a = player_with_look(&server, "DoorHost").await;
+    let token_b = player_with_look(&server, "DoorPartner").await;
+
+    let door_pos = Vec3::new(1250.0, -480.0, 92.0);
+    let expected_flags = state_flags::STEALTH
+        | state_flags::DODGING
+        | state_flags::ON_MOUNT
+        | state_flags::MOUNT_HIPPOGRIFF;
+
+    #[derive(Default)]
+    struct PartnerObs {
+        remote_flags: Vec<u16>,
+        dodges: usize,
+        attacks: usize,
+        visuals: Vec<(String, Option<Vec3>)>,
+    }
+
+    struct SenderBridge {
+        tick: u32,
+        saw_partner: bool,
+        sent_events: bool,
+        flags: u16,
+        door_pos: Vec3,
+    }
+
+    impl GameBridge for SenderBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            self.tick += 1;
+            Some(PlayerState {
+                position: Vec3::new(1200.0, -450.0, 90.0),
+                flags: self.flags,
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {
+            self.saw_partner = true;
+        }
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, _state: &PlayerState) {
+            self.saw_partner = true;
+        }
+        fn show_message(&mut self, _text: &str) {}
+        fn poll_local_casts(&mut self) -> Vec<LocalCast> {
+            if self.tick < 75 || !self.saw_partner || self.sent_events {
+                return Vec::new();
+            }
+            self.sent_events = true;
+            vec![
+                LocalCast {
+                    game_spell: "WorldDoorUnlock".into(),
+                    target: CastTarget::Point(self.door_pos),
+                    aim: None,
+                },
+                LocalCast {
+                    game_spell: "ShadowBlink".into(),
+                    target: CastTarget::None,
+                    aim: Some(Rot3::default()),
+                },
+            ]
+        }
+    }
+
+    struct ReceiverBridge {
+        obs: Arc<Mutex<PartnerObs>>,
+    }
+
+    impl GameBridge for ReceiverBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            Some(PlayerState {
+                position: Vec3::new(1220.0, -460.0, 90.0),
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {}
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, state: &PlayerState) {
+            if state.flags != 0 {
+                self.obs.lock().unwrap().remote_flags.push(state.flags);
+            }
+        }
+        fn show_message(&mut self, _text: &str) {}
+        fn on_dodge(&mut self, _actor: Actor) {
+            self.obs.lock().unwrap().dodges += 1;
+        }
+        fn on_attack(&mut self, actor: Actor) {
+            if matches!(actor, Actor::Player(_)) {
+                self.obs.lock().unwrap().attacks += 1;
+            }
+        }
+        fn play_spell_effect(&mut self, visual: &SpellVisual) {
+            self.obs
+                .lock()
+                .unwrap()
+                .visuals
+                .push((visual.effect.clone(), visual.target_position));
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = ModConfig {
+        sync_rate: 30,
+        interpolation_delay_ms: 50,
+        ..Default::default()
+    };
+    let obs = Arc::new(Mutex::new(PartnerObs::default()));
+
+    let t_a = {
+        let (stop, config, tk) = (
+            stop.clone(),
+            config.clone(),
+            ticket(&server, "DoorHost", &token_a),
+        );
+        std::thread::spawn(move || {
+            let mut bridge = SenderBridge {
+                tick: 0,
+                saw_partner: false,
+                sent_events: false,
+                flags: expected_flags,
+                door_pos,
+            };
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+    let t_b = {
+        let (stop, config, tk, obs) = (
+            stop.clone(),
+            config.clone(),
+            ticket(&server, "DoorPartner", &token_b),
+            obs.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut bridge = ReceiverBridge { obs };
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    let ok = wait_for(|| {
+        let g = obs.lock().unwrap();
+        let got_flags = g.remote_flags.contains(&expected_flags);
+        let got_door = g.visuals.iter().any(|(eff, pos)| {
+            eff.eq_ignore_ascii_case("WorldDoorUnlock")
+                && pos.is_some_and(|p| {
+                    (p.x - door_pos.x).abs() < 1.0
+                        && (p.y - door_pos.y).abs() < 1.0
+                        && (p.z - door_pos.z).abs() < 1.0
+                })
+        });
+        let got_blink = g
+            .visuals
+            .iter()
+            .any(|(eff, _)| eff.eq_ignore_ascii_case("ShadowBlink"));
+        got_flags && got_door && got_blink && g.dodges >= 1 && g.attacks == 0
+    })
+    .await;
+
+    stop.store(true, Ordering::Relaxed);
+    t_a.join().unwrap();
+    t_b.join().unwrap();
+    server.shutdown().await;
+
+    let g = obs.lock().unwrap();
+    assert!(
+        ok,
+        "Welt-Tuer / Dodge / Stealth / Reittier kamen nicht komplett beim Partner an: flags={:?}, dodges={}, attacks={}, visuals={:?}",
+        g.remote_flags,
+        g.dodges,
+        g.attacks,
+        g.visuals
+    );
+}

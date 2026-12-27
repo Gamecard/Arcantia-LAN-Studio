@@ -453,6 +453,19 @@ pub mod state_flags {
     pub const FLYING: u16 = 1 << 3;
     pub const SWIMMING: u16 = 1 << 4;
     pub const CROUCHING: u16 = 1 << 5;
+    /// Schleich-/Unsichtbarkeits-Modus (`Disillusionment` / `ABiped_Player::InStealthMode`).
+    pub const STEALTH: u16 = 1 << 6;
+    /// Ausweich-Rolle oder `ShadowBlink`-Dash aktiv.
+    pub const DODGING: u16 = 1 << 7;
+    /// Aktives Reittier: Hippogreif (`ON_MOUNT` gesetzt, kein Besen).
+    pub const MOUNT_HIPPOGRIFF: u16 = 1 << 8;
+    /// Aktives Reittier: Thestral (`ON_MOUNT` gesetzt, kein Besen).
+    pub const MOUNT_THESTRAL: u16 = 1 << 9;
+    /// Aktives Reittier: Graphorn (`ON_MOUNT` gesetzt, kein Besen).
+    pub const MOUNT_GRAPHORN: u16 = 1 << 10;
+
+    pub const MOUNT_CREATURE_MASK: u16 =
+        MOUNT_HIPPOGRIFF | MOUNT_THESTRAL | MOUNT_GRAPHORN;
 }
 
 /// Modo de locomoção simplificado (o jogo tem estados mais finos em `EEdgeState`,

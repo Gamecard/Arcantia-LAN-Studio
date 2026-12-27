@@ -29,10 +29,14 @@ pub enum Clip {
     Swim,
     Cast,
     BroomFly,
+    Dodge,
+    CrouchIdle,
+    CrouchWalk,
+    MountRide,
 }
 
 impl Clip {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Idle,
         Self::Walk,
         Self::Jog,
@@ -41,6 +45,10 @@ impl Clip {
         Self::Swim,
         Self::Cast,
         Self::BroomFly,
+        Self::Dodge,
+        Self::CrouchIdle,
+        Self::CrouchWalk,
+        Self::MountRide,
     ];
 
     /// Bevorzugte Asset-Kandidaten (Reihenfolge = Priorität).
@@ -72,7 +80,27 @@ impl Clip {
                 "Hu_Broom_Fly_Loop_anm",
                 "Hu_HoverBroom_Fly_Loop_anm",
                 "Hu_Broom_Idle_Loop_anm",
-                "Hu_BM_Jump_Fall_anm",
+            ],
+            Self::Dodge => &[
+                "Hu_Cmbt_Ddge_Roll_Fwd_anm",
+                "Hu_Cmbt_Dodge_Roll_Fwd_anm",
+                "Hu_Cmbt_Dodge_Fwd_anm",
+                "Hu_BM_Dodge_Roll_Fwd_anm",
+            ],
+            Self::CrouchIdle => &[
+                "Hu_BM_Crouch_Idle_Loop_anm",
+                "Hu_Stealth_Idle_Loop_anm",
+                "Hu_BM_Stealth_Idle_Loop_anm",
+            ],
+            Self::CrouchWalk => &[
+                "Hu_BM_Crouch_Walk_Loop_Fwd_anm",
+                "Hu_Stealth_Walk_Loop_Fwd_anm",
+                "Hu_BM_Stealth_Walk_Loop_Fwd_anm",
+            ],
+            Self::MountRide => &[
+                "Hu_Mount_Idle_Loop_anm",
+                "Hu_Hippogriff_Idle_Loop_anm",
+                "Hu_Graphorn_Idle_Loop_anm",
             ],
         }
     }
@@ -160,29 +188,73 @@ pub fn player_motion(state: &PlayerState, speeds: &NominalSpeeds) -> PuppetMotio
         let yaw = state.rotation.yaw.to_radians();
         velocity = Vec3::new(yaw.cos() * nominal, yaw.sin() * nominal, 0.0);
     }
-    let flying = state.movement == MovementMode::Fly || (state.flags & state_flags::FLYING) != 0;
+    let on_mount = (state.flags & state_flags::ON_MOUNT) != 0;
+    let creature_mount = on_mount && (state.flags & state_flags::MOUNT_CREATURE_MASK) != 0;
+    // Besenflug gilt NUR, wenn der Spieler tatsächlich auf einem Besen-Mount sitzt (`ON_MOUNT`
+    // ohne `MOUNT_CREATURE_MASK`). Zu Fuß gesetztes `MOVE_Flying` (beim Dodge/Klettern) darf
+    // niemals einen Besen spawnen!
+    let broom_flying = on_mount && !creature_mount && (state.flags & state_flags::FLYING) != 0;
+    let dodging = (state.flags & state_flags::DODGING) != 0;
+    let stealth_or_crouch =
+        (state.flags & (state_flags::CROUCHING | state_flags::STEALTH)) != 0;
+
     let speed = velocity.x.hypot(velocity.y);
-    let (clip, nominal) = if flying {
-        (Clip::BroomFly, speed.max(400.0))
+    let (clip, rate, movement_mode_val) = if broom_flying {
+        (
+            Clip::BroomFly,
+            rate_for(speed, speed.max(400.0)),
+            movement_mode::FLYING,
+        )
+    } else if creature_mount {
+        let mode_val = if (state.flags & state_flags::FLYING) != 0 {
+            movement_mode::FLYING
+        } else {
+            movement_mode::WALKING
+        };
+        (Clip::MountRide, 1.0, mode_val)
+    } else if dodging {
+        (Clip::Dodge, 1.15, movement_mode::WALKING)
+    } else if stealth_or_crouch {
+        if speed < 18.0 {
+            (Clip::CrouchIdle, 1.0, movement_mode::WALKING)
+        } else {
+            (
+                Clip::CrouchWalk,
+                rate_for(speed, speeds.walk).clamp(0.65, 1.3),
+                movement_mode::WALKING,
+            )
+        }
     } else {
-        match state.movement {
+        let (c, nominal) = match state.movement {
             MovementMode::Walk => (Clip::Walk, speeds.walk),
             MovementMode::Jog => (Clip::Jog, speeds.jog),
             MovementMode::Sprint => (Clip::Sprint, speeds.sprint),
             MovementMode::Jump | MovementMode::Fall => (Clip::Fall, speed),
             MovementMode::Swim => (Clip::Swim, speed),
-            MovementMode::Idle | MovementMode::Fly | MovementMode::Mounted => (Clip::Idle, speed),
-        }
+            MovementMode::Fly => {
+                // Zu Fuß gemeldetes `Fly` (z. B. Kanten-Mantle/Sprung) -> kein Besen!
+                if speed >= speeds.jog * 0.7 {
+                    (Clip::Jog, speeds.jog)
+                } else if speed >= 20.0 {
+                    (Clip::Walk, speeds.walk)
+                } else {
+                    (Clip::Idle, speed)
+                }
+            }
+            MovementMode::Idle | MovementMode::Mounted => (Clip::Idle, speed),
+        };
+        let mode_val = if state.movement == MovementMode::Fly {
+            movement_mode::WALKING
+        } else {
+            mode_for(state.movement)
+        };
+        (c, rate_for(speed, nominal), mode_val)
     };
     PuppetMotion {
         velocity,
-        movement_mode: if flying {
-            movement_mode::FLYING
-        } else {
-            mode_for(state.movement)
-        },
+        movement_mode: movement_mode_val,
         clip,
-        rate: rate_for(speed, nominal),
+        rate,
     }
 }
 
@@ -311,6 +383,45 @@ mod tests {
         let broom_motion = player_motion(&broom, &NominalSpeeds::default());
         assert_eq!(broom_motion.movement_mode, movement_mode::FLYING);
         assert_eq!(broom_motion.clip, Clip::BroomFly);
+
+        // Zu Fuß gesetztes `MovementMode::Fly` OHNE `ON_MOUNT` (z. B. Dodge/Mantle) darf KEINEN Besen auslösen!
+        let foot_fly = PlayerState {
+            movement: MovementMode::Fly,
+            velocity: Vec3::new(350.0, 0.0, 0.0),
+            flags: 0,
+            ..Default::default()
+        };
+        let foot_motion = player_motion(&foot_fly, &NominalSpeeds::default());
+        assert_eq!(foot_motion.movement_mode, movement_mode::WALKING);
+        assert_ne!(foot_motion.clip, Clip::BroomFly);
+
+        // Ausweich-Rolle, Schleich-Modus und Reittier:
+        let dodge = PlayerState {
+            flags: state_flags::DODGING,
+            ..Default::default()
+        };
+        assert_eq!(player_motion(&dodge, &NominalSpeeds::default()).clip, Clip::Dodge);
+
+        let stealth = PlayerState {
+            movement: MovementMode::Walk,
+            velocity: Vec3::new(120.0, 0.0, 0.0),
+            flags: state_flags::STEALTH | state_flags::CROUCHING,
+            ..Default::default()
+        };
+        assert_eq!(
+            player_motion(&stealth, &NominalSpeeds::default()).clip,
+            Clip::CrouchWalk
+        );
+
+        let hippo = PlayerState {
+            movement: MovementMode::Mounted,
+            flags: state_flags::ON_MOUNT | state_flags::MOUNT_HIPPOGRIFF,
+            ..Default::default()
+        };
+        assert_eq!(
+            player_motion(&hippo, &NominalSpeeds::default()).clip,
+            Clip::MountRide
+        );
     }
 
     #[test]
