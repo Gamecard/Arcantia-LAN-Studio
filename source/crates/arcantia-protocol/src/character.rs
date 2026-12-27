@@ -77,6 +77,27 @@ pub struct CharacterOutfit {
     pub pieces: Vec<OutfitPiece>,
 }
 
+/// Maximale Anzahl gespeicherter Zauber-Slots pro Charakter (4 Gruppen × 4 Slots + Reserve).
+pub const MAX_SPELL_SLOTS: usize = 32;
+/// Maximale Länge eines Zaubernamens im `QuickActionManager`.
+pub const SPELL_SLOT_NAME_MAX: usize = 64;
+
+/// Ein gespeicherter Zauber-Slot im Spiel (`QuickActionManager`, Gruppen 0..3, Slots 0..3) (v9).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SavedSpellSlot {
+    pub group: u8,
+    pub slot: u8,
+    pub action: u8,
+    pub spell: String,
+}
+
+/// Maximale Nutzdaten-Größe pro `GameStateChunk` (passt bequem in `MAX_FRAME_SIZE`).
+pub const GAME_STATE_CHUNK_MAX: usize = 64 * 1024;
+/// Maximale Gesamtgröße eines komprimierten In-Memory-Spielstand-Snapshots (4 MiB).
+pub const GAME_STATE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximale Chunk-Anzahl pro Spielstand-Snapshot.
+pub const GAME_STATE_MAX_CHUNKS: u16 = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AvatarPreset {
     pub slot: AvatarSlot,

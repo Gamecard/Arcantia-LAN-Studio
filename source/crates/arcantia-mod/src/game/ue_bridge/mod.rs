@@ -143,6 +143,9 @@ pub const REQUIRED_FUNCTIONS: &[&FunctionRef] = &[
     &phoenix::biped_player::functions::SET_PLAYER_GENDER_PRONOUN,
     &entry::SET_PLAYER_GENDER_VOICE,
     &entry::GET_PLAYER_GENDER_VOICE,
+    &entry::PERSISTENT_DATA_GET_INSTANCE,
+    &entry::PERSISTENT_DATA_GAME_DB_SAVE,
+    &entry::PERSISTENT_DATA_GAME_DB_LOAD,
     &engine::actor::functions::K2_GET_COMPONENTS_BY_CLASS,
     &phoenix::base_character::functions::GET_OBJECT_STATE_INFO,
     &phoenix::object_state_info::functions::SET_INVULNERABLE_TO_DAMAGE,
@@ -259,6 +262,8 @@ pub struct UeBridge {
     native_popup: Option<calls::NativePopupHandle>,
     /// Zeitpunkt der letzten Statusprüfung von `native_popup`.
     last_popup_check: Option<Instant>,
+    /// Vom Server empfangener zlib-komprimierter Vollspielstand (v9), wartend auf `start_world`.
+    pending_game_state: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for UeBridge {
@@ -315,6 +320,7 @@ impl UeBridge {
             mount_velocity: crate::sync::anim::VelocityEstimator::default(),
             native_popup: None,
             last_popup_check: None,
+            pending_game_state: None,
         }
     }
 
@@ -797,13 +803,28 @@ impl GameBridge for UeBridge {
     }
 
     fn start_world(&mut self) -> Result<()> {
+        use std::io::Read as _;
+
         self.remember_characters()?;
         let instance = self.game_instance.context("PhoenixGameInstance ausente")?;
         let root_level = self.root_level.context("mapa de abertura ausente")?;
         let title_seen = self.phase != WorldPhase::FrontEnd || self.created;
         let created = self.created;
+        let raw_game_db = self.pending_game_state.take().and_then(|compressed| {
+            const MAX_UNCOMPRESSED: u64 = 16 * 1024 * 1024;
+            let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice()).take(MAX_UNCOMPRESSED);
+            let mut raw = Vec::new();
+            match decoder.read_to_end(&mut raw) {
+                Ok(_) if !raw.is_empty() => Some(raw),
+                Ok(_) => None,
+                Err(e) => {
+                    warn!("Entpacken des Server-Vollspielstands fehlgeschlagen: {e:#}");
+                    None
+                }
+            }
+        });
         self.on_game_thread("start_world", move |engine| {
-            entry::start_world_now(engine, instance, root_level, title_seen, created)
+            entry::start_world_now(engine, instance, root_level, title_seen, created, raw_game_db)
         })
     }
 
@@ -981,12 +1002,78 @@ impl GameBridge for UeBridge {
         }
     }
 
+    fn apply_local_outfit(
+        &mut self,
+        outfit: &arcantia_protocol::CharacterOutfit,
+    ) -> Result<bool> {
+        if self.phase != WorldPhase::InWorld || calls::in_fast_travel_window() {
+            return Ok(false);
+        }
+        let Some(actor) = self.find_local_player() else {
+            return Ok(false);
+        };
+        let outfit = outfit.clone();
+        self.on_game_thread("apply_local_outfit", move |engine| {
+            calls::apply_local_outfit_now(engine, actor, &outfit)
+        })
+    }
+
     fn on_player_outfit(
         &mut self,
         player_id: PlayerId,
         outfit: &arcantia_protocol::CharacterOutfit,
     ) {
         self.puppets.player_outfit(player_id, outfit.clone());
+    }
+
+    fn set_pending_game_state(&mut self, compressed: Option<Vec<u8>>) {
+        self.pending_game_state = compressed;
+    }
+
+    fn capture_game_state(&mut self) -> Option<Vec<u8>> {
+        use std::io::Write as _;
+
+        if self.phase != WorldPhase::InWorld || calls::in_fast_travel_window() {
+            return None;
+        }
+        let actor = self.find_local_player()?;
+        let raw = match self.on_game_thread("export_game_db", move |engine| {
+            entry::export_game_db_raw_now(engine, actor)
+        }) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return None,
+            Err(e) => {
+                debug!("capture_game_state (GameDBSave) fehlgeschlagen: {e:#}");
+                return None;
+            }
+        };
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        if let Err(e) = encoder.write_all(&raw) {
+            warn!("Komprimierung des Spielstands fehlgeschlagen: {e:#}");
+            return None;
+        }
+        let compressed = match encoder.finish() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warn!("Abschluss der Spielstand-Komprimierung fehlgeschlagen: {e:#}");
+                return None;
+            }
+        };
+        if compressed.is_empty() || compressed.len() > arcantia_protocol::GAME_STATE_MAX_BYTES {
+            warn!(
+                raw = raw.len(),
+                compressed = compressed.len(),
+                "Spielstand-Snapshot überschreitet das Größenlimit"
+            );
+            return None;
+        }
+        debug!(
+            raw_bytes = raw.len(),
+            compressed_bytes = compressed.len(),
+            "Spielstand-Snapshot aus Spiel-RAM erstellt"
+        );
+        Some(compressed)
     }
 
     fn apply_remote(&mut self, player_id: PlayerId, state: &PlayerState) {

@@ -29,8 +29,10 @@ pub mod world_map;
 
 pub use address::{HostPort, ServerAddress};
 pub use character::{
-    AvatarPreset, AvatarSlot, Character, CharacterLook, CharacterOutfit, MAX_OUTFIT_SLOTS,
-    OUTFIT_PIECE_MAX, OUTFIT_SLOT_MAX, OutfitPiece, SavedTransform,
+    AvatarPreset, AvatarSlot, Character, CharacterLook, CharacterOutfit, GAME_STATE_CHUNK_MAX,
+    GAME_STATE_MAX_BYTES, GAME_STATE_MAX_CHUNKS, MAX_OUTFIT_SLOTS, MAX_SPELL_SLOTS,
+    OUTFIT_PIECE_MAX, OUTFIT_SLOT_MAX, OutfitPiece, SPELL_SLOT_NAME_MAX, SavedSpellSlot,
+    SavedTransform,
 };
 pub use codec::{CodecError, MAX_FRAME_SIZE};
 pub use gameplay::{
@@ -55,8 +57,10 @@ pub use world_map::{
 /// servidor no `Welcome`; 6 = mapa do servidor (objetos, portas, baús, teleportes, viagem rápida,
 /// zonas, regras sobre o que é nativo do jogo e importação do mapa do jogo); 7 = Host-NPC-Sync
 /// (LAN-Spiegelung von Welt-NPCs); 8 = Live-Sync getragener Kleidung/Outfits/Transmogs
-/// (`CharacterOutfit`, `ClientMessage::UpdateOutfit`, `ServerMessage::PlayerOutfit`).
-pub const PROTOCOL_VERSION: u16 = 8;
+/// (`CharacterOutfit`, `ClientMessage::UpdateOutfit`, `ServerMessage::PlayerOutfit`);
+/// 9 = zentrale Server-DB-Persistenz für Zauber-Slots (`SavedSpellSlot`) und kompletten
+/// Hogwarts-Legacy-In-Memory-Spielstand (`GameStateChunk`).
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Identificador ALPN negociado no handshake QUIC/TLS.
 pub const ALPN: &[u8] = b"arcantia/1";

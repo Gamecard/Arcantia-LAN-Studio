@@ -179,12 +179,32 @@ pub trait GameBridge {
         None
     }
 
+    /// Wendet die vom Server gespeicherte Kleidung / Transmog auf den lokalen Spieler an.
+    /// Gibt `Ok(true)` zurück, wenn das Outfit angewendet wurde, und `Ok(false)`, solange der
+    /// lokale Charakter noch lädt (`IsLoading()` / Fast-Travel-Fenster).
+    fn apply_local_outfit(
+        &mut self,
+        _outfit: &arcantia_protocol::CharacterOutfit,
+    ) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
     /// Wendet eine geänderte Kleidung / Transmog eines Mitspielers auf sein Remote-Puppet an.
     fn on_player_outfit(
         &mut self,
         _player_id: PlayerId,
         _outfit: &arcantia_protocol::CharacterOutfit,
     ) {
+    }
+
+    /// Übergibt den vom Server empfangenen, zlib-komprimierten Hogwarts-Legacy-Vollspielstand
+    /// (v9), der beim nächsten `start_world()` über `GameDBLoad` in den RAM geladen wird.
+    fn set_pending_game_state(&mut self, _compressed: Option<Vec<u8>>) {}
+
+    /// Exportiert den aktuellen In-Memory-Spielstand (`GameDBSave`, komprimiert mit zlib) für
+    /// die Speicherung in der Server-Datenbank (v9).
+    fn capture_game_state(&mut self) -> Option<Vec<u8>> {
+        None
     }
 
     /// Öffnet das Handbuch-/Einstellungsmenü direkt über die Engine (F9-Fallback).

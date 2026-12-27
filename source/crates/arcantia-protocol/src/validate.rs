@@ -3,8 +3,9 @@
 //! O servidor **sempre** revalida: nunca confie no cliente.
 
 use crate::character::{
-    AvatarSlot, CharacterLook, CharacterOutfit, MAX_OUTFIT_SLOTS, OUTFIT_PIECE_MAX,
-    OUTFIT_SLOT_MAX, SavedTransform,
+    AvatarSlot, CharacterLook, CharacterOutfit, GAME_STATE_CHUNK_MAX, GAME_STATE_MAX_BYTES,
+    GAME_STATE_MAX_CHUNKS, MAX_OUTFIT_SLOTS, MAX_SPELL_SLOTS, OUTFIT_PIECE_MAX, OUTFIT_SLOT_MAX,
+    SPELL_SLOT_NAME_MAX, SavedSpellSlot, SavedTransform,
 };
 use crate::math::Vec3;
 use crate::messages::{Gender, House, PlayerState};
@@ -147,6 +148,55 @@ pub fn character_outfit(outfit: &CharacterOutfit) -> Result<(), String> {
         if item.piece.len() > OUTFIT_PIECE_MAX || !is_fname(&item.piece) {
             return Err(format!("ungültiges Outfit-Teil in {}", item.slot));
         }
+    }
+    Ok(())
+}
+
+/// Validiert gespeicherte Zauber-Slots (`QuickActionManager`, v9).
+pub fn spell_slots(slots: &[SavedSpellSlot]) -> Result<(), String> {
+    if slots.len() > MAX_SPELL_SLOTS {
+        return Err("zu viele Zauber-Slots".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let is_fname = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    for s in slots {
+        if s.group >= 8 || s.slot >= 4 || s.action >= 4 {
+            return Err(format!(
+                "ungültige Slot-Position ({}, {}, {})",
+                s.group, s.slot, s.action
+            ));
+        }
+        if !seen.insert((s.group, s.slot, s.action)) {
+            return Err("doppelter Zauber-Slot".into());
+        }
+        if s.spell.is_empty() || s.spell.len() > SPELL_SLOT_NAME_MAX || !is_fname(&s.spell) {
+            return Err(format!("ungültiger Zaubername im Slot: {:?}", s.spell));
+        }
+    }
+    Ok(())
+}
+
+/// Validiert einen einzelnen Chunk eines komprimierten Spielstand-Snapshots (v9).
+pub fn game_state_chunk(
+    chunk_index: u16,
+    total_chunks: u16,
+    total_len: u32,
+    data: &[u8],
+) -> Result<(), String> {
+    if total_chunks == 0 || total_chunks > GAME_STATE_MAX_CHUNKS {
+        return Err("ungültige Chunk-Anzahl".into());
+    }
+    if chunk_index >= total_chunks {
+        return Err("Chunk-Index außerhalb des Bereichs".into());
+    }
+    if total_len == 0 || (total_len as usize) > GAME_STATE_MAX_BYTES {
+        return Err("ungültige Gesamtgröße des Spielstands".into());
+    }
+    if data.is_empty() || data.len() > GAME_STATE_CHUNK_MAX {
+        return Err("ungültige Chunk-Größe".into());
     }
     Ok(())
 }

@@ -393,4 +393,46 @@ mod tests {
         assert!(sf.len() <= MAX_FRAME_SIZE, "{} bytes", sf.len());
         assert_eq!(decode::<ServerMessage>(&sf[4..]).unwrap(), s);
     }
+
+    #[test]
+    fn v9_spell_slots_and_game_state_chunk_fit_and_roundtrip() {
+        use crate::character::{GAME_STATE_CHUNK_MAX, SavedSpellSlot};
+
+        let slots = (0u8..16)
+            .map(|i| SavedSpellSlot {
+                group: i / 4,
+                slot: i % 4,
+                action: 0,
+                spell: format!("Spell_{i}"),
+            })
+            .collect::<Vec<_>>();
+        let c_slots = ClientMessage::UpdateSpellSlots(slots);
+        let cf = encode_frame(&c_slots).unwrap();
+        assert!(cf.len() <= MAX_FRAME_SIZE, "{} bytes", cf.len());
+        assert_eq!(decode::<ClientMessage>(&cf[4..]).unwrap(), c_slots);
+
+        let chunk = ClientMessage::GameStateChunk {
+            transfer_id: 7,
+            chunk_index: 0,
+            total_chunks: 4,
+            total_len: (GAME_STATE_CHUNK_MAX * 4) as u32,
+            sha256: [0xAB; 32],
+            data: vec![0x55; GAME_STATE_CHUNK_MAX],
+        };
+        let cf2 = encode_frame(&chunk).unwrap();
+        assert!(cf2.len() <= MAX_FRAME_SIZE, "{} bytes", cf2.len());
+        assert_eq!(decode::<ClientMessage>(&cf2[4..]).unwrap(), chunk);
+
+        let s_chunk = ServerMessage::GameStateChunk {
+            transfer_id: 7,
+            chunk_index: 0,
+            total_chunks: 4,
+            total_len: (GAME_STATE_CHUNK_MAX * 4) as u32,
+            sha256: [0xAB; 32],
+            data: vec![0x55; GAME_STATE_CHUNK_MAX],
+        };
+        let sf2 = encode_frame(&s_chunk).unwrap();
+        assert!(sf2.len() <= MAX_FRAME_SIZE, "{} bytes", sf2.len());
+        assert_eq!(decode::<ServerMessage>(&sf2[4..]).unwrap(), s_chunk);
+    }
 }

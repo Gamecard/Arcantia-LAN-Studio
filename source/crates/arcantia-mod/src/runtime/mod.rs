@@ -260,6 +260,108 @@ fn perform(
     }
 }
 
+/// Intervall für die periodische Vollspielstand-Sicherung in die Server-DB (v9).
+const GAME_STATE_SAVE_INTERVAL: Duration = Duration::from_secs(45);
+/// Kurze Verzögerung für vorzeitiges Sichern nach Kleidungs- oder Zauber-Slot-Änderung.
+const GAME_STATE_DIRTY_DEBOUNCE: Duration = Duration::from_secs(4);
+
+fn to_protocol_slots(slots: &[loadout::SpellSlot]) -> Vec<arcantia_protocol::SavedSpellSlot> {
+    slots
+        .iter()
+        .map(|s| arcantia_protocol::SavedSpellSlot {
+            group: s.group,
+            slot: s.slot,
+            action: s.action,
+            spell: s.spell.clone(),
+        })
+        .collect()
+}
+
+fn from_protocol_slots(slots: &[arcantia_protocol::SavedSpellSlot]) -> Vec<loadout::SpellSlot> {
+    slots
+        .iter()
+        .map(|s| loadout::SpellSlot {
+            group: s.group,
+            slot: s.slot,
+            action: s.action,
+            spell: s.spell.clone(),
+        })
+        .collect()
+}
+
+/// Setzt vom Server empfangene `ServerMessage::GameStateChunk`-Pakete zusammen und prüft SHA-256.
+#[derive(Default)]
+struct ClientGameStateAssembler {
+    transfer_id: u32,
+    total_chunks: u16,
+    total_len: u32,
+    sha256: [u8; 32],
+    parts: Vec<Option<Vec<u8>>>,
+    received: u16,
+}
+
+impl ClientGameStateAssembler {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn push(
+        &mut self,
+        transfer_id: u32,
+        chunk_index: u16,
+        total_chunks: u16,
+        total_len: u32,
+        sha256: [u8; 32],
+        data: Vec<u8>,
+    ) -> Result<Option<(Vec<u8>, [u8; 32])>, &'static str> {
+        if arcantia_protocol::validate::game_state_chunk(chunk_index, total_chunks, total_len, &data)
+            .is_err()
+        {
+            return Err("ungültiger GameStateChunk");
+        }
+        if self.transfer_id != transfer_id
+            || self.total_chunks != total_chunks
+            || self.sha256 != sha256
+        {
+            self.transfer_id = transfer_id;
+            self.total_chunks = total_chunks;
+            self.total_len = total_len;
+            self.sha256 = sha256;
+            self.parts = vec![None; usize::from(total_chunks)];
+            self.received = 0;
+        }
+        let slot = self
+            .parts
+            .get_mut(usize::from(chunk_index))
+            .ok_or("chunk_index außerhalb")?;
+        if slot.is_none() {
+            self.received = self.received.saturating_add(1);
+        }
+        *slot = Some(data);
+        if self.received < self.total_chunks {
+            return Ok(None);
+        }
+        let mut combined = Vec::with_capacity(self.total_len as usize);
+        for part in self.parts.drain(..) {
+            let bytes = part.ok_or("fehlender Chunk")?;
+            if combined.len().saturating_add(bytes.len()) > arcantia_protocol::GAME_STATE_MAX_BYTES {
+                return Err("Spielstand überschreitet Maximallimit");
+            }
+            combined.extend_from_slice(&bytes);
+        }
+        self.received = 0;
+        if combined.len() != self.total_len as usize {
+            return Err("Längenabweichung beim Spielstand-Download");
+        }
+        use sha2::{Digest, Sha256};
+        let actual: [u8; 32] = Sha256::digest(&combined).into();
+        if actual != self.sha256 {
+            return Err("SHA-256-Prüfsumme des Spielstands stimmt nicht");
+        }
+        Ok(Some((combined, self.sha256)))
+    }
+}
+
 /// Estado do cliente durante a sessão.
 struct Client<'a> {
     bridge: &'a mut dyn GameBridge,
@@ -296,8 +398,31 @@ struct Client<'a> {
     last_slots_poll: Option<Instant>,
     /// Zuletzt gesendete Kleidung / Transmog (v8), um redundante Netzwerkpakete zu vermeiden.
     last_outfit: Option<arcantia_protocol::CharacterOutfit>,
+    /// Zuletzt bekannte gespeicherte Kleidung des lokalen Spielers (für Menü-Rückkehr/Wiederherstellung).
+    saved_local_outfit: Option<arcantia_protocol::CharacterOutfit>,
+    /// Vom Server erhaltenes Outfit, das noch auf den lokalen Spieler angewendet werden muss.
+    /// Solange `Some`, sendet `sync_local_outfit` kein lokales Default-Outfit an den Server zurück.
+    pending_local_outfit: Option<arcantia_protocol::CharacterOutfit>,
+    /// Frühester Zeitpunkt zum Anwenden/Abfragen des lokalen Outfits nach Login/Reload.
+    local_outfit_ready_at: Option<Instant>,
+    /// Letzter Versuch, `pending_local_outfit` anzuwenden.
+    last_local_outfit_attempt: Option<Instant>,
     /// Letzte Abfrage der getragenen Kleidung im Spiel.
     last_outfit_poll: Option<Instant>,
+    /// Empfangspuffer für `ServerMessage::GameStateChunk` beim Login (v9).
+    game_state_rx: ClientGameStateAssembler,
+    /// Zuletzt mit dem Server synchronisierter komprimierter Spielstand (für Menü-Rückkehr).
+    cached_game_state: Option<Vec<u8>>,
+    /// SHA-256 des zuletzt hochgeladenen oder empfangenen Spielstands (Dedup).
+    last_game_state_sha: Option<[u8; 32]>,
+    /// Monotone Transfer-ID für Spielstand-Uploads.
+    next_game_state_transfer: u32,
+    /// Frühester Zeitpunkt für den ersten Spielstand-Export nach Welteintritt.
+    game_state_ready_at: Option<Instant>,
+    /// Zeitpunkt des letzten Spielstand-Exports.
+    last_game_state_save: Option<Instant>,
+    /// Zeitpunkt seit der letzten erkannten Kleidungs-/Slot-Änderung für schnelles Nachsichern.
+    game_state_dirty_since: Option<Instant>,
     /// Bekannte Zaubernamen aus dem Spiel-LockManager (`Spell_<Name>`).
     known_game_spells: std::collections::HashSet<String>,
     /// O próximo pacote vem de um nível novo: deixar o jogo avisar.
@@ -365,7 +490,18 @@ impl<'a> Client<'a> {
             slots_ready_at: None,
             last_slots_poll: None,
             last_outfit: None,
+            saved_local_outfit: None,
+            pending_local_outfit: None,
+            local_outfit_ready_at: None,
+            last_local_outfit_attempt: None,
             last_outfit_poll: None,
+            game_state_rx: ClientGameStateAssembler::default(),
+            cached_game_state: None,
+            last_game_state_sha: None,
+            next_game_state_transfer: 1,
+            game_state_ready_at: None,
+            last_game_state_save: None,
+            game_state_dirty_since: None,
             known_game_spells: std::collections::HashSet::new(),
             announce: false,
             ignore_casts_until: None,
@@ -509,19 +645,43 @@ impl<'a> Client<'a> {
         self.gate.clear();
         self.game_unlocks = welcome.game_unlocks;
         self.server_name = welcome.server_name.clone();
-        self.saved_slots = crate::data_dir()
-            .map(|d| crate::handoff::spell_slots::load(&d, &self.server_name, &welcome.nickname))
-            .unwrap_or_default();
-        if !self.saved_slots.is_empty() {
+        if !welcome.spell_slots.is_empty() {
+            self.saved_slots = from_protocol_slots(&welcome.spell_slots);
             info!(
                 slots = ?self.saved_slots,
-                "gespeicherte Zauber-Slots für Charakter geladen"
+                "gespeicherte Zauber-Slots aus der Server-DB geladen"
             );
+        } else {
+            // Einmalige Migration aus alter lokaler `spell_slots.json` in die Server-DB.
+            let legacy = crate::data_dir()
+                .map(|d| crate::handoff::spell_slots::load(&d, &self.server_name, &welcome.nickname))
+                .unwrap_or_default();
+            if !legacy.is_empty() {
+                info!(
+                    slots = ?legacy,
+                    "lokale Zauber-Slots einmalig in die Server-DB migriert"
+                );
+                self.net.update_spell_slots(to_protocol_slots(&legacy));
+            }
+            self.saved_slots = legacy;
         }
         self.slots_ready_at = None;
         self.last_slots_poll = None;
-        self.last_outfit = None;
+        if !reconnect {
+            self.last_outfit = None;
+            self.saved_local_outfit = None;
+            self.pending_local_outfit = None;
+            self.cached_game_state = None;
+            self.last_game_state_sha = None;
+            self.game_state_rx.reset();
+        }
         self.last_outfit_poll = None;
+        self.last_local_outfit_attempt = None;
+        self.game_state_dirty_since = None;
+        self.last_game_state_save = None;
+        // Kurz warten, damit das direkt nach `Welcome` folgende eigene `PlayerOutfit` vom Server
+        // eintrifft, bevor `sync_local_outfit` den lokalen Standard-Zustand hochsendet.
+        self.local_outfit_ready_at = Some(now + Duration::from_millis(600));
         self.loadout_at = Some(now);
         self.pvp = welcome.rules.pvp.allows_player_damage();
         self.duel_active = false;
@@ -533,6 +693,9 @@ impl<'a> Client<'a> {
         self.applied_weather = None;
         self.applied_frozen = None;
         self.boot.on_welcome(welcome.character);
+        if welcome.has_game_state && !reconnect {
+            self.boot.wait_for_game_state(now);
+        }
     }
 
     /// Trata uma mensagem do servidor. **Toda variante nova entra aqui.**
@@ -568,9 +731,54 @@ impl<'a> Client<'a> {
                 self.remotes.upsert(info);
             }
             ServerMessage::PlayerOutfit { player_id, outfit } => {
-                self.remotes.set_outfit(player_id, outfit.clone());
-                self.bridge.on_player_outfit(player_id, &outfit);
+                if Some(player_id) == self.local_id {
+                    let active = outfit.pieces.iter().filter(|p| !p.piece.is_empty()).count();
+                    self.saved_local_outfit = Some(outfit.clone());
+                    if self.last_outfit.as_ref() != Some(&outfit) {
+                        info!(
+                            slots = outfit.pieces.len(),
+                            active,
+                            "gespeicherte Kleidung/Transmog vom Server erhalten — wird angewendet"
+                        );
+                        self.pending_local_outfit = Some(outfit);
+                        self.last_local_outfit_attempt = None;
+                    }
+                } else {
+                    self.remotes.set_outfit(player_id, outfit.clone());
+                    self.bridge.on_player_outfit(player_id, &outfit);
+                }
             }
+            ServerMessage::GameStateChunk {
+                transfer_id,
+                chunk_index,
+                total_chunks,
+                total_len,
+                sha256,
+                data,
+            } => match self.game_state_rx.push(
+                transfer_id,
+                chunk_index,
+                total_chunks,
+                total_len,
+                sha256,
+                data,
+            ) {
+                Ok(Some((compressed, sha))) => {
+                    info!(
+                        bytes = compressed.len(),
+                        "gespeicherten Vollspielstand vom Server empfangen"
+                    );
+                    self.last_game_state_sha = Some(sha);
+                    self.cached_game_state = Some(compressed.clone());
+                    self.bridge.set_pending_game_state(Some(compressed));
+                    self.boot.on_game_state_ready();
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    warn!(why, "ungültiger Spielstand-Chunk vom Server — starte ohne Snapshot");
+                    self.boot.on_game_state_ready();
+                }
+            },
             ServerMessage::Chat { from, text } => {
                 let name = self.player_name(from);
                 self.bridge.show_message(&format!("{name}: {text}"));
@@ -1071,19 +1279,13 @@ impl<'a> Client<'a> {
             return;
         }
         self.saved_slots = current;
-        if let Some(dir) = crate::data_dir() {
-            crate::handoff::spell_slots::save(
-                &dir,
-                &self.server_name,
-                &self.nickname,
-                &self.saved_slots,
-            );
-            info!(
-                character = %self.nickname,
-                slots = ?self.saved_slots,
-                "Zauber-Slots automatisch gespeichert"
-            );
-        }
+        self.net.update_spell_slots(to_protocol_slots(&self.saved_slots));
+        self.game_state_dirty_since = Some(now);
+        info!(
+            character = %self.nickname,
+            slots = ?self.saved_slots,
+            "Zauber-Slots an Server-DB gesendet"
+        );
     }
 
     /// Alvo do feitiço: o que o jogo travou ou, sem isso, quem está na mira.
@@ -1231,8 +1433,38 @@ impl<'a> Client<'a> {
     }
 
     /// Pollt periodisch die aktuell getragene Kleidung (inkl. Transmog & Kapuze) im Spiel
-    /// und sendet Änderungen an den Server (v8), damit Mitspieler sie live sehen.
+    /// und sendet Änderungen an den Server (v8), damit sie gespeichert und live geteilt werden.
+    /// Wendet zuvor ein vom Server gespeichertes Outfit auf den lokalen Spieler an.
     fn sync_local_outfit(&mut self, now: Instant) {
+        if self.local_outfit_ready_at.is_some_and(|at| now < at) {
+            return;
+        }
+        if let Some(outfit) = self.pending_local_outfit.clone() {
+            if self
+                .last_local_outfit_attempt
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500))
+            {
+                return;
+            }
+            self.last_local_outfit_attempt = Some(now);
+            match self.bridge.apply_local_outfit(&outfit) {
+                Ok(true) => {
+                    self.pending_local_outfit = None;
+                    self.last_outfit = Some(outfit);
+                    self.last_outfit_poll = Some(now);
+                    // Dem asynchronen `RebuildAddOnMeshes()` kurz Zeit lassen, bevor erneut gepollt wird.
+                    self.local_outfit_ready_at = Some(now + Duration::from_secs(3));
+                }
+                Ok(false) => {
+                    // Charakter lädt noch (`IsLoading()` oder Fast-Travel-Fenster) — nächster Retry in 500 ms.
+                }
+                Err(e) => {
+                    warn!("gespeicherte Kleidung konnte noch nicht angewendet werden: {e:#}");
+                }
+            }
+            return;
+        }
+
         // Allein auf dem Server reicht nach dem Erst-Auslesen ein 10-s-Takt; mit Mitspielern 4 s.
         let poll_interval = if self.last_outfit.is_some() && self.remotes.ids().is_empty() {
             Duration::from_secs(10)
@@ -1252,13 +1484,81 @@ impl<'a> Client<'a> {
         if self.last_outfit.as_ref() == Some(&outfit) {
             return;
         }
+        let active_pieces: Vec<String> = outfit
+            .pieces
+            .iter()
+            .filter(|p| !p.piece.is_empty())
+            .map(|p| format!("{}={}", p.slot, p.piece))
+            .collect();
         info!(
             slots = outfit.pieces.len(),
-            active = outfit.pieces.iter().filter(|p| !p.piece.is_empty()).count(),
+            active = active_pieces.len(),
+            pieces = ?active_pieces,
             "lokale Kleidung/Transmog geändert — sende an Server"
         );
+        self.saved_local_outfit = Some(outfit.clone());
         self.last_outfit = Some(outfit.clone());
+        self.game_state_dirty_since = Some(now);
         self.net.update_outfit(outfit);
+    }
+
+    /// Exportiert periodisch (oder kurz nach Kleidungs-/Zauber-Änderungen) den kompletten
+    /// In-Memory-Spielstand (`GameDBSave`) und speichert ihn komprimiert in der Server-DB (v9).
+    /// Nur bei geänderter SHA-256-Prüfsumme wird überhaupt übertragen (0 Last im Leerlauf).
+    fn sync_game_state(&mut self, now: Instant) {
+        if self.pending_local_outfit.is_some()
+            || self.loadout_at.is_some()
+            || self.last_local.is_none()
+            || self.game_state_ready_at.is_none_or(|at| now < at)
+        {
+            return;
+        }
+        let dirty_due = self
+            .game_state_dirty_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= GAME_STATE_DIRTY_DEBOUNCE);
+        let periodic_due = self.last_game_state_save.is_none_or(|last| {
+            now.saturating_duration_since(last) >= GAME_STATE_SAVE_INTERVAL
+        });
+        if !dirty_due && !periodic_due {
+            return;
+        }
+        self.last_game_state_save = Some(now);
+        self.game_state_dirty_since = None;
+        let Some(compressed) = self.bridge.capture_game_state() else {
+            return;
+        };
+        use sha2::{Digest, Sha256};
+        let sha: [u8; 32] = Sha256::digest(&compressed).into();
+        if self.last_game_state_sha == Some(sha) {
+            return;
+        }
+        let transfer_id = self.next_game_state_transfer;
+        self.next_game_state_transfer = self.next_game_state_transfer.wrapping_add(1).max(1);
+        info!(
+            transfer_id,
+            bytes = compressed.len(),
+            "Vollspielstand geändert — sende Snapshot an Server-DB"
+        );
+        self.last_game_state_sha = Some(sha);
+        self.cached_game_state = Some(compressed.clone());
+        self.net.send_game_state(transfer_id, compressed, sha);
+    }
+
+    fn on_character_applied(&mut self, now: Instant) {
+        // `apply_look_now` startet `ReloadCharacter()` asynchron; kurz warten, bis die Engine
+        // `IsLoading()` setzt und ggf. den Einstiegs-Fast-Travel anstößt.
+        let ready = now + Duration::from_millis(1200);
+        if self.local_outfit_ready_at.is_none_or(|at| at < ready) {
+            self.local_outfit_ready_at = Some(ready);
+        }
+        self.game_state_ready_at = Some(now + Duration::from_secs(3));
+        if self.pending_local_outfit.is_none()
+            && self.last_outfit.is_none()
+            && let Some(saved) = self.saved_local_outfit.clone()
+        {
+            self.pending_local_outfit = Some(saved);
+            self.last_local_outfit_attempt = None;
+        }
     }
 
     /// Hora do dia e clima do servidor (#27).
@@ -1344,6 +1644,15 @@ impl<'a> Client<'a> {
                 self.last_clock_check = None;
                 self.last_outfit = None;
                 self.last_outfit_poll = None;
+                self.last_local_outfit_attempt = None;
+                self.game_state_ready_at = None;
+                self.game_state_dirty_since = None;
+                if let Some(saved) = self.saved_local_outfit.clone() {
+                    self.pending_local_outfit = Some(saved);
+                }
+                if let Some(blob) = self.cached_game_state.clone() {
+                    self.bridge.set_pending_game_state(Some(blob));
+                }
                 // Voltar ao menu zera o jogo: a barra de feitiços precisa ser montada de novo.
                 self.equipped = 0;
             }
@@ -1410,6 +1719,7 @@ impl<'a> Client<'a> {
         self.sync_loadout(now);
         self.poll_and_save_spell_slots(now);
         self.sync_local_outfit(now);
+        self.sync_game_state(now);
         self.report_local_casts(now);
         self.sync_world_time(now);
         self.sync_map_objects();
@@ -1787,6 +2097,9 @@ pub fn sync_loop(
             client.boot.on_creator_finished();
         }
         actions.extend(client.boot.step(phase, now));
+        let applied_character = actions
+            .iter()
+            .any(|a| matches!(a, Action::ApplyCharacter(_)));
         perform(
             actions,
             client.bridge,
@@ -1794,6 +2107,9 @@ pub fn sync_loop(
             &mut client.boot,
             client.reporter,
         );
+        if applied_character {
+            client.on_character_applied(now);
+        }
         client.protect_save(phase, now);
 
         // Só sincroniza depois que o personagem do servidor foi aplicado.

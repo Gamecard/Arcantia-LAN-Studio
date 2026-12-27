@@ -107,6 +107,8 @@ pub struct Bootstrap {
     character: Option<Character>,
     /// Quando o próximo pedido ao jogo pode ser feito (`None` = já).
     next_request: Option<Instant>,
+    /// Wartefrist für den Empfang des gespeicherten Server-Vollspielstands vor `StartWorld` (v9).
+    game_state_wait_until: Option<Instant>,
     /// Se `false`, não pede para carregar o mundo (o jogador usa o menu).
     auto_enter: bool,
 }
@@ -117,8 +119,22 @@ impl Bootstrap {
             state: State::WaitingWelcome,
             character: None,
             next_request: None,
+            game_state_wait_until: None,
             auto_enter,
         }
+    }
+
+    /// Verzögert `Action::StartWorld` kurz (max. 6 s), bis der Server den gespeicherten
+    /// Vollspielstand per `GameStateChunk` übertragen hat.
+    pub fn wait_for_game_state(&mut self, now: Instant) {
+        if self.state == State::Entering {
+            self.game_state_wait_until = Some(now + Duration::from_secs(6));
+        }
+    }
+
+    /// Der gespeicherte Vollspielstand ist vollständig angekommen — `StartWorld` darf sofort starten.
+    pub fn on_game_state_ready(&mut self) {
+        self.game_state_wait_until = None;
     }
 
     pub fn is_playing(&self) -> bool {
@@ -206,13 +222,20 @@ impl Bootstrap {
                     ),
                 ]
             }
-            State::Entering if phase.is_front_end() && self.request(now, TRAVEL_RETRY) => vec![
-                Action::Status(
-                    ModStage::EnteringWorld,
-                    crate::lang::t("Lade Hogwarts-Welt...", "Loading Hogwarts world...").into(),
-                ),
-                Action::StartWorld,
-            ],
+            State::Entering
+                if phase.is_front_end()
+                    && self.game_state_wait_until.is_none_or(|until| now >= until)
+                    && self.request(now, TRAVEL_RETRY) =>
+            {
+                self.game_state_wait_until = None;
+                vec![
+                    Action::Status(
+                        ModStage::EnteringWorld,
+                        crate::lang::t("Lade Hogwarts-Welt...", "Loading Hogwarts world...").into(),
+                    ),
+                    Action::StartWorld,
+                ]
+            }
             State::Creating {
                 finished,
                 next_capture,

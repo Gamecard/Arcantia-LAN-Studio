@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use crate::Shared;
-use crate::db::{Account, AccountId};
+use crate::db::{Account, AccountId, StoredGameState};
 use crate::net::reach::Proto;
 use crate::security::auth;
 use crate::security::crypto::context;
@@ -196,6 +196,39 @@ async fn enter(
             return reject(&connection, &mut control, reason).await;
         }
     };
+    let outfit = match shared.store.load_outfit(account.id).await {
+        Ok(o) => o,
+        Err(e) => {
+            error!(
+                account_id = account.id,
+                "banco indisponível ao carregar outfit: {e}"
+            );
+            let reason = RejectReason::ProtocolViolation("servidor indisponível".into());
+            return reject(&connection, &mut control, reason).await;
+        }
+    };
+    let spell_slots = match shared.store.load_spell_slots(account.id).await {
+        Ok(s) => s,
+        Err(e) => {
+            error!(
+                account_id = account.id,
+                "banco indisponível ao carregar spell_slots: {e}"
+            );
+            let reason = RejectReason::ProtocolViolation("servidor indisponível".into());
+            return reject(&connection, &mut control, reason).await;
+        }
+    };
+    let game_state = match shared.store.load_game_state(account.id).await {
+        Ok(g) => g,
+        Err(e) => {
+            error!(
+                account_id = account.id,
+                "banco indisponível ao carregar game_state: {e}"
+            );
+            let reason = RejectReason::ProtocolViolation("servidor indisponível".into());
+            return reject(&connection, &mut control, reason).await;
+        }
+    };
     let request = JoinRequest {
         account_id: account.id,
         username: account.username.clone(),
@@ -204,6 +237,9 @@ async fn enter(
         progress,
         inventory,
         waypoints,
+        outfit,
+        spell_slots,
+        game_state,
         client_version: hello.client_version.chars().take(32).collect(),
         connection: connection.clone(),
         outbound: out_tx.clone(),
@@ -381,12 +417,77 @@ async fn submit_look(
     ctx.out_tx.send(reply).await.map_err(|_| "outbound closed")
 }
 
+/// Setzt chunkweise empfangene komprimierte Spielstände pro Verbindung zusammen und prüft SHA-256.
+#[derive(Default)]
+struct GameStateAssembler {
+    transfer_id: u32,
+    total_chunks: u16,
+    total_len: u32,
+    sha256: [u8; 32],
+    parts: Vec<Option<Vec<u8>>>,
+    received: u16,
+}
+
+impl GameStateAssembler {
+    fn push(
+        &mut self,
+        transfer_id: u32,
+        chunk_index: u16,
+        total_chunks: u16,
+        total_len: u32,
+        sha256: [u8; 32],
+        data: Vec<u8>,
+    ) -> Result<Option<StoredGameState>, &'static str> {
+        if self.transfer_id != transfer_id || self.total_chunks != total_chunks || self.sha256 != sha256 {
+            self.transfer_id = transfer_id;
+            self.total_chunks = total_chunks;
+            self.total_len = total_len;
+            self.sha256 = sha256;
+            self.parts = vec![None; usize::from(total_chunks)];
+            self.received = 0;
+        }
+        let slot = self
+            .parts
+            .get_mut(usize::from(chunk_index))
+            .ok_or("chunk_index außerhalb")?;
+        if slot.is_none() {
+            self.received = self.received.saturating_add(1);
+        }
+        *slot = Some(data);
+        if self.received < self.total_chunks {
+            return Ok(None);
+        }
+        let mut combined = Vec::with_capacity(self.total_len as usize);
+        for part in self.parts.drain(..) {
+            let bytes = part.ok_or("fehlender Chunk")?;
+            if combined.len().saturating_add(bytes.len()) > arcantia_protocol::GAME_STATE_MAX_BYTES {
+                return Err("Spielstand überschreitet Maximallimit");
+            }
+            combined.extend_from_slice(&bytes);
+        }
+        self.received = 0;
+        if combined.len() != self.total_len as usize {
+            return Err("Längenabweichung beim Spielstand-Upload");
+        }
+        use sha2::{Digest, Sha256};
+        let actual: [u8; 32] = Sha256::digest(&combined).into();
+        if actual != self.sha256 {
+            return Err("SHA-256-Prüfsumme des Spielstands stimmt nicht");
+        }
+        Ok(Some(StoredGameState {
+            data: combined,
+            sha256: self.sha256,
+        }))
+    }
+}
+
 /// Lê mensagens de controle e datagramas até a sessão terminar. Retorna o motivo.
 async fn read_inbound(connection: &Connection, recv: ControlRecv, ctx: &PlayerCtx) -> &'static str {
     let world = &ctx.shared.world;
     let player_id = ctx.player_id;
     // Leitura do controle em task própria: `select!` abaixo precisa de ramos cancel-safe.
     let mut control = recv.spawn_reader::<ClientMessage>();
+    let mut game_state_rx = GameStateAssembler::default();
     loop {
         tokio::select! {
             // O controle primeiro: se a conexão cair logo depois de um chat, ele ainda é entregue.
@@ -506,6 +607,51 @@ async fn read_inbound(connection: &Connection, recv: ControlRecv, ctx: &PlayerCt
                         }
                     }
                 }
+                Ok(ClientMessage::UpdateSpellSlots(slots)) => {
+                    match validate::spell_slots(&slots) {
+                        Ok(()) => {
+                            let cmd = WorldCmd::UpdateSpellSlots { player_id, slots };
+                            if world.send(cmd).await.is_err() {
+                                return "world closed";
+                            }
+                        }
+                        Err(why) => {
+                            debug!(player_id, why, "ungültige Zauber-Slots verworfen");
+                        }
+                    }
+                }
+                Ok(ClientMessage::GameStateChunk {
+                    transfer_id,
+                    chunk_index,
+                    total_chunks,
+                    total_len,
+                    sha256,
+                    data,
+                }) => match validate::game_state_chunk(chunk_index, total_chunks, total_len, &data)
+                {
+                    Ok(()) => match game_state_rx.push(
+                        transfer_id,
+                        chunk_index,
+                        total_chunks,
+                        total_len,
+                        sha256,
+                        data,
+                    ) {
+                        Ok(Some(state)) => {
+                            let cmd = WorldCmd::UpdateGameState { player_id, state };
+                            if world.send(cmd).await.is_err() {
+                                return "world closed";
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(why) => {
+                            warn!(player_id, why, "Spielstand-Snapshot verworfen");
+                        }
+                    },
+                    Err(why) => {
+                        debug!(player_id, why, "ungültiger GameStateChunk verworfen");
+                    }
+                },
                 Ok(other) => {
                     warn!(?other, "mensagem fora de contexto");
                     return "protocol violation";

@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use arcantia_protocol::{
-    Appearance, AvatarPreset, AvatarSlot, Character, CharacterLook, Gender, House, SavedTransform,
-    Vec3,
+    Appearance, AvatarPreset, AvatarSlot, Character, CharacterLook, CharacterOutfit, Gender, House,
+    OutfitPiece, SavedSpellSlot, SavedTransform, Vec3,
 };
 use sqlx::Row;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow};
@@ -162,6 +162,13 @@ pub struct StoredCharacter {
     pub look: Option<CharacterLook>,
 }
 
+/// Komprimierter Hogwarts-Legacy-In-Memory-Spielstand eines Charakters (`character_game_state`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredGameState {
+    pub data: Vec<u8>,
+    pub sha256: [u8; 32],
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("nome de usuário já cadastrado")]
@@ -223,6 +230,12 @@ pub struct MemoryDb {
     mod_storage: BTreeMap<(String, String), String>,
     /// Pontos de viagem rápida descobertos.
     waypoints: HashMap<AccountId, std::collections::BTreeSet<String>>,
+    /// Getragene Kleidung / Outfits / Transmog pro Charakter.
+    outfits: HashMap<AccountId, CharacterOutfit>,
+    /// Gespeicherte Zauber-Slot-Belegung pro Charakter (v9).
+    spell_slots: HashMap<AccountId, Vec<SavedSpellSlot>>,
+    /// Kompletter komprimierter Hogwarts-Legacy-In-Memory-Spielstand pro Charakter (v9).
+    game_states: HashMap<AccountId, StoredGameState>,
     audit: Vec<(u64, AuditEvent)>,
     play_sessions: BTreeMap<u64, (AccountId, u64, Option<u64>)>,
     stats: HashMap<AccountId, (u64, u32)>,

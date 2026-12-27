@@ -52,7 +52,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::ServerConfig;
 use crate::content::ContentPack;
-use crate::db::{AccountId, Role, SaveReason};
+use crate::db::{AccountId, Role, SaveReason, StoredGameState};
 use crate::map::MapFile;
 
 use self::chat::{ChatHistory, ChatRecord, Flood, FloodGuard};
@@ -120,6 +120,12 @@ pub struct JoinRequest {
     pub inventory: Inventory,
     /// Pontos de viagem rápida já descobertos (do banco).
     pub waypoints: BTreeSet<String>,
+    /// Zuletzt gespeicherte Kleidung / Outfits / Transmog aus der DB.
+    pub outfit: Option<arcantia_protocol::CharacterOutfit>,
+    /// Gespeicherte Zauber-Slot-Belegung aus der DB (v9).
+    pub spell_slots: Vec<arcantia_protocol::SavedSpellSlot>,
+    /// Kompletter komprimierter Hogwarts-Legacy-In-Memory-Spielstand aus der DB (v9).
+    pub game_state: Option<StoredGameState>,
     pub client_version: String,
     pub connection: Connection,
     pub outbound: mpsc::Sender<ServerMessage>,
@@ -276,6 +282,15 @@ pub enum WorldCmd {
         player_id: PlayerId,
         outfit: arcantia_protocol::CharacterOutfit,
     },
+    // --- v9: zentrale Server-DB-Persistenz (Zauber-Slots + kompletter Spielstand) ---
+    UpdateSpellSlots {
+        player_id: PlayerId,
+        slots: Vec<arcantia_protocol::SavedSpellSlot>,
+    },
+    UpdateGameState {
+        player_id: PlayerId,
+        state: StoredGameState,
+    },
     // --- Lokale LAN-Admin-Steuerung (Stats live ändern) ---
     AdminOnlineStats {
         reply: oneshot::Sender<Vec<(AccountId, u32, u64, u64)>>,
@@ -364,6 +379,21 @@ pub enum PersistCmd {
     DiscoverWaypoint {
         account_id: AccountId,
         waypoint: String,
+    },
+    /// Getragene Kleidung / Outfits / Transmog des Spielers geändert.
+    SaveOutfit {
+        account_id: AccountId,
+        outfit: arcantia_protocol::CharacterOutfit,
+    },
+    /// Zauber-Slot-Belegung des Spielers geändert (v9).
+    SaveSpellSlots {
+        account_id: AccountId,
+        slots: Vec<arcantia_protocol::SavedSpellSlot>,
+    },
+    /// Kompletter komprimierter Spielstand-Snapshot des Spielers geändert (v9).
+    SaveGameState {
+        account_id: AccountId,
+        state: StoredGameState,
     },
 }
 
@@ -464,6 +494,10 @@ struct Player {
     touched: bool,
     /// Posição salva com que entrou (vale até chegar o primeiro estado).
     spawn: Option<SavedTransform>,
+    /// Zuletzt bekannte Zauber-Slot-Belegung (v9).
+    spell_slots: Vec<arcantia_protocol::SavedSpellSlot>,
+    /// Zuletzt bekannter komprimierter Spielstand-Snapshot (v9).
+    game_state: Option<StoredGameState>,
 }
 
 /// Estado de quem saiu há pouco. Quem volta continua daqui, e não do banco: a gravação pode ainda
@@ -475,6 +509,9 @@ struct Departed {
     touched: bool,
     gender: Gender,
     look: Option<CharacterLook>,
+    outfit: Option<arcantia_protocol::CharacterOutfit>,
+    spell_slots: Vec<arcantia_protocol::SavedSpellSlot>,
+    game_state: Option<StoredGameState>,
     transform: Option<SavedTransform>,
     progress: Progress,
     inventory: Inventory,
@@ -792,6 +829,12 @@ impl World {
             WorldCmd::UpdateOutfit { player_id, outfit } => {
                 self.update_outfit(player_id, outfit);
             }
+            WorldCmd::UpdateSpellSlots { player_id, slots } => {
+                self.update_spell_slots(player_id, slots);
+            }
+            WorldCmd::UpdateGameState { player_id, state } => {
+                self.update_game_state(player_id, state);
+            }
             WorldCmd::AdminOnlineStats { reply } => {
                 let list = self
                     .players
@@ -1078,6 +1121,15 @@ impl World {
                 req.character.appearance.gender = d.gender;
                 req.character.look = Some(look.clone());
             }
+            if let Some(outfit) = &d.outfit {
+                req.outfit = Some(outfit.clone());
+            }
+            if !d.spell_slots.is_empty() {
+                req.spell_slots = d.spell_slots.clone();
+            }
+            if let Some(state) = &d.game_state {
+                req.game_state = Some(state.clone());
+            }
             req.character.spawn = d.transform.or(req.character.spawn);
             req.waypoints.extend(d.waypoints.iter().cloned());
         }
@@ -1105,12 +1157,16 @@ impl World {
 
         let player_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
+        let saved_outfit = req.outfit.clone();
+        let saved_spell_slots = req.spell_slots.clone();
+        let saved_game_state = req.game_state.clone();
+        let has_game_state = saved_game_state.is_some();
         let info = PlayerInfo {
             player_id,
             nickname: req.username.clone(),
             appearance: req.character.appearance.clone(),
             look: req.character.look.clone(),
-            outfit: None,
+            outfit: req.outfit,
         };
         let max_health = combat::max_health(&self.config.gameplay, req.progress.level);
         let (life, cooldowns, death_position) = match departed {
@@ -1140,6 +1196,8 @@ impl World {
             world_time: self.clock.at(self.now()),
             items: self.items.clone(),
             game_unlocks: self.config.gameplay.game_unlocks.clone(),
+            spell_slots: saved_spell_slots.clone(),
+            has_game_state,
         };
 
         info!(player_id, account_id = req.account_id, nickname = %info.nickname, client = %req.client_version, "jogador entrou");
@@ -1163,9 +1221,17 @@ impl World {
                 known: BTreeSet::new(),
                 touched,
                 spawn,
+                spell_slots: saved_spell_slots,
+                game_state: saved_game_state.clone(),
             },
         );
         self.map_join(player_id, req.account_id, req.waypoints);
+        if let Some(state) = saved_game_state {
+            self.send_game_state_chunks(player_id, &state);
+        }
+        if let Some(outfit) = saved_outfit {
+            self.send(player_id, ServerMessage::PlayerOutfit { player_id, outfit });
+        }
         if self.host_npc_owner.is_some_and(|owner| owner != player_id) && !self.host_npcs.is_empty()
         {
             let all: Vec<_> = self.host_npcs.values().cloned().collect();
@@ -1226,6 +1292,9 @@ impl World {
                         .or(player.spawn),
                     gender: player.info.appearance.gender,
                     look: player.info.look,
+                    outfit: player.info.outfit,
+                    spell_slots: player.spell_slots,
+                    game_state: player.game_state,
                     progress: player.progress,
                     inventory: player.inventory,
                     life: player.life,
@@ -1261,8 +1330,8 @@ impl World {
         }
     }
 
-    /// Aktualisiert die aktuell getragene Kleidung (inkl. Transmog & Kapuze) eines Spielers
-    /// und verteilt Änderungen an alle anderen Spieler im LAN.
+    /// Aktualisiert die aktuell getragene Kleidung (inkl. Transmog & Kapuze) eines Spielers,
+    /// speichert sie dauerhaft in der Datenbank und verteilt Änderungen an alle anderen Spieler.
     fn update_outfit(&mut self, player_id: PlayerId, outfit: arcantia_protocol::CharacterOutfit) {
         let Some(player) = self.players.get_mut(&player_id) else {
             return;
@@ -1270,15 +1339,107 @@ impl World {
         if player.info.outfit.as_ref() == Some(&outfit) {
             return;
         }
-        debug!(
+        let account_id = player.account_id;
+        let active = outfit.pieces.iter().filter(|p| !p.piece.is_empty()).count();
+        info!(
             player_id,
+            account_id,
             pieces = outfit.pieces.len(),
-            "Spieler-Outfit aktualisiert"
+            active,
+            "Spieler-Outfit aktualisiert und gespeichert"
         );
         player.info.outfit = Some(outfit.clone());
+        self.persist(PersistCmd::SaveOutfit {
+            account_id,
+            outfit: outfit.clone(),
+        });
         self.broadcast(
             ServerMessage::PlayerOutfit { player_id, outfit },
             Some(player_id),
+        );
+    }
+
+    /// Speichert eine geänderte Zauber-Slot-Belegung dauerhaft in der Server-DB (v9).
+    fn update_spell_slots(
+        &mut self,
+        player_id: PlayerId,
+        mut slots: Vec<arcantia_protocol::SavedSpellSlot>,
+    ) {
+        let Some(player) = self.players.get_mut(&player_id) else {
+            return;
+        };
+        slots.sort();
+        if player.spell_slots == slots {
+            return;
+        }
+        let account_id = player.account_id;
+        info!(
+            player_id,
+            account_id,
+            count = slots.len(),
+            "Spieler-Zauber-Slots in Server-DB gespeichert"
+        );
+        player.spell_slots = slots.clone();
+        self.persist(PersistCmd::SaveSpellSlots { account_id, slots });
+    }
+
+    /// Speichert einen vollständigen komprimierten Hogwarts-Legacy-Spielstand in der Server-DB (v9).
+    fn update_game_state(&mut self, player_id: PlayerId, state: StoredGameState) {
+        let Some(player) = self.players.get_mut(&player_id) else {
+            return;
+        };
+        if player
+            .game_state
+            .as_ref()
+            .is_some_and(|prev| prev.sha256 == state.sha256)
+        {
+            return;
+        }
+        let account_id = player.account_id;
+        info!(
+            player_id,
+            account_id,
+            bytes = state.data.len(),
+            "Spieler-Vollspielstand in Server-DB gespeichert"
+        );
+        player.game_state = Some(state.clone());
+        self.persist(PersistCmd::SaveGameState { account_id, state });
+    }
+
+    /// Sendet einen gespeicherten komprimierten Spielstand in 64-KiB-Chunks an den beitretenden Spieler.
+    fn send_game_state_chunks(&mut self, player_id: PlayerId, state: &StoredGameState) {
+        use arcantia_protocol::GAME_STATE_CHUNK_MAX;
+
+        if state.data.is_empty() {
+            return;
+        }
+        let chunks: Vec<&[u8]> = state.data.chunks(GAME_STATE_CHUNK_MAX).collect();
+        let Ok(total_chunks) = u16::try_from(chunks.len()) else {
+            warn!(player_id, chunks = chunks.len(), "Spielstand hat zu viele Chunks");
+            return;
+        };
+        let Ok(total_len) = u32::try_from(state.data.len()) else {
+            warn!(player_id, len = state.data.len(), "Spielstand zu groß");
+            return;
+        };
+        for (idx, part) in chunks.into_iter().enumerate() {
+            self.send(
+                player_id,
+                ServerMessage::GameStateChunk {
+                    transfer_id: 1,
+                    chunk_index: idx as u16,
+                    total_chunks,
+                    total_len,
+                    sha256: state.sha256,
+                    data: part.to_vec(),
+                },
+            );
+        }
+        info!(
+            player_id,
+            bytes = total_len,
+            chunks = total_chunks,
+            "gespeicherten Vollspielstand an Spieler gesendet"
         );
     }
 
@@ -1310,6 +1471,24 @@ impl World {
         self.persist_transform(player, reason);
         if player.touched {
             self.persist_gains(player.account_id, player.progress, &player.inventory);
+        }
+        if let Some(outfit) = &player.info.outfit {
+            self.persist(PersistCmd::SaveOutfit {
+                account_id: player.account_id,
+                outfit: outfit.clone(),
+            });
+        }
+        if !player.spell_slots.is_empty() {
+            self.persist(PersistCmd::SaveSpellSlots {
+                account_id: player.account_id,
+                slots: player.spell_slots.clone(),
+            });
+        }
+        if let Some(state) = &player.game_state {
+            self.persist(PersistCmd::SaveGameState {
+                account_id: player.account_id,
+                state: state.clone(),
+            });
         }
     }
 
@@ -3351,6 +3530,8 @@ mod tests {
                 "U".repeat(arcantia_protocol::validate::GAME_UNLOCK_MAX);
                 arcantia_protocol::validate::GAME_UNLOCKS_MAX
             ],
+            spell_slots: Vec::new(),
+            has_game_state: false,
         };
         let size = encode_frame(&ServerMessage::Welcome(Box::new(welcome)))
             .unwrap()

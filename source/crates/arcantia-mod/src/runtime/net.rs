@@ -155,6 +155,41 @@ impl NetClient {
         }
     }
 
+    /// Sendet die aktuelle Zauber-Slot-Belegung zum Speichern in der Server-DB (v9).
+    pub fn update_spell_slots(&self, slots: Vec<arcantia_protocol::SavedSpellSlot>) {
+        match validate::spell_slots(&slots) {
+            Ok(()) => self.control(ClientMessage::UpdateSpellSlots(slots)),
+            Err(why) => warn!(%why, "Zauber-Slots ungültig, nicht gesendet"),
+        }
+    }
+
+    /// Sendet einen zlib-komprimierten Vollspielstand in 64-KiB-Chunks an die Server-DB (v9).
+    pub fn send_game_state(&self, transfer_id: u32, compressed: Vec<u8>, sha256: [u8; 32]) {
+        use arcantia_protocol::{GAME_STATE_CHUNK_MAX, GAME_STATE_MAX_BYTES};
+
+        if compressed.is_empty() || compressed.len() > GAME_STATE_MAX_BYTES {
+            warn!(bytes = compressed.len(), "Spielstand-Snapshot ungültig groß");
+            return;
+        }
+        let chunks: Vec<&[u8]> = compressed.chunks(GAME_STATE_CHUNK_MAX).collect();
+        let Ok(total_chunks) = u16::try_from(chunks.len()) else {
+            return;
+        };
+        let Ok(total_len) = u32::try_from(compressed.len()) else {
+            return;
+        };
+        for (idx, part) in chunks.into_iter().enumerate() {
+            self.control(ClientMessage::GameStateChunk {
+                transfer_id,
+                chunk_index: idx as u16,
+                total_chunks,
+                total_len,
+                sha256,
+                data: part.to_vec(),
+            });
+        }
+    }
+
     /// Relata um feitiço lançado (o servidor valida tudo).
     pub fn cast_spell(&self, spell: String, target: Target) {
         match validate::cast(&spell, &target) {

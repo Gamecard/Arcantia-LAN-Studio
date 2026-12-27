@@ -22,6 +22,7 @@ arcantia-net.workspace = true
 arcantia-sdk.workspace = true
 anyhow.workspace = true
 directories.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -37,6 +38,7 @@ regex = { workspace = true, optional = true }
 arcantia-server = { path = "../arcantia-server" }
 
 [target.'cfg(windows)'.dependencies]
+flate2.workspace = true
 minhook = "0.9"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

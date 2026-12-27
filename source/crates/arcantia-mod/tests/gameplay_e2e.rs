@@ -851,3 +851,346 @@ async fn outfit_and_broom_flight_sync_between_two_players() {
         guest_seen.lock().unwrap().outfits
     );
 }
+
+#[tokio::test]
+async fn saved_outfit_persists_across_relogin_and_restores_locally() {
+    use arcantia_protocol::{CharacterOutfit, OutfitPiece};
+
+    let server = TestServer::start(ServerConfig::default()).await.unwrap();
+    let token = player_with_look(&server, "KleiderTester").await;
+    let account_id = server
+        .store
+        .find_account("kleidertester")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    let default_outfit = CharacterOutfit {
+        pieces: vec![
+            OutfitPiece {
+                slot: "Hat".into(),
+                piece: String::new(),
+            },
+            OutfitPiece {
+                slot: "Robe".into(),
+                piece: "Robe_Default_Uniform".into(),
+            },
+        ],
+    };
+    let custom_outfit = CharacterOutfit {
+        pieces: vec![
+            OutfitPiece {
+                slot: "Hat".into(),
+                piece: "Hat_Merlin_01".into(),
+            },
+            OutfitPiece {
+                slot: "Robe".into(),
+                piece: "Robe_DarkArts_01".into(),
+            },
+        ],
+    };
+
+    struct PersistentBridge {
+        local_outfit: Arc<Mutex<CharacterOutfit>>,
+        applied_local: Arc<Mutex<Vec<CharacterOutfit>>>,
+    }
+
+    impl GameBridge for PersistentBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            Some(PlayerState {
+                position: Vec3::new(100.0, 200.0, 300.0),
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {}
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, _state: &PlayerState) {}
+        fn show_message(&mut self, _text: &str) {}
+        fn read_local_outfit(&mut self) -> Option<CharacterOutfit> {
+            Some(self.local_outfit.lock().unwrap().clone())
+        }
+        fn apply_local_outfit(&mut self, outfit: &CharacterOutfit) -> anyhow::Result<bool> {
+            *self.local_outfit.lock().unwrap() = outfit.clone();
+            self.applied_local.lock().unwrap().push(outfit.clone());
+            Ok(true)
+        }
+    }
+
+    let config = ModConfig {
+        sync_rate: 30,
+        interpolation_delay_ms: 50,
+        ..Default::default()
+    };
+
+    // Session 1: Spieler trägt benutzerdefiniertes Outfit -> Server muss es in der DB speichern.
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let local1 = Arc::new(Mutex::new(custom_outfit.clone()));
+    let applied1 = Arc::new(Mutex::new(Vec::new()));
+    let t1 = {
+        let (stop, config, tk) = (
+            stop1.clone(),
+            config.clone(),
+            ticket(&server, "KleiderTester", &token),
+        );
+        let mut bridge = PersistentBridge {
+            local_outfit: local1,
+            applied_local: applied1,
+        };
+        std::thread::spawn(move || {
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    // Warten bis die DB das Outfit persistiert hat.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut persisted = false;
+    while Instant::now() < deadline {
+        if server.store.load_outfit(account_id).await.unwrap().as_ref() == Some(&custom_outfit) {
+            persisted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop1.store(true, Ordering::Relaxed);
+    t1.join().unwrap();
+    assert!(persisted, "Outfit wurde nicht in der Server-DB gespeichert");
+
+    // Session 2: Frischer Start mit Standard-Uniform -> Server muss das gespeicherte Outfit
+    // wiederherstellen, ohne dass die Standard-Uniform die DB überschreibt.
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let local2 = Arc::new(Mutex::new(default_outfit.clone()));
+    let applied2 = Arc::new(Mutex::new(Vec::new()));
+    let t2 = {
+        let (stop, config, tk) = (
+            stop2.clone(),
+            config.clone(),
+            ticket(&server, "KleiderTester", &token),
+        );
+        let mut bridge = PersistentBridge {
+            local_outfit: local2.clone(),
+            applied_local: applied2.clone(),
+        };
+        std::thread::spawn(move || {
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    let restored = wait_for(|| {
+        applied2.lock().unwrap().iter().any(|o| o == &custom_outfit)
+            && *local2.lock().unwrap() == custom_outfit
+    })
+    .await;
+
+    // Kurz weiterlaufen lassen, um sicherzustellen, dass kein Poll das gespeicherte Outfit überschreibt.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    stop2.store(true, Ordering::Relaxed);
+    t2.join().unwrap();
+    let stored_after = server.store.load_outfit(account_id).await.unwrap();
+    server.shutdown().await;
+
+    assert!(
+        restored,
+        "Gespeichertes Outfit wurde beim Re-Login nicht lokal angewendet: {:?}",
+        applied2.lock().unwrap()
+    );
+    assert_eq!(
+        stored_after,
+        Some(custom_outfit),
+        "DB-Outfit wurde beim Re-Login überschrieben"
+    );
+}
+
+#[tokio::test]
+async fn full_game_state_and_spell_slots_persist_in_server_db_across_relogin() {
+    use arcantia_mod::game::SpellSlot;
+    use arcantia_protocol::SavedSpellSlot;
+
+    let server = TestServer::start(ServerConfig::default()).await.unwrap();
+    let token = player_with_look(&server, "VollSaveTester").await;
+    let account_id = server
+        .store
+        .find_account("vollsavetester")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    // 150 KiB -> erfordert 3 Chunks à 64 KiB, testet Chunking + SHA-256 + Reassembly.
+    let big_blob: Vec<u8> = (0..150_000usize).map(|i| ((i * 31) % 251) as u8).collect();
+    let expected_slots = vec![
+        SavedSpellSlot {
+            group: 0,
+            slot: 0,
+            action: 0,
+            spell: "Confringo".into(),
+        },
+        SavedSpellSlot {
+            group: 1,
+            slot: 3,
+            action: 0,
+            spell: "Lumos".into(),
+        },
+    ];
+    let local_slots = vec![
+        SpellSlot {
+            group: 0,
+            slot: 0,
+            action: 0,
+            spell: "Confringo".into(),
+        },
+        SpellSlot {
+            group: 1,
+            slot: 3,
+            action: 0,
+            spell: "Lumos".into(),
+        },
+    ];
+
+    struct FullStateBridge {
+        phase: WorldPhase,
+        captured_blob: Option<Vec<u8>>,
+        pending_blob: Option<Vec<u8>>,
+        loaded_in_start_world: Arc<Mutex<Option<Vec<u8>>>>,
+        applied_loadout_slots: Arc<Mutex<Vec<SpellSlot>>>,
+        read_slots: Vec<SpellSlot>,
+    }
+
+    impl GameBridge for FullStateBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            self.phase
+        }
+        fn start_world(&mut self) -> anyhow::Result<()> {
+            *self.loaded_in_start_world.lock().unwrap() = self.pending_blob.take();
+            self.phase = WorldPhase::InWorld;
+            Ok(())
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            (self.phase == WorldPhase::InWorld).then_some(PlayerState {
+                position: Vec3::new(10.0, 20.0, 30.0),
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {}
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, _state: &PlayerState) {}
+        fn show_message(&mut self, _text: &str) {}
+        fn apply_loadout(&mut self, loadout: &Loadout) -> anyhow::Result<()> {
+            *self.applied_loadout_slots.lock().unwrap() = loadout.slots.clone();
+            Ok(())
+        }
+        fn game_locks(&mut self) -> Vec<GameLock> {
+            vec![GameLock {
+                name: "Menu_Inventory".into(),
+                locked: false,
+            }]
+        }
+        fn read_spell_slots(&mut self) -> Option<Vec<SpellSlot>> {
+            (!self.read_slots.is_empty()).then(|| self.read_slots.clone())
+        }
+        fn set_pending_game_state(&mut self, compressed: Option<Vec<u8>>) {
+            self.pending_blob = compressed;
+        }
+        fn capture_game_state(&mut self) -> Option<Vec<u8>> {
+            self.captured_blob.clone()
+        }
+    }
+
+    let config = ModConfig {
+        sync_rate: 30,
+        interpolation_delay_ms: 50,
+        ..Default::default()
+    };
+
+    // Session 1: Client sendet Multi-Chunk-Spielstand + Zauber-Slots an die Server-DB.
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let t1 = {
+        let (stop, config, tk) = (
+            stop1.clone(),
+            config.clone(),
+            ticket(&server, "VollSaveTester", &token),
+        );
+        let mut bridge = FullStateBridge {
+            phase: WorldPhase::InWorld,
+            captured_blob: Some(big_blob.clone()),
+            pending_blob: None,
+            loaded_in_start_world: Arc::new(Mutex::new(None)),
+            applied_loadout_slots: Arc::new(Mutex::new(Vec::new())),
+            read_slots: local_slots.clone(),
+        };
+        std::thread::spawn(move || {
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut both_saved = false;
+    while Instant::now() < deadline {
+        let gs = server.store.load_game_state(account_id).await.unwrap();
+        let ss = server.store.load_spell_slots(account_id).await.unwrap();
+        if gs.as_ref().is_some_and(|s| s.data == big_blob) && ss == expected_slots {
+            both_saved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop1.store(true, Ordering::Relaxed);
+    t1.join().unwrap();
+    assert!(
+        both_saved,
+        "Vollspielstand oder Zauber-Slots wurden nicht in der Server-DB gespeichert"
+    );
+
+    // Session 2: Start im FrontEnd -> Bootstrap wartet auf alle Chunks, lädt den 150-KiB-Snapshot
+    // in `start_world()` und wendet die Zauber-Slots aus der Server-DB an.
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let loaded_blob = Arc::new(Mutex::new(None));
+    let applied_slots = Arc::new(Mutex::new(Vec::new()));
+    let t2 = {
+        let (stop, config, tk) = (
+            stop2.clone(),
+            config.clone(),
+            ticket(&server, "VollSaveTester", &token),
+        );
+        let mut bridge = FullStateBridge {
+            phase: WorldPhase::FrontEnd,
+            captured_blob: None,
+            pending_blob: None,
+            loaded_in_start_world: loaded_blob.clone(),
+            applied_loadout_slots: applied_slots.clone(),
+            read_slots: Vec::new(),
+        };
+        std::thread::spawn(move || {
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    let restored = wait_for(|| {
+        loaded_blob.lock().unwrap().as_ref() == Some(&big_blob)
+            && *applied_slots.lock().unwrap() == local_slots
+    })
+    .await;
+
+    stop2.store(true, Ordering::Relaxed);
+    t2.join().unwrap();
+    server.shutdown().await;
+
+    assert!(
+        restored,
+        "Vollspielstand oder Zauber-Slots wurden beim Re-Login nicht wiederhergestellt (blob_len={:?}, slots={:?})",
+        loaded_blob.lock().unwrap().as_ref().map(Vec::len),
+        applied_slots.lock().unwrap()
+    );
+}

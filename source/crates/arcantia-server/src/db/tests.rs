@@ -183,6 +183,72 @@ async fn exercise(store: Store) {
     assert_eq!(full.look, Some(look));
     assert_eq!(full.spawn, Some(t));
 
+    // Outfit / Kleidung / Transmog: leer am Anfang, Speichern & Überschreiben (inkl. leerer Slots).
+    use arcantia_protocol::{CharacterOutfit, OutfitPiece};
+    assert_eq!(store.load_outfit(id).await.unwrap(), None);
+    let outfit1 = CharacterOutfit {
+        pieces: vec![
+            OutfitPiece {
+                slot: "Hat".into(),
+                piece: "WizardHat_Classic_02".into(),
+            },
+            OutfitPiece {
+                slot: "Robe".into(),
+                piece: "Robe_Gryffindor_01".into(),
+            },
+        ],
+    };
+    store.save_outfit(id, &outfit1, 25).await.unwrap();
+    assert_eq!(store.load_outfit(id).await.unwrap(), Some(outfit1));
+    let outfit2 = CharacterOutfit {
+        pieces: vec![
+            OutfitPiece {
+                slot: "Hat".into(),
+                piece: String::new(),
+            },
+            OutfitPiece {
+                slot: "Robe".into(),
+                piece: "Robe_DarkArts_01".into(),
+            },
+        ],
+    };
+    store.save_outfit(id, &outfit2, 26).await.unwrap();
+    assert_eq!(store.load_outfit(id).await.unwrap(), Some(outfit2));
+
+    // Zauber-Slots & Vollspielstand (v9)
+    use arcantia_protocol::SavedSpellSlot;
+    assert!(store.load_spell_slots(id).await.unwrap().is_empty());
+    let slots = vec![
+        SavedSpellSlot {
+            group: 0,
+            slot: 0,
+            action: 0,
+            spell: "Confringo".into(),
+        },
+        SavedSpellSlot {
+            group: 1,
+            slot: 2,
+            action: 0,
+            spell: "Accio".into(),
+        },
+    ];
+    store.save_spell_slots(id, &slots, 27).await.unwrap();
+    assert_eq!(store.load_spell_slots(id).await.unwrap(), slots);
+
+    assert_eq!(store.load_game_state(id).await.unwrap(), None);
+    let blob1 = StoredGameState {
+        data: vec![0x42; 1024],
+        sha256: [0x11; 32],
+    };
+    store.save_game_state(id, &blob1, 28).await.unwrap();
+    assert_eq!(store.load_game_state(id).await.unwrap(), Some(blob1));
+    let blob2 = StoredGameState {
+        data: vec![0x99; 2048],
+        sha256: [0x22; 32],
+    };
+    store.save_game_state(id, &blob2, 29).await.unwrap();
+    assert_eq!(store.load_game_state(id).await.unwrap(), Some(blob2));
+
     // Inventário: sem linha = ouro inicial; gravação substitui tudo, na ordem.
     use arcantia_protocol::{Inventory, ItemStack};
     let empty = store.inventory(id, 100).await.unwrap();

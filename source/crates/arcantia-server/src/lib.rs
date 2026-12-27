@@ -663,6 +663,42 @@ async fn persist_loop(store: Store, mut rx: mpsc::Receiver<PersistCmd>) {
                     warn!(account_id, waypoint, "falha ao salvar ponto de viagem: {e}");
                 }
             }
+            PersistCmd::SaveOutfit { account_id, outfit } => {
+                let now = now_unix();
+                let saved = retry(
+                    "o outfit",
+                    PERSIST_RETRY_SECS,
+                    || rx.is_closed(),
+                    || store.save_outfit(account_id, &outfit, now),
+                );
+                if let Err(e) = saved.await {
+                    warn!(account_id, "falha ao salvar outfit: {e}");
+                }
+            }
+            PersistCmd::SaveSpellSlots { account_id, slots } => {
+                let now = now_unix();
+                let saved = retry(
+                    "os slots de feitiços",
+                    PERSIST_RETRY_SECS,
+                    || rx.is_closed(),
+                    || store.save_spell_slots(account_id, &slots, now),
+                );
+                if let Err(e) = saved.await {
+                    warn!(account_id, "falha ao salvar spell_slots: {e}");
+                }
+            }
+            PersistCmd::SaveGameState { account_id, state } => {
+                let now = now_unix();
+                let saved = retry(
+                    "o estado de jogo",
+                    PERSIST_RETRY_SECS,
+                    || rx.is_closed(),
+                    || store.save_game_state(account_id, &state, now),
+                );
+                if let Err(e) = saved.await {
+                    warn!(account_id, "falha ao salvar game_state: {e}");
+                }
+            }
         }
     }
 }

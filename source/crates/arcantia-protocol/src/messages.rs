@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::PlayerId;
-use crate::character::{Character, CharacterLook, CharacterOutfit};
+use crate::character::{Character, CharacterLook, CharacterOutfit, SavedSpellSlot};
 use crate::gameplay::{
     Actor, DamageEvent, Dialogue, EntityId, EntityInfo, EntitySnapshot, Inventory, ItemStack,
     SpellInfo, Target, Vitals, WorldTime,
@@ -87,6 +87,18 @@ pub enum ClientMessage {
     // --- v8: Live-Synchronisation getragener Kleidung / Outfits / Transmog ---
     /// Aktuell angelegtes Outfit (AddOn-Meshes inkl. Transmog & Kapuze) des lokalen Spielers.
     UpdateOutfit(CharacterOutfit),
+    // --- v9: zentrale Server-DB-Persistenz (Zauber-Slots + kompletter Spielstand) ---
+    /// Geänderte Zauber-Slot-Belegung des lokalen Spielers (Gruppen 0..3, Slots 0..3).
+    UpdateSpellSlots(Vec<SavedSpellSlot>),
+    /// Teil eines zlib-komprimierten Hogwarts-Legacy-In-Memory-Spielstands (`GameDBSave`) für die Server-DB.
+    GameStateChunk {
+        transfer_id: u32,
+        chunk_index: u16,
+        total_chunks: u16,
+        total_len: u32,
+        sha256: [u8; 32],
+        data: Vec<u8>,
+    },
 }
 
 /// Servidor → cliente, no stream de controle.
@@ -225,10 +237,20 @@ pub enum ServerMessage {
         radius: f32,
     },
     // --- v8: Live-Synchronisation getragener Kleidung / Outfits / Transmog ---
-    /// Ein Mitspieler hat seine sichtbare Kleidung / Transmog geändert.
+    /// Ein Mitspieler hat seine sichtbare Kleidung / Transmog geändert (oder beim Login das eigene gespeicherte Outfit).
     PlayerOutfit {
         player_id: PlayerId,
         outfit: CharacterOutfit,
+    },
+    // --- v9: zentrale Server-DB-Persistenz (kompletter Spielstand) ---
+    /// Teil des gespeicherten zlib-komprimierten Hogwarts-Legacy-Spielstands beim Login.
+    GameStateChunk {
+        transfer_id: u32,
+        chunk_index: u16,
+        total_chunks: u16,
+        total_len: u32,
+        sha256: [u8; 32],
+        data: Vec<u8>,
     },
 }
 
@@ -289,6 +311,12 @@ pub struct Welcome {
     /// Travas do jogo (menus, feitiços, viagens) que o servidor libera para todos. No modo
     /// história elas só abrem com as missões. Ver [`crate::validate::game_unlock`].
     pub game_unlocks: Vec<String>,
+    // --- v9 ---
+    /// Gespeicherte Zauber-Slot-Belegung des Spielers aus der Server-Datenbank.
+    pub spell_slots: Vec<SavedSpellSlot>,
+    /// `true`, wenn der Server direkt nach `Welcome` einen gespeicherten In-Memory-Spielstand
+    /// per [`ServerMessage::GameStateChunk`] nachsendet.
+    pub has_game_state: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

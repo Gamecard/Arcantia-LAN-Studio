@@ -161,7 +161,7 @@ fn dress_look_now(engine: &Engine, component: ObjectPtr, spec: &LookSpec) -> Res
         "Remote-Charakter-Aussehen angewendet"
     );
     if let Some(ref outfit) = spec.outfit {
-        apply_outfit_on_component_now(engine, component, outfit)?;
+        apply_outfit_on_component_now(engine, component, outfit, true)?;
     }
     Ok(())
 }
@@ -295,13 +295,43 @@ pub(super) fn apply_outfit_now(
     if component == 0 || !engine.is_live(component) {
         bail!("Puppet ohne CustomizableCharacterComponent");
     }
-    apply_outfit_on_component_now(engine, component, outfit)
+    apply_outfit_on_component_now(engine, component, outfit, true)
+}
+
+/// Wendet die vom Server gespeicherte Kleidung / Transmog auf den **lokalen Spieler** an.
+///
+/// Gibt `Ok(false)` zurück, solange Fast-Travel aktiv ist oder `UCustomizableCharacterComponent::IsLoading()`
+/// noch läuft (z. B. direkt nach `apply_look_now` / `ReloadCharacter`), damit das Outfit nicht zu früh
+/// überschrieben wird. Verändert `SetAsyncLoad` bewusst **nicht**, damit Fast-Travel asynchron bleibt.
+pub(super) fn apply_local_outfit_now(
+    engine: &Engine,
+    actor: ObjectPtr,
+    outfit: &CharacterOutfit,
+) -> Result<bool> {
+    use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
+
+    if outfit.pieces.is_empty() {
+        return Ok(true);
+    }
+    if is_fast_traveling_now(engine)
+        || in_fast_travel_window()
+        || is_character_loading_now(engine, actor)
+    {
+        return Ok(false);
+    }
+    let component = component_now(engine, actor, ccc::FULL_NAME)?;
+    if component == 0 || !engine.is_live(component) {
+        return Ok(false);
+    }
+    apply_outfit_on_component_now(engine, component, outfit, false)?;
+    Ok(true)
 }
 
 fn apply_outfit_on_component_now(
     engine: &Engine,
     component: ObjectPtr,
     outfit: &CharacterOutfit,
+    force_sync: bool,
 ) -> Result<()> {
     use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
 
@@ -309,12 +339,13 @@ fn apply_outfit_on_component_now(
         return Ok(());
     }
     if is_fast_traveling_now(engine) {
-        bail!("FastTravel aktiv — Remote-Outfit verschoben");
+        bail!("FastTravel aktiv — Outfit verschoben");
     }
-    if let Ok(mut async_cfg) = engine.frame(&ccc::functions::SET_ASYNC_LOAD)
+    if force_sync
+        && let Ok(mut async_cfg) = engine.frame(&ccc::functions::SET_ASYNC_LOAD)
         && async_cfg.set_bool("bInAsyncLoad", false).is_ok()
     {
-        // SAFETY: game thread; component vivo.
+        // SAFETY: game thread; component vivo (nur für Remote-Puppets!).
         unsafe { engine.invoke(component, &mut async_cfg) };
     }
     let mut set_count = 0usize;
@@ -341,13 +372,21 @@ fn apply_outfit_on_component_now(
         unsafe { engine.invoke(component, &mut set) };
     }
     let mut rebuild = engine.frame(&ccc::functions::REBUILD_ADD_ON_MESHES)?;
-    // SAFETY: game thread; baut AddOn-Meshes für das neue Outfit des Puppets neu.
+    // SAFETY: game thread; baut AddOn-Meshes für das neue Outfit neu.
     unsafe { engine.invoke(component, &mut rebuild) };
-    info!(
-        set_count,
-        cleared_count,
-        "Remote-Kleidung/Transmog angewendet"
-    );
+    if force_sync {
+        info!(
+            set_count,
+            cleared_count,
+            "Remote-Kleidung/Transmog angewendet"
+        );
+    } else {
+        info!(
+            set_count,
+            cleared_count,
+            "gespeicherte lokale Kleidung/Transmog angewendet"
+        );
+    }
     Ok(())
 }
 
@@ -1022,7 +1061,7 @@ pub(super) fn dress_now(engine: &Engine, actor: ObjectPtr, dress: &Dress) -> Res
 /// Prüft per `UCustomizableCharacterComponent::IsLoading()` (reiner Read-Only-Check), ob ein
 /// asynchroner `ReloadCharacter()`-Mesh-Tausch noch läuft. Verhindert zu frühes `PlayAnimation`
 /// (T-Pose-Schutz z. B. bei langsameren SSDs).
-fn is_character_loading_now(engine: &Engine, actor: ObjectPtr) -> bool {
+pub(super) fn is_character_loading_now(engine: &Engine, actor: ObjectPtr) -> bool {
     use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
 
     let Ok(component) = component_now(engine, actor, ccc::FULL_NAME) else {

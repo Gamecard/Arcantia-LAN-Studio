@@ -15,15 +15,191 @@
 //! pronta: antes disso o jogo trava. `RootLevel_C.AvatarFinalized` avisa que o jogador
 //! confirmou; viajar nesse momento substitui a introdução.
 
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use arcantia_sdk::{persistentdata, phoenix, rootlevel};
 use tracing::{debug, info, warn};
 
-use super::calls::{block_saves_now, cdo};
+use super::calls::{block_saves_now, cdo, in_fast_travel_window, is_character_loading_now, is_fast_traveling_now};
 use crate::ue::call::UeString;
 use crate::ue::{Engine, ObjectPtr, hooks};
+
+/// Temporärer Slot-Name für `UPersistentData::GameDBSave` / `GameDBLoad` (wird nach jeder
+/// Nutzung sofort wieder von der Platte gelöscht; Singleplayer-Slots bleiben unberührt).
+const TMP_GAME_STATE_SLOT: &str = "_arcantia_session_tmp";
+const PROBE_GAME_STATE_SLOT: &str = "_arcantia_probe_dir";
+
+/// Gecachtes Zielverzeichnis (`%LOCALAPPDATA%\Hogwarts Legacy\Saved\SaveGames\<account_id>`).
+static GAME_SAVE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub(super) const PERSISTENT_DATA_GET_INSTANCE: arcantia_sdk::FunctionRef =
+    arcantia_sdk::FunctionRef {
+        full_name: "Function PersistentData.PersistentData.GetInstance",
+        owner: "PersistentData.PersistentData",
+        name: "GetInstance",
+        signature: "struct UPersistentData* GetInstance()",
+        flags: "Final|Native|Static|Public|BlueprintCallable|BlueprintPure",
+    };
+
+pub(super) const PERSISTENT_DATA_GAME_DB_SAVE: arcantia_sdk::FunctionRef =
+    arcantia_sdk::FunctionRef {
+        full_name: "Function PersistentData.PersistentData.GameDBSave",
+        owner: "PersistentData.PersistentData",
+        name: "GameDBSave",
+        signature: "void GameDBSave(struct FString SaveFileNameOverride)",
+        flags: "Final|Exec|Native|Public",
+    };
+
+pub(super) const PERSISTENT_DATA_GAME_DB_LOAD: arcantia_sdk::FunctionRef =
+    arcantia_sdk::FunctionRef {
+        full_name: "Function PersistentData.PersistentData.GameDBLoad",
+        owner: "PersistentData.PersistentData",
+        name: "GameDBLoad",
+        signature: "void GameDBLoad(struct FString SaveFileNameOverride)",
+        flags: "Final|Exec|Native|Public",
+    };
+
+fn save_games_root() -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        PathBuf::from(local_app_data)
+            .join("Hogwarts Legacy")
+            .join("Saved")
+            .join("SaveGames"),
+    )
+}
+
+fn find_sav_in_save_games(file_name: &str) -> Option<PathBuf> {
+    if let Ok(guard) = GAME_SAVE_DIR.lock()
+        && let Some(dir) = guard.as_ref()
+    {
+        let direct = dir.join(file_name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    let root = save_games_root()?;
+    let direct = root.join(file_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(&root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let candidate = p.join(file_name);
+            if candidate.is_file() {
+                if let Ok(mut guard) = GAME_SAVE_DIR.lock() {
+                    *guard = Some(p);
+                }
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn persistent_data_instance_now(engine: &Engine) -> Result<ObjectPtr> {
+    let pd_cdo = cdo(engine, persistentdata::persistent_data::FULL_NAME)?;
+    let mut f = engine.frame(&PERSISTENT_DATA_GET_INSTANCE)?;
+    // SAFETY: game thread; statische Methode auf CDO.
+    unsafe { engine.invoke(pd_cdo, &mut f) };
+    let inst: ObjectPtr = f.get("ReturnValue")?;
+    if inst == 0 || !engine.is_live(inst) {
+        bail!("UPersistentData::GetInstance lieferte keinen lebenden Zeiger");
+    }
+    Ok(inst)
+}
+
+fn invoke_game_db_save_now(engine: &Engine, slot_name: &str) -> Result<()> {
+    let inst = persistent_data_instance_now(engine)?;
+    let arg = UeString::new(slot_name);
+    let mut f = engine.frame(&PERSISTENT_DATA_GAME_DB_SAVE)?;
+    f.set("SaveFileNameOverride", arg.as_fstring())?;
+    // SAFETY: game thread; inst lebt, arg lebt bis Ende des Aufrufs.
+    unsafe { engine.invoke(inst, &mut f) };
+    Ok(())
+}
+
+fn invoke_game_db_load_now(engine: &Engine, slot_name: &str) -> Result<()> {
+    let inst = persistent_data_instance_now(engine)?;
+    let arg = UeString::new(slot_name);
+    let mut f = engine.frame(&PERSISTENT_DATA_GAME_DB_LOAD)?;
+    f.set("SaveFileNameOverride", arg.as_fstring())?;
+    // SAFETY: game thread; inst lebt, arg lebt bis Ende des Aufrufs.
+    unsafe { engine.invoke(inst, &mut f) };
+    Ok(())
+}
+
+fn resolve_save_dir_now(engine: &Engine) -> Result<PathBuf> {
+    if let Ok(guard) = GAME_SAVE_DIR.lock()
+        && let Some(dir) = guard.as_ref()
+        && dir.is_dir()
+    {
+        return Ok(dir.clone());
+    }
+    // Einmaliger kurzer Probe-Export ermittelt garantiert den aktiven Account-Unterordner
+    // (funktioniert auf Steam/Epic unter Linux/Proton und Windows ohne Hardcoding).
+    let probe_file = format!("{PROBE_GAME_STATE_SLOT}.sav");
+    invoke_game_db_save_now(engine, PROBE_GAME_STATE_SLOT)?;
+    let found = find_sav_in_save_games(&probe_file)
+        .context("SaveGames-Zielordner über GameDBSave-Probe nicht gefunden")?;
+    let dir = found
+        .parent()
+        .map(Path::to_path_buf)
+        .context("Probe-Datei ohne Elternverzeichnis")?;
+    let _ = std::fs::remove_file(&found);
+    if let Ok(mut guard) = GAME_SAVE_DIR.lock() {
+        *guard = Some(dir.clone());
+    }
+    Ok(dir)
+}
+
+/// Exportiert die komplette Hogwarts-Legacy-In-Memory-SQLite-Datenbank synchron über
+/// `UPersistentData::GameDBSave`, liest die temporäre `.sav` ein und löscht sie sofort wieder.
+/// Lokale Singleplayer-Spielstände und `SaveGameList.sav` bleiben vollständig unberührt.
+pub(super) fn export_game_db_raw_now(engine: &Engine, actor: ObjectPtr) -> Result<Option<Vec<u8>>> {
+    if is_fast_traveling_now(engine)
+        || in_fast_travel_window()
+        || is_character_loading_now(engine, actor)
+    {
+        return Ok(None);
+    }
+    invoke_game_db_save_now(engine, TMP_GAME_STATE_SLOT)?;
+    let file_name = format!("{TMP_GAME_STATE_SLOT}.sav");
+    let path = find_sav_in_save_games(&file_name)
+        .context("temporäre GameDBSave-Datei wurde nicht gefunden")?;
+    let read_res = std::fs::read(&path);
+    let _ = std::fs::remove_file(&path);
+    let bytes = read_res.with_context(|| format!("Konnte {} nicht lesen", path.display()))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+/// Lädt eine vom Server gespeicherte Hogwarts-Legacy-In-Memory-DB über `UPersistentData::GameDBLoad`
+/// direkt in den Arbeitsspeicher und löscht die temporäre `.sav` sofort wieder.
+pub(super) fn import_game_db_raw_now(engine: &Engine, raw_bytes: &[u8]) -> Result<()> {
+    if raw_bytes.is_empty() {
+        return Ok(());
+    }
+    let dir = resolve_save_dir_now(engine)?;
+    let path = dir.join(format!("{TMP_GAME_STATE_SLOT}.sav"));
+    std::fs::write(&path, raw_bytes)
+        .with_context(|| format!("Konnte temporäre Datei {} nicht schreiben", path.display()))?;
+    let res = invoke_game_db_load_now(engine, TMP_GAME_STATE_SLOT);
+    let _ = std::fs::remove_file(&path);
+    res?;
+    info!(
+        raw_bytes = raw_bytes.len(),
+        "gespeicherter Server-Vollspielstand über GameDBLoad in den Spiel-RAM geladen"
+    );
+    Ok(())
+}
 
 /// Mapa de abertura do jogo: logos, título, menu e criador de personagem.
 pub(super) const FRONT_END_WORLD: &str = "RootLevel";
@@ -105,12 +281,15 @@ pub(super) fn forget_session_character_now(engine: &Engine, known: &[i32]) -> Re
 }
 
 /// Viaja para o mundo aberto. `created` = acabou de sair do criador (o estado novo já existe).
+/// Wenn `saved_game_db` gesetzt ist, wird der komplette gespeicherte Server-Spielstand direkt
+/// nach `NewGame(false)` und vor `PhoenixOpenLevel("Overland")` in den RAM geladen.
 pub(super) fn start_world_now(
     engine: &Engine,
     instance: ObjectPtr,
     root_level: ObjectPtr,
     title_seen: bool,
     created: bool,
+    saved_game_db: Option<Vec<u8>>,
 ) -> Result<()> {
     use phoenix::phoenix_game_instance::functions;
 
@@ -129,6 +308,11 @@ pub(super) fn start_world_now(
         new_game.set_bool("bInIsIntro", false)?;
         // SAFETY: game thread; instância viva (conferida acima).
         unsafe { engine.invoke(instance, &mut new_game) };
+        if let Some(raw_db) = saved_game_db
+            && let Err(e) = import_game_db_raw_now(engine, &raw_db)
+        {
+            warn!("Server-Vollspielstand konnte nicht geladen werden (starte mit Basis-Zustand): {e:#}");
+        }
     }
     let mut playing = engine.frame(&functions::SET_PLAYING_FROM_FRONTEND)?;
     // SAFETY: idem.
