@@ -406,9 +406,18 @@ pub(super) const GET_PLAYER_GENDER_VOICE: arcantia_sdk::FunctionRef = arcantia_s
     signature: "enum class EGenderVoice GetPlayerGenderVoice()",
     flags: "Final|Native|Static|Public|BlueprintCallable",
 };
+pub(super) const SAVE_MANAGER_SET_RIG_GENDER: arcantia_sdk::FunctionRef =
+    arcantia_sdk::FunctionRef {
+        full_name: "Function Phoenix.SaveManager.SetCurrentRigGender",
+        owner: "Phoenix.SaveManager",
+        name: "SetCurrentRigGender",
+        signature: "bool SetCurrentRigGender(struct FString RigGender)",
+        flags: "Final|Native|Static|Public|BlueprintCallable",
+    };
 
-/// Setzt Spieler-Geschlecht, Pronomen und die echte Wwise-Stimme (`AvaAudioGameplayStatics.SetPlayerGenderVoice`),
-/// damit weibliche Charaktere (`gender == 1`) nach einem Neustart ihre weibliche Stimme behalten.
+/// Setzt Spieler-Geschlecht, Rig-Gender, Pronomen und die echte Wwise-Stimme
+/// (`AvaAudioGameplayStatics.SetPlayerGenderVoice`), damit weibliche Charaktere (`gender == 1`)
+/// nach einem Neustart Körper-Rig und Stimme zuverlässig behalten.
 pub(super) fn set_gender_and_voice_now(
     engine: &Engine,
     ui_manager: Option<ObjectPtr>,
@@ -416,6 +425,16 @@ pub(super) fn set_gender_and_voice_now(
 ) {
     let label = if gender == 1 { "Female" } else { "Male" };
     let label_ue = UeString::new(label);
+
+    if let Ok(save_mgr) = cdo(engine, phoenix::save_manager::FULL_NAME)
+        && let Ok(mut frame) = engine.frame(&SAVE_MANAGER_SET_RIG_GENDER)
+        && frame.set("RigGender", label_ue.as_fstring()).is_ok()
+    {
+        // SAFETY: game thread; statische Methode auf CDO; label_ue lebt bis nach invoke.
+        unsafe { engine.invoke(save_mgr, &mut frame) };
+        let ok = frame.get_bool("ReturnValue").unwrap_or(false);
+        debug!(rig_gender = label, ok, "SaveManager.SetCurrentRigGender angewendet");
+    }
 
     if let Ok(audio) = cdo(engine, AVA_AUDIO_STATICS) {
         let before = engine.frame(&GET_PLAYER_GENDER_VOICE).ok().and_then(|mut f| {

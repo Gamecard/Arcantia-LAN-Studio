@@ -65,20 +65,17 @@ pub(super) fn apply_look_now(engine: &Engine, actor: ObjectPtr, spec: &LookSpec)
     use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
     use phoenix::avatar_presets_manager::{FULL_NAME, functions};
 
-    /// `UCustomizableCharacterComponent::Gender` (`EGenderEnum`: 0 = Male, 1 = Female).
-    const CCC_GENDER_OFFSET: usize = 0xd8;
-
     let manager = cdo(engine, FULL_NAME)?;
     let component = component_now(engine, actor, ccc::FULL_NAME)?;
     if component == 0 {
         bail!("personagem local sem CustomizableCharacterComponent");
     }
-    let gender_before = read_checked::<u8>(component + CCC_GENDER_OFFSET);
 
     let mut rig = engine.frame(&functions::SET_PLAYER_GENDER_RIG)?;
     rig.set::<u8>("NewGenderRig", spec.gender)?;
     // SAFETY: game thread; função estática chamada no CDO.
     unsafe { engine.invoke(manager, &mut rig) };
+    let rig_ok = rig.get_bool("ReturnValue").unwrap_or(false);
 
     let mut definitions = SoftPtrMap::default();
     for preset in &spec.look.presets {
@@ -98,47 +95,17 @@ pub(super) fn apply_look_now(engine: &Engine, actor: ObjectPtr, spec: &LookSpec)
     save.set_raw("AvatarPresetDefinitions", &definitions.as_tmap())?;
     let mut reload = engine.frame(&ccc::functions::RELOAD_CHARACTER)?;
     // SAFETY: game thread; `definitions` vive até o fim da chamada e o jogo só o lê
-    // (referência constante).
+    // (referência constante). `ReloadCharacter()` lädt asynchron — niemals synchrones
+    // `LoadFullBodyPreset(..., bForceSync=true)` dahinter auf dem lokalen `Biped_Player`
+    // aufrufen (crasht sonst in `HogwartsLegacy.exe+0x2b03675`).
     unsafe {
         engine.invoke(manager, &mut save);
         engine.invoke(component, &mut reload);
     }
 
-    // Sicherheitsnetz: Wenn das lokale `UCustomizableCharacterComponent` nach `NewGame`/`GameDBLoad`
-    // noch auf dem falschen Körper-Geschlecht (z. B. Male statt Female) hängt, erzwingen wir das
-    // passende Body-Rig + Presets synchron (ohne die aktuelle Kleidung zu überschreiben).
-    let mut gender_after = read_checked::<u8>(component + CCC_GENDER_OFFSET);
-    let mut repaired = false;
-    if gender_after != Some(spec.gender) && !is_fast_traveling_now(engine) {
-        // SAFETY: game thread; component ist eine lebende UCustomizableCharacterComponent.
-        unsafe { write::<u8>(component + CCC_GENDER_OFFSET, spec.gender) };
-        let body = default_body(Some(spec.gender));
-        let _ = load_body_now(engine, component, body, true, false);
-        let mut ordered: Vec<&AvatarPreset> = spec.look.presets.iter().collect();
-        ordered.sort_by_key(|p| crate::game::preset_apply_order(p.slot));
-        for preset in ordered {
-            // SAFETY: game thread (contrato do módulo).
-            if let Ok(name) = unsafe { engine.make_name(&preset.name) }
-                && let Ok(mut load) = engine.frame(&functions::LOAD_PRESET)
-                && load.set("CCC", component).is_ok()
-                && load.set::<u8>("PresetType", preset.slot.game_index()).is_ok()
-                && load.set("PresetName", name).is_ok()
-                && load.set_raw("OnCharacterLoadComplete", &[0u8; DELEGATE_SIZE]).is_ok()
-                && load.set_bool("bForceSync", true).is_ok()
-            {
-                // SAFETY: game thread; statische Methode auf CDO.
-                unsafe { engine.invoke(manager, &mut load) };
-            }
-        }
-        gender_after = read_checked::<u8>(component + CCC_GENDER_OFFSET);
-        repaired = true;
-    }
-
     info!(
         wanted = spec.gender,
-        ?gender_before,
-        ?gender_after,
-        repaired,
+        rig_ok,
         ok = save.get_bool("ReturnValue").unwrap_or(false),
         presets = ?spec.look.presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         "lokales Charakter-Aussehen & Geschlecht angewendet"
