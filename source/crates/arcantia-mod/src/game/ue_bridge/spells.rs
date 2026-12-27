@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use arcantia_protocol::Rot3;
+use arcantia_protocol::{Rot3, Vec3};
 use arcantia_sdk::phoenix::spell_tool;
 use tracing::{debug, info};
 
@@ -98,12 +98,12 @@ struct CachedFx {
     at: Instant,
 }
 
-/// Einmal pro Karte gescannter Index aller geladenen Zauber-`UNiagaraSystem`s und
-/// `AMunitionType_Subsonic`-CDOs (vermeidet wiederholte GObjects-Vollscans).
+/// Einmal pro Karte gescannter Index aller geladenen Zauber-`UNiagaraSystem`s,
+/// `UParticleSystem`s und `AMunitionType_Subsonic`-CDOs (vermeidet wiederholte GObjects-Scans).
 #[derive(Debug, Default)]
 struct GlobalSpellVfxIndex {
     scanned: bool,
-    niagara: Vec<(String, ObjectPtr, (u32, u32))>,
+    vfx: Vec<(String, VfxRef)>,
     munitions: Vec<(String, ObjectPtr)>,
 }
 
@@ -213,21 +213,15 @@ impl SpellFx {
                 }
             }
         }
-        // Letzter Sicherheits-Fallback: irgendein geladenes Zauber-Niagara-System aus dem Index.
+        // Letzter Sicherheits-Fallback: irgendein geladenes Zauber-VFX-System aus dem Index.
         if resolved.visual_count() == 0
-            && let Some(&(_, ptr, name)) = self.index.niagara.first()
+            && let Some((_, v)) = self.index.vfx.first()
+            && is_valid_ref(engine, *v)
         {
-            let v = VfxRef {
-                ptr,
-                name,
-                kind: VfxKind::Niagara,
-            };
-            if is_valid_ref(engine, v) {
-                resolved.muzzle.push(v);
-                resolved.projectile = Some(v);
-                resolved.impact.push(v);
-                resolved.fallback = true;
-            }
+            resolved.muzzle.push(*v);
+            resolved.projectile = Some(*v);
+            resolved.impact.push(*v);
+            resolved.fallback = true;
         }
 
         let describe = |list: &[VfxRef]| -> Vec<String> {
@@ -317,40 +311,62 @@ impl SpellFx {
             "minimap",
             "map_",
             "debug",
+            "fumble",
+            "chunkattached",
+            "targetattached",
+            "cin_",
+            "cinematic",
+            "residual",
+            "tentflap",
+            "spidercore",
+            "spiderlimbs",
+            "blocked",
+            "fizzle",
         ];
 
-        if let Some(ns_class) = engine.find_class(NIAGARA_SYSTEM_CLASS) {
-            for obj in engine.instances_of(ns_class) {
-                // SAFETY: `obj` kommt frisch aus GObjects.
-                let Some(raw_name) = (unsafe { engine.name_of(obj) }) else {
-                    continue;
-                };
-                let lower = raw_name.to_ascii_lowercase();
-                if EXCLUDE_KEYWORDS.iter().any(|ex| lower.contains(ex)) {
-                    continue;
-                }
-                if !SPELL_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
-                    continue;
-                }
-                if let Some(fname) = calls::object_name(obj) {
-                    self.index.niagara.push((lower, obj, fname));
+        for (class_name, kind) in [
+            (NIAGARA_SYSTEM_CLASS, VfxKind::Niagara),
+            (PARTICLE_SYSTEM_CLASS, VfxKind::Particle),
+        ] {
+            if let Some(cls) = engine.find_class(class_name) {
+                for obj in engine.instances_of(cls) {
+                    // SAFETY: `obj` kommt frisch aus GObjects.
+                    let Some(raw_name) = (unsafe { engine.name_of(obj) }) else {
+                        continue;
+                    };
+                    let lower = raw_name.to_ascii_lowercase();
+                    if EXCLUDE_KEYWORDS.iter().any(|ex| lower.contains(ex)) {
+                        continue;
+                    }
+                    if !SPELL_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+                        continue;
+                    }
+                    if let Some(fname) = calls::object_name(obj) {
+                        self.index.vfx.push((
+                            lower,
+                            VfxRef {
+                                ptr: obj,
+                                name: fname,
+                                kind,
+                            },
+                        ));
+                    }
                 }
             }
         }
         if let Some(mun_class) = engine.find_class(MUNITION_SUBSONIC_CLASS) {
-            for obj in engine.instances_of(mun_class) {
+            for obj in engine.cdos_of(mun_class) {
                 // SAFETY: `obj` kommt frisch aus GObjects.
                 let Some(raw_name) = (unsafe { engine.name_of(obj) }) else {
                     continue;
                 };
-                let lower = raw_name.to_ascii_lowercase();
-                if lower.starts_with("default__") {
-                    self.index.munitions.push((lower, obj));
-                }
+                self.index
+                    .munitions
+                    .push((raw_name.to_ascii_lowercase(), obj));
             }
         }
         info!(
-            niagara = self.index.niagara.len(),
+            vfx = self.index.vfx.len(),
             munitions = self.index.munitions.len(),
             "Zauber-VFX-Index aus GObjects aufgebaut"
         );
@@ -520,49 +536,63 @@ fn resolve_for_spell(
             }
         }
 
-        // 3) Geladene UNiagaraSystem-Assets aus dem GObjects-Index nach Rolle (Muzzle / Projektil / Impact)!
-        for (ns_name, ptr, fname) in &index.niagara {
-            if !ns_name.contains(&core) {
+        // 3) Geladene Niagara-/Particle-Assets aus dem GObjects-Index nach Priorität bewerten!
+        let mut impact_candidates: Vec<(u8, VfxRef)> = Vec::new();
+        let mut proj_candidates: Vec<(u8, VfxRef)> = Vec::new();
+        let mut muzzle_candidates: Vec<(u8, VfxRef)> = Vec::new();
+
+        for (vfx_name, v) in &index.vfx {
+            if !vfx_name.contains(&core) || !is_valid_ref(engine, *v) {
                 continue;
             }
-            let v = VfxRef {
-                ptr: *ptr,
-                name: *fname,
-                kind: VfxKind::Niagara,
-            };
-            if !is_valid_ref(engine, v) {
-                continue;
+            if vfx_name.contains("terrainimpact") || vfx_name.contains("impact_terrain") {
+                let score = if vfx_name.contains("skill_") { 80 } else { 100 };
+                impact_candidates.push((score, *v));
+            } else if vfx_name.contains("impact") {
+                let score = if vfx_name.contains("skill_") { 55 } else { 90 };
+                impact_candidates.push((score, *v));
+            } else if vfx_name.contains("explo")
+                || vfx_name.contains("blast")
+                || vfx_name.contains("burst")
+                || vfx_name.contains("taphit")
+                || vfx_name.contains("aoe")
+                || vfx_name.contains("hit")
+            {
+                impact_candidates.push((75, *v));
+            } else if vfx_name.contains("proj")
+                || vfx_name.contains("bolt")
+                || vfx_name.contains("beam")
+                || vfx_name.contains("trail")
+                || vfx_name.contains("fireball")
+                || vfx_name.contains("orb")
+                || vfx_name.contains("missile")
+                || vfx_name.contains("ribbon")
+            {
+                proj_candidates.push((100, *v));
+            } else if vfx_name.contains("muzzle")
+                || vfx_name.contains("cast")
+                || vfx_name.contains("wand")
+                || vfx_name.contains("prep")
+                || vfx_name.contains("flash")
+            {
+                let score = if vfx_name.contains("prep") { 60 } else { 90 };
+                muzzle_candidates.push((score, *v));
             }
-            if ns_name.contains("impact")
-                || ns_name.contains("hit")
-                || ns_name.contains("explo")
-                || ns_name.contains("burst")
-                || ns_name.contains("aoe")
-            {
-                push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
-            } else if ns_name.contains("proj")
-                || ns_name.contains("bolt")
-                || ns_name.contains("beam")
-                || ns_name.contains("trail")
-                || ns_name.contains("ball")
-                || ns_name.contains("missile")
-                || ns_name.contains("ribbon")
-            {
-                if out.projectile.is_none() {
-                    out.projectile = Some(v);
-                }
-            } else if ns_name.contains("muzzle")
-                || ns_name.contains("cast")
-                || ns_name.contains("wand")
-                || ns_name.contains("prep")
-                || ns_name.contains("flash")
-            {
-                push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
-            } else if out.projectile.is_none() {
-                out.projectile = Some(v);
-            } else {
-                push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
-            }
+        }
+        impact_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        proj_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        muzzle_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+        for (_, v) in impact_candidates {
+            push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+        }
+        if out.projectile.is_none()
+            && let Some((_, v)) = proj_candidates.first()
+        {
+            out.projectile = Some(*v);
+        }
+        for (_, v) in muzzle_candidates {
+            push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
         }
     }
 
@@ -583,11 +613,13 @@ fn resolve_for_spell(
     out
 }
 
-/// Traduz um lançamento do jogo. `target` é o ator em que o jogo travou a mira (0 = nenhum).
+/// Traduz um lançamento do jogo. `target` é o ator em que o jogo travou a mira (0 = nenhum),
+/// `aim_point` ist ein per 3D-`LineTraceSingle` bestimmter echter Boden-/Wand-Trefferpunkt.
 pub(super) fn local_cast(
     engine: &Engine,
     raw: &RawCast,
     target: ObjectPtr,
+    aim_point: Option<Vec3>,
     aim: Option<Rot3>,
     key_of: impl Fn(ObjectPtr) -> Option<PuppetKey>,
 ) -> Option<LocalCast> {
@@ -597,12 +629,12 @@ pub(super) fn local_cast(
     let class = unsafe { engine.name_of(raw.tool_class) };
     let game_spell = cast_spell_name(database.as_deref(), class.as_deref())?;
     let target = if target == 0 {
-        CastTarget::None
+        aim_point.map_or(CastTarget::None, CastTarget::Point)
     } else {
         match key_of(target) {
             Some(PuppetKey::Player(id)) => CastTarget::Player(id),
             Some(PuppetKey::Entity(id)) => CastTarget::Entity(id),
-            None => CastTarget::None,
+            None => aim_point.map_or(CastTarget::None, CastTarget::Point),
         }
     };
     Some(LocalCast {

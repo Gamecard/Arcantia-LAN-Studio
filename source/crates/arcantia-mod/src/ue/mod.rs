@@ -723,6 +723,27 @@ impl Engine {
             .collect()
     }
 
+    /// Alle Class-Default-Objects (`RF_ClassDefaultObject`), die von `class` erben.
+    /// Wird z. B. für `AMunitionType_Subsonic`-CDOs benötigt, weil Blueprint-Munitionen erst beim
+    /// Abfeuern instanziiert werden, ihre CDOs aber dauerhaft die Treffer-Niagara-FX tragen.
+    pub fn cdos_of(&self, class: ObjectPtr) -> Vec<ObjectPtr> {
+        (0..self.objects.len())
+            .filter_map(|i| {
+                // SAFETY: Objekte kommen aus GObjects; Flags aus UObject-Header.
+                unsafe {
+                    let item = self.objects.item(i)?;
+                    let obj = item.object as usize;
+                    if obj == 0 {
+                        return None;
+                    }
+                    let header = self.header(obj)?;
+                    let is_cdo = header.object_flags & RF_CLASS_DEFAULT_OBJECT != 0;
+                    (is_cdo && self.is_a(obj, class)).then_some(obj)
+                }
+            })
+            .collect()
+    }
+
     /// Instâncias vivas cuja classe, ou uma ancestral dela, tem o nome curto `class_short`
     /// (`Biped_Player`, `BP_Student_C`). Ignora CDOs, arquétipos e objetos já destruídos. Varre
     /// o GObjects (caro): chame fora da game thread.

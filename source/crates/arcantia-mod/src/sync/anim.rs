@@ -62,7 +62,12 @@ impl Clip {
             Self::Sprint => &["Hu_BM_Sprint_Loop_Fwd_anm"],
             Self::Fall => &["Hu_BM_Jump_Fall_anm"],
             Self::Swim => &["Hu_Swim_Idle_anm"],
-            Self::Cast => &["Hu_Cmbt_Atk_Cast_Fwd_Lht_03_anm"],
+            Self::Cast => &[
+                "Hu_Cmbt_Atk_Cast_Fwd_Lht_01_anm",
+                "Hu_Cmbt_Atk_Cast_Fwd_01_anm",
+                "Hu_Cmbt_Atk_Cast_Fwd_Lht_02_anm",
+                "Hu_Cmbt_Atk_Cast_Fwd_Lht_03_anm",
+            ],
             Self::BroomFly => &[
                 "Hu_Broom_Fly_Loop_anm",
                 "Hu_HoverBroom_Fly_Loop_anm",

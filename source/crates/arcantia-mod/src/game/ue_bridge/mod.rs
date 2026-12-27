@@ -1174,22 +1174,41 @@ impl GameBridge for UeBridge {
             })
             .map(rot3);
         let tools: Vec<_> = mine.iter().map(|r| r.tool).collect();
-        let targets = self
+        let local_actor = local.unwrap_or(0);
+        let caster_start = local
+            .and_then(actor_position)
+            .map(|p| Vec3::new(p.x, p.y, p.z + 55.0));
+        let targets_and_hit = self
             .on_game_thread("cast_targets", move |engine| {
-                tools
+                let targets = tools
                     .into_iter()
                     .map(|tool| calls::active_target_now(engine, tool))
-                    .collect::<Result<Vec<_>>>()
+                    .collect::<Result<Vec<_>>>()?;
+                let aim_hit = match (caster_start, aim) {
+                    (Some(start), Some(rot)) if local_actor != 0 && engine.is_live(local_actor) => {
+                        calls::aim_hit_point_now(
+                            engine,
+                            local_actor,
+                            start,
+                            rot.pitch,
+                            rot.yaw,
+                            3000.0,
+                        )
+                    }
+                    _ => None,
+                };
+                Ok((targets, aim_hit))
             })
             .unwrap_or_else(|e| {
                 debug!("alvo do feitiço indisponível: {e:#}");
-                vec![0; mine.len()]
+                (vec![0; mine.len()], None)
             });
+        let (targets, aim_hit) = targets_and_hit;
         let puppets = &self.puppets;
         mine.iter()
             .zip(targets)
             .filter_map(|(r, target)| {
-                spells::local_cast(&self.engine, r, target, aim, |a| puppets.key_of(a))
+                spells::local_cast(&self.engine, r, target, aim_hit, aim, |a| puppets.key_of(a))
             })
             .collect()
     }
@@ -1467,9 +1486,9 @@ impl GameBridge for UeBridge {
             .target_position
             .filter(|t| {
                 let d = t.distance(pose.position);
-                d > 120.0 && d < 5000.0
+                d > 40.0 && d < 5000.0
             })
-            .map(|t| Vec3::new(t.x, t.y, t.z + 30.0));
+            .map(|t| Vec3::new(t.x, t.y, t.z + 25.0));
         info!(
             caster = ?visual.caster,
             effect = %visual.effect,

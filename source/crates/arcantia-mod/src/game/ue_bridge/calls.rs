@@ -65,11 +65,16 @@ pub(super) fn apply_look_now(engine: &Engine, actor: ObjectPtr, spec: &LookSpec)
     use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
     use phoenix::avatar_presets_manager::{FULL_NAME, functions};
 
+    /// `UCustomizableCharacterComponent::Gender` (`EGenderEnum`: 0 = Male, 1 = Female).
+    const CCC_GENDER_OFFSET: usize = 0xd8;
+
     let manager = cdo(engine, FULL_NAME)?;
     let component = component_now(engine, actor, ccc::FULL_NAME)?;
     if component == 0 {
         bail!("personagem local sem CustomizableCharacterComponent");
     }
+    let gender_before = read_checked::<u8>(component + CCC_GENDER_OFFSET);
+
     let mut rig = engine.frame(&functions::SET_PLAYER_GENDER_RIG)?;
     rig.set::<u8>("NewGenderRig", spec.gender)?;
     // SAFETY: game thread; função estática chamada no CDO.
@@ -98,11 +103,45 @@ pub(super) fn apply_look_now(engine: &Engine, actor: ObjectPtr, spec: &LookSpec)
         engine.invoke(manager, &mut save);
         engine.invoke(component, &mut reload);
     }
-    debug!(
+
+    // Sicherheitsnetz: Wenn das lokale `UCustomizableCharacterComponent` nach `NewGame`/`GameDBLoad`
+    // noch auf dem falschen Körper-Geschlecht (z. B. Male statt Female) hängt, erzwingen wir das
+    // passende Body-Rig + Presets synchron (ohne die aktuelle Kleidung zu überschreiben).
+    let mut gender_after = read_checked::<u8>(component + CCC_GENDER_OFFSET);
+    let mut repaired = false;
+    if gender_after != Some(spec.gender) && !is_fast_traveling_now(engine) {
+        // SAFETY: game thread; component ist eine lebende UCustomizableCharacterComponent.
+        unsafe { write::<u8>(component + CCC_GENDER_OFFSET, spec.gender) };
+        let body = default_body(Some(spec.gender));
+        let _ = load_body_now(engine, component, body, true, false);
+        let mut ordered: Vec<&AvatarPreset> = spec.look.presets.iter().collect();
+        ordered.sort_by_key(|p| crate::game::preset_apply_order(p.slot));
+        for preset in ordered {
+            // SAFETY: game thread (contrato do módulo).
+            if let Ok(name) = unsafe { engine.make_name(&preset.name) }
+                && let Ok(mut load) = engine.frame(&functions::LOAD_PRESET)
+                && load.set("CCC", component).is_ok()
+                && load.set::<u8>("PresetType", preset.slot.game_index()).is_ok()
+                && load.set("PresetName", name).is_ok()
+                && load.set_raw("OnCharacterLoadComplete", &[0u8; DELEGATE_SIZE]).is_ok()
+                && load.set_bool("bForceSync", true).is_ok()
+            {
+                // SAFETY: game thread; statische Methode auf CDO.
+                unsafe { engine.invoke(manager, &mut load) };
+            }
+        }
+        gender_after = read_checked::<u8>(component + CCC_GENDER_OFFSET);
+        repaired = true;
+    }
+
+    info!(
+        wanted = spec.gender,
+        ?gender_before,
+        ?gender_after,
+        repaired,
+        ok = save.get_bool("ReturnValue").unwrap_or(false),
         presets = ?spec.look.presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-        corpo = spec.gender,
-        ok = save.get_bool("ReturnValue")?,
-        "visual aplicado"
+        "lokales Charakter-Aussehen & Geschlecht angewendet"
     );
     Ok(())
 }
@@ -132,7 +171,7 @@ fn dress_look_now(
     }
 
     let body = default_body(Some(spec.gender));
-    let body_ok = load_body_now(engine, component, body, true)?;
+    let body_ok = load_body_now(engine, component, body, true, true)?;
     let manager = cdo(engine, FULL_NAME)?;
 
     let mut ordered: Vec<&AvatarPreset> = spec.look.presets.iter().collect();
@@ -938,6 +977,7 @@ fn load_body_now(
     component: ObjectPtr,
     body: &str,
     force_sync: bool,
+    show_default_gear: bool,
 ) -> Result<bool> {
     use phoenix::avatar_presets_manager::{FULL_NAME, functions};
 
@@ -949,11 +989,103 @@ fn load_body_now(
     frame.set("PresetName", name)?;
     frame.set_raw("OnCharacterLoadComplete", &[0u8; DELEGATE_SIZE])?;
     frame.set_bool("bForceSync", force_sync)?;
-    // Sempre com o uniforme padrão: sem isto o corpo aparece sem roupa.
-    frame.set_bool("bShowDefaultAvatarGear", true)?;
+    frame.set_bool("bShowDefaultAvatarGear", show_default_gear)?;
     // SAFETY: game thread; função estática chamada no CDO.
     unsafe { engine.invoke(manager, &mut frame) };
     Ok(frame.get_bool("ReturnValue").unwrap_or(false))
+}
+
+/// 3D-Zielstrahl (`LineTraceSingle`) in echter Blickrichtung (`pitch`, `yaw`), damit gezauberte
+/// Boden-/Wand-Zielpunkte exakt dort einschlagen, wo der Spieler tatsächlich hinzielt.
+pub(super) fn aim_hit_point_now(
+    engine: &Engine,
+    actor: ObjectPtr,
+    start: Vec3,
+    pitch_deg: f32,
+    yaw_deg: f32,
+    max_dist: f32,
+) -> Option<Vec3> {
+    use engine::kismet_system_library::{FULL_NAME, functions};
+    /// `FHitResult.ImpactPoint` (`0x18`, 3× `f32`).
+    const IMPACT_OFFSET: usize = 0x18;
+    const FLAGS_OFFSET: usize = 0x5d;
+
+    let library = cdo(engine, FULL_NAME).ok()?;
+    let (yaw, pitch) = (yaw_deg.to_radians(), pitch_deg.to_radians());
+    let flat = max_dist * pitch.cos();
+    let end = Vec3::new(
+        start.x + yaw.cos() * flat,
+        start.y + yaw.sin() * flat,
+        start.z + max_dist * pitch.sin(),
+    );
+    let ignore = [actor];
+    let mut trace = engine.frame(&functions::LINE_TRACE_SINGLE).ok()?;
+    trace.set("WorldContextObject", actor).ok()?;
+    trace.set("Start", fvector(start)).ok()?;
+    trace.set("End", fvector(end)).ok()?;
+    // `ETraceTypeQuery::TraceTypeQuery1` (Visibility) trifft Boden, Wände & Objekte.
+    trace.set::<u8>("TraceChannel", 0).ok()?;
+    trace.set_bool("bTraceComplex", false).ok()?;
+    trace
+        .set(
+            "ActorsToIgnore",
+            RawArray {
+                data: ignore.as_ptr() as usize,
+                num: 1,
+                max: 1,
+            },
+        )
+        .ok()?;
+    trace.set_bool("bIgnoreSelf", true).ok()?;
+    // SAFETY: game thread; statische Methode auf CDO; `ignore` lebt bis nach invoke.
+    unsafe { engine.invoke(library, &mut trace) };
+    if !trace.get_bool("ReturnValue").unwrap_or(false) {
+        return None;
+    }
+    let hit = trace.raw("OutHit").ok()?;
+    if hit.get(FLAGS_OFFSET).copied().unwrap_or(0) & 0x02 != 0 {
+        return None;
+    }
+    let x = f32::from_le_bytes(hit.get(IMPACT_OFFSET..IMPACT_OFFSET + 4)?.try_into().ok()?);
+    let y = f32::from_le_bytes(
+        hit.get(IMPACT_OFFSET + 4..IMPACT_OFFSET + 8)?
+            .try_into()
+            .ok()?,
+    );
+    let z = f32::from_le_bytes(
+        hit.get(IMPACT_OFFSET + 8..IMPACT_OFFSET + 12)?
+            .try_into()
+            .ok()?,
+    );
+    Some(Vec3::new(x, y, z))
+}
+
+/// Liefert die echte Boden-Oberfläche (`ImpactPoint.Z`) direkt bei `pos` (für Einschlag-VFX,
+/// damit Boden-Explosionen niemals unter schrägem Gelände verschwinden).
+pub(super) fn surface_z_now(engine: &Engine, world_ctx: ObjectPtr, pos: Vec3) -> Option<f32> {
+    use engine::kismet_system_library::{FULL_NAME, functions};
+    const IMPACT_Z: usize = 0x18 + 8;
+
+    let library = cdo(engine, FULL_NAME).ok()?;
+    let mut trace = engine.frame(&functions::LINE_TRACE_SINGLE).ok()?;
+    trace.set("WorldContextObject", world_ctx).ok()?;
+    trace
+        .set("Start", fvector(Vec3::new(pos.x, pos.y, pos.z + 250.0)))
+        .ok()?;
+    trace
+        .set("End", fvector(Vec3::new(pos.x, pos.y, pos.z - 400.0)))
+        .ok()?;
+    trace.set::<u8>("TraceChannel", 0).ok()?;
+    trace.set_bool("bTraceComplex", false).ok()?;
+    trace.set_bool("bIgnoreSelf", true).ok()?;
+    // SAFETY: game thread; statische Methode auf CDO; world_ctx lebt.
+    unsafe { engine.invoke(library, &mut trace) };
+    if !trace.get_bool("ReturnValue").unwrap_or(false) {
+        return None;
+    }
+    let hit = trace.raw("OutHit").ok()?;
+    let bytes: [u8; 4] = hit.get(IMPACT_Z..IMPACT_Z + 4)?.try_into().ok()?;
+    Some(f32::from_le_bytes(bytes))
 }
 
 /// `position` com a altura do chão logo abaixo (ou acima) dela. Sem chão carregado por perto,
@@ -1583,7 +1715,7 @@ pub(super) fn dress_now(engine: &Engine, actor: ObjectPtr, dress: &Dress) -> Res
         Dress::AsIs => return Ok(()),
         Dress::Look(look) => return dress_look_now(engine, actor, component, look),
         Dress::Character(name) if name.starts_with("Body") => {
-            let _ = load_body_now(engine, component, name, true)?;
+            let _ = load_body_now(engine, component, name, true, true)?;
             return Ok(());
         }
         Dress::Character(name) => name,
@@ -1859,6 +1991,30 @@ pub(super) fn clear_playing_cache() {
     {
         m.clear();
     }
+}
+
+/// Invalidiert den laufenden Animations-Cache für einen einzelnen Actor (z. B. bei jedem neuen
+/// Zauber-Cast, damit die Cast-Animation garantiert ab Frame 0 neu abgespielt wird).
+pub(super) fn reset_playing_for_actor(actor: ObjectPtr) {
+    let Some(mesh) = pointer(actor, engine::character::offsets::MESH) else {
+        return;
+    };
+    if let Ok(mut g) = PLAYING.lock()
+        && let Some(m) = g.as_mut()
+    {
+        m.retain(|&(m_ptr, _, _), _| m_ptr != mesh);
+    }
+}
+
+/// Prüft, ob eine `UAnimSequence` eine echte Vollkörper-Animation ist (`AdditiveAnimType == 0`,
+/// Offset `0x150` laut `Engine_classes.h`) und mindestens `min_frames` Frames hat (`NumFrames`
+/// an Offset `0xa8`). Additive Clips bleiben im `AnimationSingleNode`-Modus sonst unsichtbar!
+pub(super) fn is_fullbody_anim(anim: ObjectPtr, min_frames: i32) -> bool {
+    const OFF_NUM_FRAMES: usize = 0xa8;
+    const OFF_ADDITIVE_TYPE: usize = 0x150;
+    let additive = read_checked::<u8>(anim + OFF_ADDITIVE_TYPE).unwrap_or(1);
+    let frames = read_checked::<i32>(anim + OFF_NUM_FRAMES).unwrap_or(0);
+    additive == 0 && frames >= min_frames
 }
 
 /// Toca a animação do boneco. `false` = nenhuma serve no modelo (visual ainda carregando, ou

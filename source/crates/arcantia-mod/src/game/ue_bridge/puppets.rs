@@ -43,8 +43,8 @@ const CLASS_RETRY: Duration = Duration::from_secs(30);
 const REFRESH: Duration = Duration::from_secs(1);
 /// Quanto o corpo de quem caiu fica no chão (o jogo só retira o das criaturas).
 const BODY_TIME: Duration = Duration::from_secs(8);
-/// Duração do golpe na tela.
-const ATTACK_TIME: Duration = Duration::from_millis(1200);
+/// Duração do golpe na tela (passend zur ~500 ms Cast-Animation — kein Festfrieren danach).
+const ATTACK_TIME: Duration = Duration::from_millis(550);
 /// Esperas entre as buscas das animações de uma espécie: o jogo as carrega aos poucos.
 const CLIP_SCANS: [Duration; 3] = [
     Duration::from_secs(2),
@@ -195,6 +195,7 @@ enum Op {
         archetype: Option<String>,
         pose: Pose,
         animate: bool,
+        restart_anim: bool,
     },
     LoadHumanIdle {
         paths: Vec<String>,
@@ -206,6 +207,7 @@ enum Op {
         location: Vec3,
     },
     FinishFx {
+        fx_id: u64,
         comp: Option<(ObjectPtr, (u32, u32))>,
         impact: Vec<VfxRef>,
         location: Vec3,
@@ -350,6 +352,8 @@ pub(super) struct Puppets {
     clip_scans: HashMap<String, ClipScan>,
     /// Golpes em andamento: até quando.
     attacks: HashMap<PuppetKey, Instant>,
+    /// Cast-Animation muss beim nächsten Tick sicher ab Frame 0 neu starten (auch bei Combos).
+    restart_anim: HashSet<PuppetKey>,
     /// Laufende fliegende Zauber-Projektile (werden pro Tick Richtung Ziel bewegt).
     projectiles: Vec<ActiveProjectile>,
     next_fx_id: u64,
@@ -399,6 +403,7 @@ impl Puppets {
             idle_load_requested: false,
             clip_scans: HashMap::new(),
             attacks: HashMap::new(),
+            restart_anim: HashSet::new(),
             projectiles: Vec::new(),
             next_fx_id: 1,
             bodies: Vec::new(),
@@ -584,10 +589,42 @@ impl Puppets {
         }
     }
 
-    /// O boneco atacou ou lançou um feitiço.
+    /// O boneco atacou ou lançou um feitiço: startet die Cast-Animation sofort im selben Tick
+    /// (auch wenn der Mitspieler komplett still steht und kein neues Bewegungs-Paket eintrifft).
     pub fn attack(&mut self, key: PuppetKey, now: Instant) {
-        if self.registry.get(key).is_some() {
-            self.attacks.insert(key, now + ATTACK_TIME);
+        let Some(slot) = self.registry.get(key) else {
+            return;
+        };
+        let desired = slot.desired.clone();
+        let actor = slot.actor.map(|a| a as ObjectPtr);
+        self.attacks.insert(key, now + ATTACK_TIME);
+        self.sent.remove(&key);
+
+        if let (Some(actor), Some(mut pose)) = (actor, self.poses.get(&key).copied())
+            && !self.defeated.contains(&key)
+        {
+            pose.motion.clip = Clip::Cast;
+            pose.motion.rate = 1.0;
+            let entity_arch = match &desired {
+                Desired::Entity { archetype, .. } => {
+                    let (class, _) = split_archetype(archetype);
+                    Some(class.to_owned())
+                }
+                Desired::Player { .. } => None,
+            };
+            let broom = self.player_brooms.get(&key).copied();
+            self.sent.insert(key, (pose, now));
+            self.ops.push(Op::Move {
+                key,
+                actor,
+                broom,
+                archetype: entity_arch,
+                pose,
+                animate: true,
+                restart_anim: true,
+            });
+        } else {
+            self.restart_anim.insert(key);
         }
     }
 
@@ -797,6 +834,7 @@ impl Puppets {
         self.spawned_at.remove(&key);
         self.reapply_look_at.remove(&key);
         self.attacks.remove(&key);
+        self.restart_anim.remove(&key);
         self.despawn_broom(key);
         self.despawn_wand(key);
         if let Some(actor) = self.registry.forget(key) {
@@ -871,6 +909,7 @@ impl Puppets {
         self.reapply_look_at.clear();
         self.player_outfits.clear();
         self.attacks.clear();
+        self.restart_anim.clear();
         self.projectiles.clear();
         self.remove_bodies(|_| true);
         self.flush(world_context);
@@ -912,6 +951,7 @@ impl Puppets {
             if elapsed >= self.projectiles[idx].duration {
                 let p = self.projectiles.swap_remove(idx);
                 self.ops.push(Op::FinishFx {
+                    fx_id: p.id,
                     comp: p.comp,
                     impact: p.impact,
                     location: p.end,
@@ -1016,7 +1056,8 @@ impl Puppets {
             let settled = self.sent.get(&key).is_some_and(|(last, at)| {
                 last.same_as(&pose) && now.saturating_duration_since(*at) < REFRESH
             });
-            if !settled {
+            let force_restart = self.restart_anim.remove(&key);
+            if !settled || force_restart {
                 let animate = self
                     .spawned_at
                     .get(&key)
@@ -1029,6 +1070,7 @@ impl Puppets {
                     archetype: entity_arch,
                     pose,
                     animate,
+                    restart_anim: force_restart,
                 });
             }
             return;
@@ -1087,14 +1129,22 @@ impl Puppets {
         }
         self.human_clips_retry = Some(now + Duration::from_secs(5));
         let mut casual_idle_found = false;
+        let mut human_skel: Option<ObjectPtr> = None;
+        let mut cast_found = false;
         let mut missing: Vec<&'static str> = Vec::new();
-        let found: Clips = Clip::ALL
+        let mut found: Clips = Clip::ALL
             .into_iter()
             .filter_map(|clip| {
                 let mut picked = None;
                 for &asset in clip.assets() {
                     let name = format!("AnimSequence {asset}.{asset}");
                     if let Some(ptr) = self.engine.find_object(&name) {
+                        // Bei Cast-Animationen strikt additive Clips überspringen (die sind im
+                        // AnimationSingleNode-Modus unsichtbar!).
+                        if clip == Clip::Cast && !calls::is_fullbody_anim(ptr, 8) {
+                            debug!(asset, "Cast-Clip übersprungen (additiv oder zu kurz)");
+                            continue;
+                        }
                         picked = Some((asset, ptr));
                         break;
                     }
@@ -1111,13 +1161,83 @@ impl Puppets {
                         "Steh-Animation für Menschen gewählt"
                     );
                 }
+                if clip == Clip::Cast {
+                    cast_found = true;
+                    info!(clip = asset, "Vollkörper-Zauber-Animation gewählt");
+                }
+                let sk = calls::clip_skeleton(a)?;
+                if human_skel.is_none() {
+                    human_skel = Some(sk);
+                }
                 let cached = CachedClip {
                     ptr: a,
                     name: calls::object_name(a)?,
                 };
-                Some(((ClipKey::Skeleton(calls::clip_skeleton(a)?), clip), cached))
+                Some(((ClipKey::Skeleton(sk), clip), cached))
             })
             .collect();
+
+        // Falls keiner der festen Cast-Namen eine echte Vollkörper-Animation war, dynamisch
+        // nach einer geladenen non-additiven Cast-Animation auf demselben Skelett suchen!
+        if !cast_found
+            && let Some(skel) = human_skel
+            && let Some(anim_class) = self
+                .engine
+                .find_class(arcantia_sdk::engine::anim_sequence::FULL_NAME)
+        {
+            let mut best: Option<(u8, ObjectPtr, String)> = None;
+            for obj in self.engine.instances_of(anim_class) {
+                if calls::clip_skeleton(obj) != Some(skel) || !calls::is_fullbody_anim(obj, 8) {
+                    continue;
+                }
+                // SAFETY: `obj` ist ein lebendes UObject aus GObjects.
+                let Some(name) = (unsafe { self.engine.name_of(obj) }) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                if !lower.starts_with("hu_") && !lower.starts_with("stu") {
+                    continue;
+                }
+                if lower.contains("pose")
+                    || lower.contains("add")
+                    || lower.contains("broom")
+                    || lower.contains("rct")
+                    || lower.contains("death")
+                    || lower.contains("turn")
+                {
+                    continue;
+                }
+                let score = if lower.contains("cast_fwd") && lower.contains("lht") {
+                    100
+                } else if lower.contains("cast_fwd") {
+                    90
+                } else if lower.contains("atk_cast") || lower.contains("wandcast") {
+                    80
+                } else if lower.contains("cast") || lower.contains("wand") {
+                    60
+                } else {
+                    0
+                };
+                if score > 0 && best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                    best = Some((score, obj, name));
+                }
+            }
+            if let Some((_, ptr, clip_name)) = best
+                && let Some(obj_name) = calls::object_name(ptr)
+            {
+                info!(
+                    clip = %clip_name,
+                    "dynamische Vollkörper-Zauber-Animation gewählt"
+                );
+                found.insert(
+                    (ClipKey::Skeleton(skel), Clip::Cast),
+                    CachedClip {
+                        ptr,
+                        name: obj_name,
+                    },
+                );
+            }
+        }
         if found.is_empty() {
             // Während Welt-Unload oder Menü-Übergang sind noch keine AnimSequences geladen –
             // kein 7-facher WARN-Spam.
@@ -1790,36 +1910,58 @@ fn execute(
                 }
             }
             Op::FinishFx {
+                fx_id,
                 comp,
                 impact,
                 location,
                 yaw,
             } => {
-                if let Some((c, name)) = comp
-                    && engine.is_live(c)
-                    && calls::object_name(c) == Some(name)
-                {
-                    let _ = calls::move_component_world_now(engine, c, location);
-                    let _ = calls::deactivate_component_now(engine, c);
-                }
+                let mut impact_loc = location;
                 if let Some(world_ctx) = context.filter(|c| engine.is_live(*c)) {
+                    // Boden-Schutz: Einschlag-Effekt niemals unter schrägem Gelände spawnen lassen.
+                    if let Some(surface_z) = calls::surface_z_now(engine, world_ctx, location)
+                        && impact_loc.z < surface_z + 25.0
+                    {
+                        impact_loc.z = surface_z + 25.0;
+                    }
+                    if let Some((c, name)) = comp
+                        && engine.is_live(c)
+                        && calls::object_name(c) == Some(name)
+                    {
+                        let _ = calls::move_component_world_now(engine, c, impact_loc);
+                        let _ = calls::deactivate_component_now(engine, c);
+                    }
+                    let mut spawned_impact = 0usize;
                     for &v in &impact {
                         if !engine.is_live(v.ptr) || calls::object_name(v.ptr) != Some(v.name) {
                             continue;
                         }
                         let res = match v.kind {
                             VfxKind::Niagara => calls::spawn_niagara_at_now(
-                                engine, world_ctx, v.ptr, location, 0.0, yaw, 1.3,
+                                engine, world_ctx, v.ptr, impact_loc, 0.0, yaw, 1.4,
                             ),
                             VfxKind::Particle => calls::spawn_emitter_at_now(
-                                engine, world_ctx, v.ptr, location, 0.0, yaw, 1.3,
+                                engine, world_ctx, v.ptr, impact_loc, 0.0, yaw, 1.4,
                             ),
                             VfxKind::MultiFx2 => Ok(0),
                         };
-                        if let Err(e) = res {
-                            warn!("Einschlag-VFX fehlgeschlagen: {e:#}");
+                        match res {
+                            Ok(p) if p != 0 => spawned_impact += 1,
+                            Ok(_) => {}
+                            Err(e) => warn!("Einschlag-VFX fehlgeschlagen: {e:#}"),
                         }
                     }
+                    info!(
+                        fx_id,
+                        spawned_impact,
+                        loc = ?impact_loc,
+                        "Einschlag-VFX am Zielpunkt gespawnt"
+                    );
+                } else if let Some((c, name)) = comp
+                    && engine.is_live(c)
+                    && calls::object_name(c) == Some(name)
+                {
+                    let _ = calls::deactivate_component_now(engine, c);
                 }
             }
             Op::SpawnBroom { key, class, pose } => {
@@ -1917,6 +2059,7 @@ fn execute(
                 archetype,
                 pose,
                 animate,
+                restart_anim,
             } => {
                 if start.elapsed() > GAME_THREAD_BUDGET {
                     skipped += 1;
@@ -1926,6 +2069,9 @@ fn execute(
                 if !engine.is_live(actor) {
                     let _ = tx.send(Feedback::Lost { key });
                     continue;
+                }
+                if restart_anim {
+                    calls::reset_playing_for_actor(actor);
                 }
                 // O servidor não conhece o relevo: a altura das criaturas sai do chão do mapa.
                 let position = match key {

@@ -1440,6 +1440,16 @@ impl<'a> Client<'a> {
             return;
         }
         if let Some(outfit) = self.pending_local_outfit.clone() {
+            // Wenn bereits ein vollständiger Spielstand aus der Server-DB geladen wurde
+            // (`GameDBLoad`), enthält der Spiel-RAM bereits Inventar, Ausrüstung, Transmog und
+            // Farben 1:1 — ein zusätzliches `EditorLoadGearAppearance` auf dem lokalen Spieler
+            // ist dann nicht nötig und verhindert unerwünschte Mesh-/Gender-Seiteneffekte.
+            if self.cached_game_state.is_some() {
+                self.pending_local_outfit = None;
+                self.last_outfit = Some(outfit);
+                self.last_outfit_poll = Some(now);
+                return;
+            }
             if self
                 .last_local_outfit_attempt
                 .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500))
