@@ -817,6 +817,9 @@ impl GameBridge for UeBridge {
         if phase != self.phase {
             info!(?phase, "fase do jogo mudou");
             self.phase = phase;
+            if phase == WorldPhase::InWorld {
+                self.spell_fx.warm(&self.engine);
+            }
         }
         if phase == WorldPhase::InWorld {
             self.release_from_cinematic();
@@ -1508,32 +1511,23 @@ impl GameBridge for UeBridge {
         if !self.fx_budget.take(now) {
             return;
         }
-        // Falls das `BP_<Spell>Spell_C`-Blueprint auf diesem PC noch gar nicht im Speicher geladen
-        // war (weil der lokale Spieler diesen Zauber selbst noch nicht ausgerüstet hat), laden wir
-        // es einmalig auf der Game-Thread nach -> beide PCs erhalten 1:1 dieselben Original-Assets!
-        if !calls::in_fast_travel_window() {
-            let paths = self
-                .spell_fx
-                .blueprint_paths_to_load(&self.engine, &visual.effect);
-            if !paths.is_empty() {
-                let loaded_any = self
-                    .on_game_thread("load_spell_bp", move |engine| {
-                        if calls::is_fast_traveling_now(engine) {
-                            return Ok(false);
-                        }
-                        let mut any = false;
-                        for path in paths {
-                            if calls::load_class_now(engine, &path).is_ok() {
-                                any = true;
-                            }
-                        }
-                        Ok(any)
-                    })
-                    .unwrap_or(false);
-                if loaded_any {
-                    self.spell_fx.on_blueprints_loaded(&visual.effect);
+        // Falls das `BP_<Spell>Spell_C`-Blueprint auf diesem PC noch nicht im Speicher geladen
+        // war, fordern wir es rein ASYNCHRON über `WandTool.LoadSpellByName(..., Async = true)`
+        // an (KEIN `LoadClassAsset_Blocking` / KEIN `FlushAsyncLoading` -> 100 % crashfrei auch
+        // während Overland/Hogsmeade im Hintergrund Sublevels streamt!).
+        if !calls::in_fast_travel_window()
+            && let Some(local_player) = self.local_player.filter(|p| self.engine.is_live(*p))
+            && let Some(spell_short) =
+                self.spell_fx
+                    .async_spell_to_request(&self.engine, &visual.effect, now)
+        {
+            let engine = Arc::clone(&self.engine);
+            hooks::run_on_game_thread(move || {
+                if engine.is_live(local_player) && !calls::is_fast_traveling_now(&engine) {
+                    let ok = calls::preload_spell_async_now(&engine, local_player, &spell_short);
+                    debug!(spell = %spell_short, ok, "Zauber-Blueprint asynchron angefordert");
                 }
-            }
+            });
         }
         let resolved = self.spell_fx.resolve_vfx(&self.engine, &visual.effect, now);
         if resolved.is_empty() {

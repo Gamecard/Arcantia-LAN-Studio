@@ -43,9 +43,11 @@ const CLASS_RETRY: Duration = Duration::from_secs(30);
 const REFRESH: Duration = Duration::from_secs(1);
 /// Quanto o corpo de quem caiu fica no chão (o jogo só retira o das criaturas).
 const BODY_TIME: Duration = Duration::from_secs(8);
-/// Dauer der Vollkörper-Zauber-Animation (`Hu_Cmbt_Atk_Cast_Fwd_Lht_01_anm`), damit der ganze
-/// Zauberstab-Schwung deutlich sichtbar ausgespielt wird, ohne danach festzufrieren.
-const ATTACK_TIME: Duration = Duration::from_millis(780);
+/// Fallback-Dauer der Vollkörper-Zauber-Animation (wird zur Laufzeit automatisch durch die echte
+/// `UAnimSequenceBase::SequenceLength` des geladenen Cast-Clips ersetzt!).
+const DEFAULT_CAST_TIME: Duration = Duration::from_millis(980);
+/// Leicht knackige Abspielrate für den Zauberstab-Schwung.
+const CAST_PLAY_RATE: f32 = 1.05;
 /// Maximale Lebensdauer gespawnter Muzzle-/Impact-/Shield-Effekte, damit Endlos-Loops (z. B.
 /// `ProtegoLoopFX2` oder `Lumos`) sauber ausblenden und niemals dauerhaft in der Welt stehenbleiben.
 const TEMP_FX_LIFETIME: Duration = Duration::from_millis(1600);
@@ -395,6 +397,8 @@ pub(super) struct Puppets {
     idle_load_requested: bool,
     /// Wurde das Nachladen der primären Vollkörper-Zauber-Animation bereits angefordert?
     cast_load_requested: bool,
+    /// Exakte Echtzeit-Dauer der gewählten menschlichen Cast-`UAnimSequence` (aus `SequenceLength`).
+    cast_duration: Duration,
     clip_scans: HashMap<String, ClipScan>,
     /// Golpes em andamento: bis wann + optionale Blickrichtung zum Zauber-Ziel.
     attacks: HashMap<PuppetKey, AttackWindow>,
@@ -450,6 +454,7 @@ impl Puppets {
             human_clips_retry: None,
             idle_load_requested: false,
             cast_load_requested: false,
+            cast_duration: DEFAULT_CAST_TIME,
             clip_scans: HashMap::new(),
             attacks: HashMap::new(),
             restart_anim: HashSet::new(),
@@ -646,10 +651,11 @@ impl Puppets {
             return;
         }
         let prev_yaw = self.attacks.get(&key).and_then(|a| a.yaw);
+        let dur = self.attack_duration_for(key);
         self.attacks.insert(
             key,
             AttackWindow {
-                until: now + ATTACK_TIME,
+                until: now + dur,
                 yaw: prev_yaw,
             },
         );
@@ -670,13 +676,14 @@ impl Puppets {
         let aimed_yaw = yaw_towards(pose.position, target_pos, pose.yaw);
         pose.yaw = aimed_yaw;
         self.poses.insert(key, pose);
+        let dur = self.attack_duration_for(key);
         if let Some(win) = self.attacks.get_mut(&key) {
             win.yaw = Some(aimed_yaw);
         } else {
             self.attacks.insert(
                 key,
                 AttackWindow {
-                    until: now + ATTACK_TIME,
+                    until: now + dur,
                     yaw: Some(aimed_yaw),
                 },
             );
@@ -684,6 +691,13 @@ impl Puppets {
         self.restart_anim.insert(key);
         self.sent.remove(&key);
         self.emit_attack_move_now(key, now);
+    }
+
+    fn attack_duration_for(&self, key: PuppetKey) -> Duration {
+        match key {
+            PuppetKey::Player(_) => self.cast_duration,
+            PuppetKey::Entity(_) => Duration::from_millis(750),
+        }
     }
 
     fn emit_attack_move_now(&mut self, key: PuppetKey, now: Instant) {
@@ -699,7 +713,7 @@ impl Puppets {
                 pose.yaw = aimed_yaw;
             }
             pose.motion.clip = Clip::Cast;
-            pose.motion.rate = 1.0;
+            pose.motion.rate = CAST_PLAY_RATE;
             self.poses.insert(key, pose);
             let entity_arch = match &desired {
                 Desired::Entity { archetype, .. } => {
@@ -966,6 +980,7 @@ impl Puppets {
         self.human_clips_retry = None;
         self.idle_load_requested = false;
         self.cast_load_requested = false;
+        self.cast_duration = DEFAULT_CAST_TIME;
         self.broom_clip_scanned = None;
         self.broom_clip_found = false;
         self.clip_scans.clear();
@@ -1090,7 +1105,7 @@ impl Puppets {
         if let Some(win) = self.attacks.get(&key).copied() {
             if now < win.until {
                 pose.motion.clip = Clip::Cast;
-                pose.motion.rate = 1.0;
+                pose.motion.rate = CAST_PLAY_RATE;
                 if let Some(aimed_yaw) = win.yaw
                     && pose.motion.velocity.x.hypot(pose.motion.velocity.y) < 480.0
                 {
@@ -1098,6 +1113,7 @@ impl Puppets {
                 }
             } else {
                 self.attacks.remove(&key);
+                self.sent.remove(&key);
             }
         }
         self.poses.insert(key, pose);
@@ -1280,7 +1296,14 @@ impl Puppets {
                 }
                 if clip == Clip::Cast {
                     cast_found = true;
-                    info!(clip = asset, "Vollkörper-Zauber-Animation gewählt");
+                    if let Some(dur) = calls::cast_anim_duration(a, CAST_PLAY_RATE) {
+                        self.cast_duration = dur;
+                    }
+                    info!(
+                        clip = asset,
+                        duration_ms = self.cast_duration.as_millis() as u64,
+                        "Vollkörper-Zauber-Animation gewählt"
+                    );
                 }
                 let sk = calls::clip_skeleton(a)?;
                 if human_skel.is_none() {
@@ -1342,8 +1365,12 @@ impl Puppets {
             if let Some((_, ptr, clip_name)) = best
                 && let Some(obj_name) = calls::object_name(ptr)
             {
+                if let Some(dur) = calls::cast_anim_duration(ptr, CAST_PLAY_RATE) {
+                    self.cast_duration = dur;
+                }
                 info!(
                     clip = %clip_name,
+                    duration_ms = self.cast_duration.as_millis() as u64,
                     "dynamische Vollkörper-Zauber-Animation gewählt"
                 );
                 found.insert(
@@ -1658,6 +1685,7 @@ impl Puppets {
     pub fn drain_feedback(&mut self, now: Instant) {
         self.remove_bodies(|body| now >= body.until);
         self.tick_projectiles(now);
+        self.finish_expired_attacks(now);
         while let Ok(feedback) = self.feedback_rx.try_recv() {
             match feedback {
                 Feedback::Spawned { key, actor } => {
@@ -1791,9 +1819,13 @@ impl Puppets {
                         && let Some(skel) = calls::clip_skeleton(ptr)
                         && let Some(name) = calls::object_name(ptr)
                     {
+                        if let Some(dur) = calls::cast_anim_duration(ptr, CAST_PLAY_RATE) {
+                            self.cast_duration = dur;
+                        }
                         let clip_name = unsafe { self.engine.name_of(ptr) }.unwrap_or_default();
                         info!(
                             clip = %clip_name,
+                            duration_ms = self.cast_duration.as_millis() as u64,
                             "nachgeladene Vollkörper-Zauber-Animation aktiv"
                         );
                         Arc::make_mut(&mut self.clips)
@@ -1816,6 +1848,67 @@ impl Puppets {
                     }
                 }
             }
+        }
+    }
+
+    /// Schaltet Puppets unmittelbar am Ende ihrer Cast-`SequenceLength` wieder weich in ihre
+    /// normale Ruhe-/Geh-Animation zurück — auch wenn der Spieler völlig stillsteht und kein
+    /// neues Bewegungs-Paket vom Netzwerk eintrifft (kein kurzes Einfrieren am Ende des Clips!).
+    fn finish_expired_attacks(&mut self, now: Instant) {
+        let expired: Vec<PuppetKey> = self
+            .attacks
+            .iter()
+            .filter_map(|(&k, w)| (now >= w.until).then_some(k))
+            .collect();
+        for key in expired {
+            self.attacks.remove(&key);
+            self.sent.remove(&key);
+            if self.defeated.contains(&key) {
+                continue;
+            }
+            let Some(slot) = self.registry.get(key) else {
+                continue;
+            };
+            let Some(actor) = slot.actor.map(|a| a as ObjectPtr) else {
+                continue;
+            };
+            let Some(mut pose) = self.poses.get(&key).copied() else {
+                continue;
+            };
+            if pose.motion.clip == Clip::Cast {
+                let speed = pose.motion.velocity.x.hypot(pose.motion.velocity.y);
+                pose.motion.clip = if pose.motion.movement_mode == movement_mode::FLYING {
+                    Clip::BroomFly
+                } else if speed >= self.speeds.sprint * 0.85 {
+                    Clip::Sprint
+                } else if speed >= self.speeds.jog * 0.6 {
+                    Clip::Jog
+                } else if speed >= 20.0 {
+                    Clip::Walk
+                } else {
+                    Clip::Idle
+                };
+                pose.motion.rate = 1.0;
+                self.poses.insert(key, pose);
+            }
+            let entity_arch = match &slot.desired {
+                Desired::Entity { archetype, .. } => {
+                    let (class, _) = split_archetype(archetype);
+                    Some(class.to_owned())
+                }
+                Desired::Player { .. } => None,
+            };
+            let broom = self.player_brooms.get(&key).copied();
+            self.sent.insert(key, (pose, now));
+            self.ops.push(Op::Move {
+                key,
+                actor,
+                broom,
+                archetype: entity_arch,
+                pose,
+                animate: true,
+                restart_anim: false,
+            });
         }
     }
 

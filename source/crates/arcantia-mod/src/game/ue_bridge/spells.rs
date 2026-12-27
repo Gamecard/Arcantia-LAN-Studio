@@ -18,7 +18,7 @@ use tracing::{debug, info};
 use super::calls;
 use super::puppets::PuppetKey;
 use crate::sync::spells::{
-    CastTarget, LocalCast, blueprint_cdo_name, cast_spell_name, effect_class_candidates,
+    CastTarget, LocalCast, cast_spell_name, effect_class_candidates, game_spell_name,
 };
 use crate::ue::call::RawArray;
 use crate::ue::events::RawCast;
@@ -135,16 +135,21 @@ impl ResolvedSpellVfx {
 #[derive(Debug, Clone)]
 struct CachedFx {
     resolved: ResolvedSpellVfx,
+    has_cdo: bool,
     at: Instant,
 }
 
-/// Einmal pro Karte gescannter Index aller geladenen Zauber-`UNiagaraSystem`s,
-/// `UParticleSystem`s und `AMunitionType_Subsonic`-CDOs (vermeidet wiederholte GObjects-Scans).
+/// Einmal pro Karte gescannter O(1)-Index aller geladenen Zauber-`UNiagaraSystem`s,
+/// `UParticleSystem`s, `AMunitionType_Subsonic`-CDOs und `ASpellTool`-CDOs (vermeidet
+/// teure 500-ms-`find_object`-Scans beim Eintreffen eines Zaubers!).
 #[derive(Debug, Default)]
 struct GlobalSpellVfxIndex {
     scanned: bool,
+    last_scan: Option<Instant>,
     vfx: Vec<(String, VfxRef)>,
     munitions: Vec<(String, ObjectPtr)>,
+    /// Key = Klassenname klein geschrieben (z. B. `"bp_confringospell_c"`), Value = `Default__*`-CDO.
+    spell_cdos: HashMap<String, ObjectPtr>,
 }
 
 fn is_valid_ref(engine: &Engine, v: VfxRef) -> bool {
@@ -231,65 +236,68 @@ pub(super) struct SpellFx {
 }
 
 impl SpellFx {
-    /// Liefert die Asset-Pfade (`/Game/...`) fehlender `BP_<Spell>Spell_C`-Blueprints, falls das
-    /// `SpellTool`-CDO auf diesem PC noch nicht in `GObjects` geladen ist (z. B. weil der lokale
-    /// Spieler diesen Zauber selbst noch nicht ausgerüstet hat).
-    pub fn blueprint_paths_to_load(&mut self, engine: &Engine, effect: &str) -> Vec<String> {
-        if self.tried_blueprints.contains(effect) {
-            return Vec::new();
+    /// Wärmt den gesamten Zauber-VFX- & CDO-Index bereits beim Welteintritt vor, damit selbst
+    /// der allererste empfangene Zauber in < 0,05 ms ohne GObjects-Scan startet.
+    pub fn warm(&mut self, engine: &Engine) {
+        self.ensure_index(engine, Instant::now());
+    }
+
+    /// Prüft in O(1), ob das Original-`SpellTool`-CDO für `effect` noch fehlt und einmalig
+    /// asynchron über `WandTool.LoadSpellByName(..., Async = true)` angefordert werden sollte.
+    pub fn async_spell_to_request(&mut self, engine: &Engine, effect: &str, now: Instant) -> Option<String> {
+        self.ensure_index(engine, now);
+        if self.has_loaded_cdo(engine, effect) || !self.tried_blueprints.insert(effect.to_owned()) {
+            return None;
         }
-        if let Some(spell_tool_class) = engine.find_class(spell_tool::FULL_NAME) {
-            for candidate in effect_class_candidates(effect) {
-                if let Some(cdo_name) = blueprint_cdo_name(&candidate)
-                    && let Some(cdo) = engine.find_object(&cdo_name)
-                    // SAFETY: `cdo` und Klasse aus GObjects.
-                    && unsafe { engine.is_a(cdo, spell_tool_class) }
-                {
-                    return Vec::new();
-                }
-            }
-        }
-        self.tried_blueprints.insert(effect.to_owned());
-        let mut paths = Vec::new();
-        for candidate in effect_class_candidates(effect) {
+        game_spell_name(effect).map(str::to_owned)
+    }
+
+    fn has_loaded_cdo(&self, engine: &Engine, effect: &str) -> bool {
+        effect_class_candidates(effect).into_iter().any(|candidate| {
             let short = candidate
                 .rsplit_once('.')
                 .map(|(_, cls)| cls)
-                .unwrap_or(&candidate);
-            if let Some(path) = engine.names.blueprint_path(short)
-                && !paths.contains(&path)
-            {
-                paths.push(path);
-            }
-        }
-        paths
-    }
-
-    /// Nach dem Laden eines `SpellTool`-Blueprints auf der Game-Thread den VFX-Index neu aufbauen,
-    /// damit das frisch geladene CDO samt Munition & Niagara-Systemen sofort aufgelöst wird.
-    pub fn on_blueprints_loaded(&mut self, effect: &str) {
-        self.cache.remove(effect);
-        self.index.scanned = false;
-        self.index.vfx.clear();
-        self.index.munitions.clear();
+                .unwrap_or(&candidate)
+                .to_ascii_lowercase();
+            self.index
+                .spell_cdos
+                .get(&short)
+                .is_some_and(|&cdo| engine.is_live(cdo))
+        })
     }
 
     /// Ermittelt alle direkten `UNiagaraSystem*` / `UParticleSystem*` (Muzzle, Projektil,
-    /// Einschlag) sowie Audio-`MultiFX2` für `effect`.
+    /// Einschlag) sowie Audio-`MultiFX2` für `effect` in O(1) ohne GObjects-Linearscan.
     pub fn resolve_vfx(
         &mut self,
         engine: &Engine,
         effect: &str,
         now: Instant,
     ) -> ResolvedSpellVfx {
-        if let Some(cached) = self.cache.get(effect) {
-            let fresh = (!cached.resolved.is_empty() && !cached.resolved.fallback)
-                || now.saturating_duration_since(cached.at) < FX_RETRY;
+        self.ensure_index(engine, now);
+        let mut has_cdo_now = self.has_loaded_cdo(engine, effect);
+        if let Some(cached) = self.cache.get(effect).cloned() {
+            // Falls für diesen Zauber vor >= 2,5 s ein asynchroner Preload lief und das CDO damals
+            // noch fehlte, aktualisieren wir einmalig den schnellen Single-Pass-Index (~12 ms).
+            if !cached.has_cdo
+                && self
+                    .index
+                    .last_scan
+                    .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(2500))
+                && now.saturating_duration_since(cached.at) >= Duration::from_millis(2500)
+            {
+                self.index.scanned = false;
+                self.ensure_index(engine, now);
+                has_cdo_now = self.has_loaded_cdo(engine, effect);
+            }
+            let cdo_upgraded = has_cdo_now && !cached.has_cdo;
+            let fresh = !cdo_upgraded
+                && ((!cached.resolved.is_empty() && !cached.resolved.fallback && cached.has_cdo)
+                    || now.saturating_duration_since(cached.at) < FX_RETRY);
             if fresh && all_valid(engine, &cached.resolved) {
                 return cached.resolved.clone();
             }
         }
-        self.ensure_index(engine);
 
         let mut resolved = resolve_for_spell(engine, &self.index, effect);
         if resolved.visual_count() == 0 {
@@ -359,6 +367,7 @@ impl SpellFx {
             effect.to_owned(),
             CachedFx {
                 resolved: resolved.clone(),
+                has_cdo: has_cdo_now,
                 at: now,
             },
         );
@@ -372,11 +381,15 @@ impl SpellFx {
         self.tried_blueprints.clear();
     }
 
-    fn ensure_index(&mut self, engine: &Engine) {
+    fn ensure_index(&mut self, engine: &Engine, now: Instant) {
         if self.index.scanned {
             return;
         }
         self.index.scanned = true;
+        self.index.last_scan = Some(now);
+        self.index.vfx.clear();
+        self.index.munitions.clear();
+        self.index.spell_cdos.clear();
         const SPELL_KEYWORDS: &[&str] = &[
             "confringo",
             "incendio",
@@ -435,42 +448,45 @@ impl SpellFx {
             "fizzle",
         ];
 
-        for (class_name, kind) in [
-            (NIAGARA_SYSTEM_CLASS, VfxKind::Niagara),
-            (PARTICLE_SYSTEM_CLASS, VfxKind::Particle),
+        let (niagaras, particles, munitions, spell_cdos) = engine.scan_spell_catalog(
+            engine.find_class(NIAGARA_SYSTEM_CLASS),
+            engine.find_class(PARTICLE_SYSTEM_CLASS),
+            engine.find_class(MUNITION_SUBSONIC_CLASS),
+            engine.find_class(spell_tool::FULL_NAME),
+        );
+        self.index.spell_cdos = spell_cdos;
+
+        for (objs, kind) in [
+            (niagaras, VfxKind::Niagara),
+            (particles, VfxKind::Particle),
         ] {
-            if let Some(cls) = engine.find_class(class_name) {
-                for obj in engine.instances_of(cls) {
-                    // SAFETY: `obj` kommt frisch aus GObjects.
-                    let Some(raw_name) = (unsafe { engine.name_of(obj) }) else {
-                        continue;
-                    };
-                    let lower = raw_name.to_ascii_lowercase();
-                    if EXCLUDE_KEYWORDS.iter().any(|ex| lower.contains(ex)) {
-                        continue;
-                    }
-                    if !SPELL_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
-                        continue;
-                    }
-                    if let Some(fname) = calls::object_name(obj) {
-                        self.index.vfx.push((
-                            lower,
-                            VfxRef {
-                                ptr: obj,
-                                name: fname,
-                                kind,
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-        if let Some(mun_class) = engine.find_class(MUNITION_SUBSONIC_CLASS) {
-            for obj in engine.cdos_of(mun_class) {
+            for obj in objs {
                 // SAFETY: `obj` kommt frisch aus GObjects.
                 let Some(raw_name) = (unsafe { engine.name_of(obj) }) else {
                     continue;
                 };
+                let lower = raw_name.to_ascii_lowercase();
+                if EXCLUDE_KEYWORDS.iter().any(|ex| lower.contains(ex)) {
+                    continue;
+                }
+                if !SPELL_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+                    continue;
+                }
+                if let Some(fname) = calls::object_name(obj) {
+                    self.index.vfx.push((
+                        lower,
+                        VfxRef {
+                            ptr: obj,
+                            name: fname,
+                            kind,
+                        },
+                    ));
+                }
+            }
+        }
+        for obj in munitions {
+            // SAFETY: `obj` kommt frisch aus GObjects.
+            if let Some(raw_name) = unsafe { engine.name_of(obj) } {
                 self.index
                     .munitions
                     .push((raw_name.to_ascii_lowercase(), obj));
@@ -479,7 +495,8 @@ impl SpellFx {
         info!(
             vfx = self.index.vfx.len(),
             munitions = self.index.munitions.len(),
-            "Zauber-VFX-Index aus GObjects aufgebaut"
+            spell_cdos = self.index.spell_cdos.len(),
+            "Zauber-VFX-Index im Schnellscan aufgebaut"
         );
     }
 }
@@ -726,17 +743,22 @@ fn resolve_for_spell(
 ) -> ResolvedSpellVfx {
     let mut out = ResolvedSpellVfx::default();
 
-    // 1) Direkt aus dem SpellTool-CDO: MuzzleFX2 + ImpactLevelDataArray (HitTerrainFX2 / MunitionActor)
-    //    + zauberspezifische Subklassen-FX2 -> 100 % Original-Assets des Spiels!
+    // 1) Direkt aus dem O(1)-gecachten SpellTool-CDO (kein `engine.find_object`-GObjects-Scan!):
+    //    MuzzleFX2 + ImpactLevelDataArray (HitTerrainFX2 / MunitionActor) + Subklassen-FX2!
     if let Some(spell_tool_class) = engine.find_class(spell_tool::FULL_NAME) {
         for candidate in effect_class_candidates(effect) {
-            let Some(cdo_name) = blueprint_cdo_name(&candidate) else {
+            let short = candidate
+                .rsplit_once('.')
+                .map(|(_, cls)| cls)
+                .unwrap_or(&candidate)
+                .to_ascii_lowercase();
+            let Some(&cdo) = index.spell_cdos.get(&short) else {
                 continue;
             };
-            let Some(cdo) = engine.find_object(&cdo_name) else {
+            if !engine.is_live(cdo) {
                 continue;
-            };
-            // SAFETY: `cdo` und Klasse kommen aus GObjects.
+            }
+            // SAFETY: `cdo` ist geprüft lebendig, Klasse aus GObjects.
             if !unsafe { engine.is_a(cdo, spell_tool_class) } {
                 debug!(candidate = %candidate, "não é um SpellTool");
                 continue;

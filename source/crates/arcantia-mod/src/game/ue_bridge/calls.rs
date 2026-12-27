@@ -1997,6 +1997,41 @@ pub(super) fn reset_playing_for_actor(actor: ObjectPtr) {
     }
 }
 
+const SKEL_SET_ANIMATION: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Engine.SkeletalMeshComponent.SetAnimation",
+    owner: "Engine.SkeletalMeshComponent",
+    name: "SetAnimation",
+    signature: "void SetAnimation(struct UAnimationAsset* NewAnimToPlay)",
+    flags: "Final|Native|Public|BlueprintCallable",
+};
+
+const SKEL_SET_POSITION: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Engine.SkeletalMeshComponent.SetPosition",
+    owner: "Engine.SkeletalMeshComponent",
+    name: "SetPosition",
+    signature: "void SetPosition(float InPos, bool bFireNotifies)",
+    flags: "Final|Native|Public|BlueprintCallable",
+};
+
+/// Liest die echte Abspieldauer einer `UAnimSequence` aus `UAnimSequenceBase::SequenceLength`
+/// (`+0x90`) und `RateScale` (`+0x94`), damit die Cast-Animation vollständig bis zum Ende
+/// ausgespielt wird und unmittelbar vor dem letzten Standframe weich in `Idle` zurückwechselt.
+pub(super) fn cast_anim_duration(anim: ObjectPtr, play_rate: f32) -> Option<Duration> {
+    const OFF_SEQUENCE_LENGTH: usize = 0x90;
+    const OFF_RATE_SCALE: usize = 0x94;
+    let seq_len = read_checked::<f32>(anim + OFF_SEQUENCE_LENGTH)?;
+    if !seq_len.is_finite() || seq_len <= 0.15 {
+        return None;
+    }
+    let rate_scale = read_checked::<f32>(anim + OFF_RATE_SCALE)
+        .filter(|r| r.is_finite() && r.abs() > 0.1)
+        .map(f32::abs)
+        .unwrap_or(1.0);
+    let effective_rate = (rate_scale * play_rate.max(0.25)).max(0.25);
+    let real_secs = (seq_len / effective_rate - 0.035).clamp(0.55, 1.85);
+    Some(Duration::from_secs_f32(real_secs))
+}
+
 /// Prüft, ob eine `UAnimSequence` eine echte Vollkörper-Animation ist (`AdditiveAnimType == 0`,
 /// Offset `0x150` laut `Engine_classes.h`) und mindestens `min_frames` Frames hat (`NumFrames`
 /// an Offset `0xa8`). Additive Clips bleiben im `AnimationSingleNode`-Modus sonst unsichtbar!
@@ -2101,52 +2136,38 @@ fn play_clip_now(
                 unsafe { engine.invoke(mesh, &mut tick) };
             }
         }
-        let mut play = engine.frame(&functions::PLAY_ANIMATION)?;
-        play.set("NewAnimToPlay", clip)?;
-        // O golpe toca uma vez; o resto se repete.
-        play.set_bool("bLooping", looping)?;
-        // SAFETY: game thread; malha viva do boneco.
-        unsafe { engine.invoke(mesh, &mut play) };
+        // Verhindert, dass UE4 beim Wechsel der SingleNode-Animation für 1 Frame auf die steife
+        // Reference-Pose ("steht wie ein Baum") zurückspringt!
+        if read_checked::<u8>(mesh + offsets::B_INITIALIZE_ANIMATION_WITH_REF_POSE) == Some(1) {
+            // SAFETY: game thread; lebendes USkeletalMeshComponent; 1-Byte-Bool aus SDK.
+            unsafe { write::<u8>(mesh + offsets::B_INITIALIZE_ANIMATION_WITH_REF_POSE, 0) };
+        }
 
-        // Prüfen, ob PLAY_ANIMATION wirklich läuft; und bei `Clip::Cast` IMMER explizit Position
-        // auf Frame 0.0 zurückspulen + Play(false) erzwingen, damit auch schnelle Zauber-Combos
-        // (gleicher Cast-Clip mehrfach hintereinander!) jedes Mal sichtbar ab Frame 0 schwingen.
-        let playing_after = engine
-            .frame(&functions::IS_PLAYING)
-            .ok()
-            .and_then(|mut f| {
-                // SAFETY: game thread; mesh vivo.
-                unsafe { engine.invoke(mesh, &mut f) };
-                f.get_bool("ReturnValue").ok()
-            })
-            .unwrap_or(false);
-        let mode_after = engine
-            .frame(&functions::GET_ANIMATION_MODE)
-            .ok()
-            .and_then(|mut f| {
-                // SAFETY: game thread; mesh vivo.
-                unsafe { engine.invoke(mesh, &mut f) };
-                f.get::<u8>("ReturnValue").ok()
-            })
-            .unwrap_or(0);
+        let single_inst =
+            read_checked::<usize>(mesh + offsets::ANIM_SCRIPT_INSTANCE).unwrap_or(0);
+        let already_single_node =
+            mode == Some(SINGLE_NODE) && single_inst != 0 && engine.is_live(single_inst);
 
-        if kind == Clip::Cast || !playing_after || mode_after != SINGLE_NODE {
-            if mode_after != SINGLE_NODE
-                && let Ok(mut sm) = engine.frame(&functions::SET_ANIMATION_MODE)
-                && sm.set::<u8>("InAnimationMode", SINGLE_NODE).is_ok()
+        if already_single_node
+            && let Ok(mut sa) = engine.frame(&SKEL_SET_ANIMATION)
+            && sa.set("NewAnimToPlay", clip).is_ok()
+        {
+            // Nahtloser Wechsel auf der bestehenden `UAnimSingleNodeInstance` OHNE
+            // `InitializeAnimScriptInstance(true)` -> 0 Frames Reference-Pose!
+            // SAFETY: game thread; mesh vivo.
+            unsafe { engine.invoke(mesh, &mut sa) };
+            if let Ok(mut sp) = engine.frame(&SKEL_SET_POSITION)
+                && sp.set::<f32>("InPos", 0.0).is_ok()
+                && sp.set_bool("bFireNotifies", false).is_ok()
             {
                 // SAFETY: game thread; mesh vivo.
-                unsafe { engine.invoke(mesh, &mut sm) };
+                unsafe { engine.invoke(mesh, &mut sp) };
             }
-            if let Ok(mut ov) = engine.frame(&functions::OVERRIDE_ANIMATION_DATA)
-                && ov.set("InAnimToPlay", clip).is_ok()
-                && ov.set_bool("bIsLooping", looping).is_ok()
-                && ov.set_bool("bIsPlaying", true).is_ok()
-                && ov.set::<f32>("Position", 0.0).is_ok()
-                && ov.set::<f32>("PlayRate", rate).is_ok()
+            if let Ok(mut pace) = engine.frame(&functions::SET_PLAY_RATE)
+                && pace.set("Rate", rate).is_ok()
             {
                 // SAFETY: game thread; mesh vivo.
-                unsafe { engine.invoke(mesh, &mut ov) };
+                unsafe { engine.invoke(mesh, &mut pace) };
             }
             if let Ok(mut pl) = engine.frame(&functions::PLAY)
                 && pl.set_bool("bLooping", looping).is_ok()
@@ -2154,7 +2175,59 @@ fn play_clip_now(
                 // SAFETY: game thread; mesh vivo.
                 unsafe { engine.invoke(mesh, &mut pl) };
             }
+        } else {
+            let mut play = engine.frame(&functions::PLAY_ANIMATION)?;
+            play.set("NewAnimToPlay", clip)?;
+            play.set_bool("bLooping", looping)?;
+            // SAFETY: game thread; malha viva do boneco.
+            unsafe { engine.invoke(mesh, &mut play) };
+
+            let playing_after = engine
+                .frame(&functions::IS_PLAYING)
+                .ok()
+                .and_then(|mut f| {
+                    // SAFETY: game thread; mesh vivo.
+                    unsafe { engine.invoke(mesh, &mut f) };
+                    f.get_bool("ReturnValue").ok()
+                })
+                .unwrap_or(false);
+            let mode_after = engine
+                .frame(&functions::GET_ANIMATION_MODE)
+                .ok()
+                .and_then(|mut f| {
+                    // SAFETY: game thread; mesh vivo.
+                    unsafe { engine.invoke(mesh, &mut f) };
+                    f.get::<u8>("ReturnValue").ok()
+                })
+                .unwrap_or(0);
+
+            if !playing_after || mode_after != SINGLE_NODE {
+                if mode_after != SINGLE_NODE
+                    && let Ok(mut sm) = engine.frame(&functions::SET_ANIMATION_MODE)
+                    && sm.set::<u8>("InAnimationMode", SINGLE_NODE).is_ok()
+                {
+                    // SAFETY: game thread; mesh vivo.
+                    unsafe { engine.invoke(mesh, &mut sm) };
+                }
+                if let Ok(mut ov) = engine.frame(&functions::OVERRIDE_ANIMATION_DATA)
+                    && ov.set("InAnimToPlay", clip).is_ok()
+                    && ov.set_bool("bIsLooping", looping).is_ok()
+                    && ov.set_bool("bIsPlaying", true).is_ok()
+                    && ov.set::<f32>("Position", 0.0).is_ok()
+                    && ov.set::<f32>("PlayRate", rate).is_ok()
+                {
+                    // SAFETY: game thread; mesh vivo.
+                    unsafe { engine.invoke(mesh, &mut ov) };
+                }
+                if let Ok(mut pl) = engine.frame(&functions::PLAY)
+                    && pl.set_bool("bLooping", looping).is_ok()
+                {
+                    // SAFETY: game thread; mesh vivo.
+                    unsafe { engine.invoke(mesh, &mut pl) };
+                }
+            }
         }
+        let mode_after = read_checked::<u8>(mesh + offsets::ANIMATION_MODE).unwrap_or(0);
 
         let tag = format!("{}:{:?}", archetype.unwrap_or("player"), kind);
         static LOGGED_TAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -2639,6 +2712,34 @@ pub(super) fn apply_loadout_now(
         // SAFETY: game thread; função estática no CDO; personagem vivo.
         unsafe { engine.invoke(wand_library, &mut load) };
     }
+    // Alle wichtigen Mehrspieler-Zauber zusätzlich ASYNCHRON (`Async = true`, ohne
+    // `FlushAsyncLoading`!) vorladen, damit auch ein Level-1-Charakter die Original-Effekte
+    // höherstufiger Mitspieler-Zauber (z. B. Diffindo, Glacius, Bombarda) crashfrei im RAM hat.
+    for spell_id in [
+        "Confringo",
+        "Incendio",
+        "Diffindo",
+        "Glacius",
+        "Accio",
+        "Levioso",
+        "Depulso",
+        "Descendo",
+        "Flipendo",
+        "Bombarda",
+        "Expelliarmus",
+        "ArrestoMomentum",
+        "Stupefy",
+        "Protego",
+        "Revelio",
+        "Lumos",
+        "Reparo",
+        "Disillusionment",
+        "Crucio",
+        "Imperius",
+        "AvadaKedavra",
+    ] {
+        let _ = preload_spell_async_now(engine, player, spell_id);
+    }
     let bar_library = cdo(engine, bar::FULL_NAME)?;
     let mut get = engine.frame(&bar::functions::GET)?;
     // SAFETY: game thread; função estática chamada no CDO.
@@ -2691,6 +2792,44 @@ pub(super) fn apply_loadout_now(
         "travas e feitiços do servidor aplicados"
     );
     Ok(())
+}
+
+pub(super) const WAND_LOAD_SPELL_BY_NAME: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.WandTool.LoadSpellByName",
+    owner: "Phoenix.WandTool",
+    name: "LoadSpellByName",
+    signature: "bool LoadSpellByName(struct AActor* InActor, struct FString Spell, bool Async, bool HighPriority)",
+    flags: "Final|Native|Static|Public|BlueprintCallable",
+};
+
+/// Lädt ein `ASpellTool`-Blueprint über das native, asynchrone Zauber-Streaming von Hogwarts Legacy
+/// (`WandTool.LoadSpellByName(..., Async = true)`), komplett OHNE `LoadClassAsset_Blocking` /
+/// `FlushAsyncLoading()` -> kann niemals während Sublevel-Streaming oder Fast-Travel crashen!
+pub(super) fn preload_spell_async_now(
+    engine: &Engine,
+    player: ObjectPtr,
+    spell_name: &str,
+) -> bool {
+    if player == 0 || !engine.is_live(player) || spell_name.is_empty() {
+        return false;
+    }
+    let Ok(wand_lib) = cdo(engine, phoenix::wand_tool::FULL_NAME) else {
+        return false;
+    };
+    let Ok(mut frame) = engine.frame(&WAND_LOAD_SPELL_BY_NAME) else {
+        return false;
+    };
+    let spell_str = UeString::new(spell_name);
+    if frame.set("InActor", player).is_err()
+        || frame.set("Spell", spell_str.as_fstring()).is_err()
+        || frame.set_bool("Async", true).is_err()
+        || frame.set_bool("HighPriority", true).is_err()
+    {
+        return false;
+    }
+    // SAFETY: game thread; statische Methode auf WandTool-CDO; player lebt; spell_str lebt bis nach invoke.
+    unsafe { engine.invoke(wand_lib, &mut frame) };
+    frame.get_bool("ReturnValue").unwrap_or(false)
 }
 
 /// Schaltet die Weltkarte (`M` / `PAGE_MAP`) und das `MapSubSystem` auch ohne gespieltes

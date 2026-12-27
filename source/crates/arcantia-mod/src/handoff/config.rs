@@ -115,8 +115,8 @@ impl Default for ModConfig {
             idle_speed: speeds.idle,
             jog_speed: speeds.jog,
             sprint_speed: speeds.sprint,
-            sync_rate: 30,
-            interpolation_delay_ms: 100,
+            sync_rate: 60,
+            interpolation_delay_ms: 65,
             auto_enter_world: true,
             reconnect: true,
             reconnect_max_attempts: 20,
@@ -277,7 +277,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("arcantia-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let c = ModConfig::load(&dir).unwrap();
-        assert_eq!(c.sync_rate, 30);
+        assert_eq!(c.sync_rate, 60);
         std::fs::write(dir.join("mod.toml"), "sync_rate = 500").unwrap();
         assert!(ModConfig::load(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
