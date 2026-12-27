@@ -2,7 +2,10 @@
 //!
 //! O servidor **sempre** revalida: nunca confie no cliente.
 
-use crate::character::{AvatarSlot, CharacterLook, SavedTransform};
+use crate::character::{
+    AvatarSlot, CharacterLook, CharacterOutfit, MAX_OUTFIT_SLOTS, OUTFIT_PIECE_MAX,
+    OUTFIT_SLOT_MAX, SavedTransform,
+};
 use crate::math::Vec3;
 use crate::messages::{Gender, House, PlayerState};
 
@@ -117,6 +120,33 @@ pub fn character_look(look: &CharacterLook) -> Result<(), String> {
     }
     if let Some(missing) = AvatarSlot::REQUIRED.iter().find(|s| !seen.contains(s)) {
         return Err(format!("falta o slot obrigatório {missing:?}"));
+    }
+    Ok(())
+}
+
+/// Validiert getragene Kleidung / Outfits (`UCustomizableCharacterComponent::SetAddOnMesh`).
+///
+/// Erlaubt nur sichere ASCII-`FName`-Zeichen, begrenzte Slot-Anzahl und keine doppelten Slots.
+/// Ein leerer `piece`-Name ist erlaubt und entfernt das Stück im jeweiligen Slot.
+pub fn character_outfit(outfit: &CharacterOutfit) -> Result<(), String> {
+    if outfit.pieces.len() > MAX_OUTFIT_SLOTS {
+        return Err("zu viele Outfit-Slots".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let is_fname = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    for item in &outfit.pieces {
+        if item.slot.is_empty() || item.slot.len() > OUTFIT_SLOT_MAX || !is_fname(&item.slot) {
+            return Err(format!("ungültiger Outfit-Slot: {:?}", item.slot));
+        }
+        if !seen.insert(item.slot.as_str()) {
+            return Err(format!("doppelter Outfit-Slot: {}", item.slot));
+        }
+        if item.piece.len() > OUTFIT_PIECE_MAX || !is_fname(&item.piece) {
+            return Err(format!("ungültiges Outfit-Teil in {}", item.slot));
+        }
     }
     Ok(())
 }
@@ -446,6 +476,35 @@ mod tests {
             character_look(&CharacterLook::default()).is_err(),
             "faltam obrigatórios"
         );
+    }
+
+    #[test]
+    fn validates_character_outfit() {
+        use crate::character::{CharacterOutfit, OutfitPiece};
+        let mut outfit = CharacterOutfit {
+            pieces: vec![
+                OutfitPiece {
+                    slot: "Outfit".into(),
+                    piece: "Gryffindor_Robe_01".into(),
+                },
+                OutfitPiece {
+                    slot: "Hat".into(),
+                    piece: String::new(),
+                },
+            ],
+        };
+        assert!(character_outfit(&outfit).is_ok());
+        outfit.pieces.push(OutfitPiece {
+            slot: "Hat".into(),
+            piece: "WizardHat_01".into(),
+        });
+        assert!(character_outfit(&outfit).is_err(), "doppelter Slot");
+        outfit.pieces.pop();
+        outfit.pieces.push(OutfitPiece {
+            slot: "Back".into(),
+            piece: "bad name with spaces".into(),
+        });
+        assert!(character_outfit(&outfit).is_err(), "Leerzeichen im Piece");
     }
 
     #[test]

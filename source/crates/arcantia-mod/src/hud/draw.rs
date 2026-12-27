@@ -45,33 +45,48 @@ impl Rgba {
     }
 }
 
-/// Paleta do tema do ARCANTIA (pergaminho escuro, ouro velho e tinta), como em `arcantia-ui`.
+/// Farbpalette im authentischen Hogwarts-Legacy-Stil:
+/// tiefes Schiefer-Obsidian, gedämpftes Altmessing, warmes Pergament, Smaragd und Karmesin.
 pub mod palette {
     use super::Rgba;
-    /// Fundo dos painéis (tinta quase preta, translúcida).
-    pub const PANEL: Rgba = Rgba::new(0.035, 0.028, 0.022, 0.80);
-    pub const PANEL_LIGHT: Rgba = Rgba::new(0.10, 0.08, 0.06, 0.80);
-    /// Faixa de título dos painéis (degradê de cima para baixo).
-    pub const HEADER_TOP: Rgba = Rgba::new(0.30, 0.21, 0.09, 0.95);
-    pub const HEADER_BOTTOM: Rgba = Rgba::new(0.13, 0.09, 0.04, 0.95);
-    /// Linhas alternadas em listas.
-    pub const STRIPE: Rgba = Rgba::new(1.0, 0.92, 0.75, 0.05);
-    pub const FRAME: Rgba = Rgba::new(0.80, 0.63, 0.30, 0.90);
-    pub const FRAME_DIM: Rgba = Rgba::new(0.80, 0.63, 0.30, 0.35);
-    pub const TEXT: Rgba = Rgba::new(0.97, 0.94, 0.86, 1.0);
-    pub const MUTED: Rgba = Rgba::new(0.74, 0.70, 0.62, 1.0);
-    pub const GOLD: Rgba = Rgba::new(1.0, 0.80, 0.36, 1.0);
-    pub const GOOD: Rgba = Rgba::new(0.48, 0.90, 0.46, 1.0);
-    pub const BAD: Rgba = Rgba::new(1.0, 0.38, 0.32, 1.0);
-    pub const WARN: Rgba = Rgba::new(1.0, 0.76, 0.28, 1.0);
-    pub const INFO: Rgba = Rgba::new(0.55, 0.78, 1.0, 1.0);
-    pub const HEALTH_TOP: Rgba = Rgba::new(0.92, 0.22, 0.18, 1.0);
-    pub const HEALTH_BOTTOM: Rgba = Rgba::new(0.55, 0.06, 0.06, 1.0);
-    pub const HEALTH_BACK: Rgba = Rgba::new(0.12, 0.03, 0.03, 0.85);
-    pub const FRIEND_BAR: Rgba = Rgba::new(0.35, 0.80, 0.40, 1.0);
-    /// Contorno do texto (legível sobre qualquer cenário).
-    pub const OUTLINE: Rgba = Rgba::new(0.0, 0.0, 0.0, 0.90);
-    pub const SHADOW: Rgba = Rgba::new(0.0, 0.0, 0.0, 0.65);
+    /// Dunkles Schiefer-Obsidian für Dialoge, Menüs und Panels (leicht transluzent).
+    pub const PANEL: Rgba = Rgba::new(0.032, 0.036, 0.044, 0.86);
+    pub const PANEL_LIGHT: Rgba = Rgba::new(0.068, 0.072, 0.082, 0.86);
+    /// Dezenter Kopfbereich von Menüs/Dialogen (warmes Schiefer-Antikgold).
+    pub const HEADER_TOP: Rgba = Rgba::new(0.11, 0.095, 0.072, 0.90);
+    pub const HEADER_BOTTOM: Rgba = Rgba::new(0.045, 0.045, 0.052, 0.90);
+    /// Zarte Zeilen-Hervorhebung in Listen.
+    pub const STRIPE: Rgba = Rgba::new(0.88, 0.80, 0.62, 0.055);
+    /// Altmessing-Rahmen & feine Haarlinien (wie im Hogwarts-Legacy-Handbuch).
+    pub const FRAME: Rgba = Rgba::new(0.82, 0.69, 0.40, 0.82);
+    pub const FRAME_DIM: Rgba = Rgba::new(0.82, 0.69, 0.40, 0.32);
+    /// Warmes Pergament (Haupttext) & gedämpftes Pergament (Hinweise).
+    pub const TEXT: Rgba = Rgba::new(0.95, 0.92, 0.84, 1.0);
+    pub const MUTED: Rgba = Rgba::new(0.75, 0.72, 0.65, 0.92);
+    /// Hogwarts-Legacy-Untertitel-Stil (1:1 nach Originalspiel):
+    /// Sprechername in warmem Pergament-/Aprikotgold, Text in hellem Elfenbein-Steingrau.
+    pub const SUBTITLE_NAME: Rgba = Rgba::new(0.97, 0.78, 0.48, 1.0);
+    pub const SUBTITLE_TEXT: Rgba = Rgba::new(0.89, 0.87, 0.82, 1.0);
+    /// Gedämpftes Altmessing-Gold statt grellem Gelb.
+    pub const GOLD: Rgba = Rgba::new(0.86, 0.74, 0.45, 1.0);
+    /// Smaragdgrün (Leben / Erfolg / sichere Zone).
+    pub const GOOD: Rgba = Rgba::new(0.36, 0.78, 0.52, 1.0);
+    /// Karmesinrot (Niederlage / feindlich / Warnung).
+    pub const BAD: Rgba = Rgba::new(0.86, 0.30, 0.27, 1.0);
+    /// Warmes Bernstein-Altmessing (Hinweise).
+    pub const WARN: Rgba = Rgba::new(0.88, 0.72, 0.38, 1.0);
+    /// Kühles Hogwarts-Stahlblau (Mitspieler / Info).
+    pub const INFO: Rgba = Rgba::new(0.58, 0.77, 0.92, 1.0);
+    pub const HEALTH_TOP: Rgba = Rgba::new(0.84, 0.24, 0.22, 0.96);
+    pub const HEALTH_BOTTOM: Rgba = Rgba::new(0.48, 0.09, 0.09, 0.96);
+    pub const HEALTH_BACK: Rgba = Rgba::new(0.05, 0.055, 0.065, 0.78);
+    pub const FRIEND_BAR: Rgba = Rgba::new(0.32, 0.76, 0.49, 0.96);
+    /// Tastenkapsel-Hintergrund (wie Hogwarts-Legacy-Prompts `[F]`, `[Esc]`).
+    pub const KEY_BG_TOP: Rgba = Rgba::new(0.11, 0.12, 0.14, 0.94);
+    pub const KEY_BG_BOT: Rgba = Rgba::new(0.05, 0.055, 0.065, 0.94);
+    /// Feine Text-Kontur (auf jedem Hintergrund sauber lesbar).
+    pub const OUTLINE: Rgba = Rgba::new(0.0, 0.0, 0.0, 0.96);
+    pub const SHADOW: Rgba = Rgba::new(0.0, 0.0, 0.0, 0.70);
 }
 
 /// Peso da fonte: no jogo, `Regular` = Roboto e `Bold` = Roboto Black (a fonte de campo de
@@ -105,7 +120,7 @@ pub struct TextStyle {
 }
 
 impl TextStyle {
-    /// Texto corrido: regular, com sombra.
+    /// Fließtext (`UI_FNT_Body`, normale Groß-/Kleinschreibung, weicher Schatten).
     pub const fn body(size: f32, color: Rgba) -> Self {
         Self {
             size,
@@ -117,7 +132,7 @@ impl TextStyle {
         }
     }
 
-    /// Destaque: negrito, com sombra.
+    /// Akzent-/Überschrift (`UI_FNT_Header`, Display-Serif in Kapitälchen/Großbuchstaben).
     pub const fn bold(size: f32, color: Rgba) -> Self {
         Self {
             weight: Weight::Bold,
@@ -125,12 +140,27 @@ impl TextStyle {
         }
     }
 
-    /// Sobre o cenário (sem painel atrás): negrito com contorno.
+    /// Überschrift im Hogwarts-Legacy-Stil (`UI_FNT_Header`, weicher Schatten).
+    pub const fn heading(size: f32, color: Rgba) -> Self {
+        Self::bold(size, color)
+    }
+
+    /// Über der Spielwelt: gut lesbare normale Groß-/Kleinschreibung (`UI_FNT_Body`) mit
+    /// weichem Schatten – nie ALL-CAPS-Display-Schrift und keine dicke Cartoon-Outline.
     pub const fn outlined(size: f32, color: Rgba) -> Self {
+        Self::body(size, color)
+    }
+
+    /// Hogwarts-Legacy-Untertitel-Stil (`UI_FNT_Body`, normale Groß-/Kleinschreibung,
+    /// satte schwarze Buchstabenkontur + feiner Schatten – komplett kastenfrei lesbar).
+    pub const fn subtitle(size: f32, color: Rgba) -> Self {
         Self {
+            size,
+            weight: Weight::Regular,
+            color,
             outline: Some(palette::OUTLINE),
-            shadow: false,
-            ..Self::bold(size, color)
+            shadow: true,
+            align: Align::Left,
         }
     }
 
@@ -139,13 +169,36 @@ impl TextStyle {
     }
 }
 
-/// Tamanhos de texto do HUD (altura da linha na tela virtual).
+/// Globale Layout- & Schrift-Konstanten für das gesamte Arcantia-HUD (1920×1080 virtuell).
+/// Jedes HUD-Element (Status, Partner, Quest-Tracker, Chat, Dialoge, Menüs, Prompts) bezieht
+/// seine Größen und Abstände zentral aus diesem Modul.
+pub mod theme {
+    pub const SCREEN_MARGIN: f32 = 22.0;
+    pub const PAD_X: f32 = 14.0;
+    pub const PAD_Y: f32 = 10.0;
+    pub const LINE_GAP: f32 = 6.0;
+    pub const HAIRLINE: f32 = 1.0;
+
+    pub const CHAT_WIDTH: f32 = 880.0;
+    pub const CHAT_LINE_H: f32 = 29.0;
+    pub const CHAT_FONT: f32 = 22.0;
+
+    pub const PROMPT_FONT: f32 = 20.0;
+    pub const PROMPT_KEY_FONT: f32 = 14.0;
+    pub const PROMPT_BADGE_H: f32 = 26.0;
+
+    pub const PANEL_WIDTH: f32 = 310.0;
+    pub const DIALOGUE_WIDTH: f32 = 760.0;
+    pub const TRAVEL_WIDTH: f32 = 620.0;
+}
+
+/// Klare, gestochen scharfe Schriftgrößen im Hogwarts-Legacy-Maßstab (virtuelle 1920×1080-Fläche).
 pub mod size {
-    pub const SMALL: f32 = 22.0;
-    pub const BODY: f32 = 26.0;
-    pub const LARGE: f32 = 30.0;
-    pub const TITLE: f32 = 36.0;
-    pub const HUGE: f32 = 64.0;
+    pub const SMALL: f32 = 17.0;
+    pub const BODY: f32 = 20.0;
+    pub const LARGE: f32 = 23.0;
+    pub const TITLE: f32 = 26.0;
+    pub const HUGE: f32 = 44.0;
 }
 
 /// Um comando de desenho.
@@ -200,6 +253,31 @@ pub enum DrawCmd {
         fill: Rgba,
         back: Rgba,
     },
+    /// Schwebender 3D-Interaktions-Hinweis direkt am NPC oder Objekt (wie im Originalspiel,
+    /// komplett ohne 2D-Kasten): Taste `[F4]` + konturierter Text.
+    WorldPrompt {
+        world: Vec3,
+        dy: f32,
+        key: String,
+        text: String,
+    },
+    /// Zentrierter, exakt vermessener Hogwarts-Legacy-Tasten-Prompt (`[F4] SPRECHEN MIT ...`,
+    /// `[F6] ZUM WIEDERERSCHEINEN`) im originalen „HOGSMEADE“-Look: weißer `UI_FNT_Header`-
+    /// Schriftzug mit feiner schwarzer Kontur + echte Blattgold-Schnörkel-Linie darunter,
+    /// komplett ohne grauen Kasten.
+    Prompt {
+        y: f32,
+        key: String,
+        text: String,
+    },
+    /// Originale Hogwarts-Legacy-Blattgold-Ornament-Linie (`K2_DrawTexture` mit Schnörkel links
+    /// und weichem Auslauf rechts, wie unter „HOGSMEADE“).
+    OrnamentLine {
+        x: f32,
+        y: f32,
+        w: f32,
+        alpha: f32,
+    },
 }
 
 /// Tudo o que o HUD desenha em um quadro.
@@ -209,9 +287,9 @@ pub struct HudFrame {
 }
 
 /// Altura da faixa de título dos painéis.
-pub const HEADER_HEIGHT: f32 = 44.0;
+pub const HEADER_HEIGHT: f32 = 42.0;
 /// Altura de uma linha de lista nos painéis.
-pub const ROW_HEIGHT: f32 = 34.0;
+pub const ROW_HEIGHT: f32 = 32.0;
 /// Margem interna dos painéis.
 pub const PAD: f32 = 14.0;
 
@@ -296,60 +374,98 @@ impl HudFrame {
         });
     }
 
-    /// Fundo de painel: corpo escuro, moldura dourada e cantos marcados.
-    pub fn frame_box(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        self.gradient(x, y, w, h, palette::PANEL_LIGHT, palette::PANEL);
-        self.border(x, y, w, h, 2.0, palette::FRAME_DIM);
-        // Cantos dourados (detalhe de moldura de pergaminho).
-        let c = 14.0;
-        for (cx, cy) in [
-            (x, y),
-            (x + w - c, y),
-            (x, y + h - 3.0),
-            (x + w - c, y + h - 3.0),
-        ] {
-            self.rect(cx, cy, c, 3.0, palette::FRAME);
-        }
-        for (cx, cy) in [
-            (x, y),
-            (x + w - 3.0, y),
-            (x, y + h - c),
-            (x + w - 3.0, y + h - c),
-        ] {
-            self.rect(cx, cy, 3.0, c, palette::FRAME);
-        }
+    pub fn world_prompt(
+        &mut self,
+        world: Vec3,
+        dy: f32,
+        key: impl Into<String>,
+        text: impl Into<String>,
+    ) {
+        self.commands.push(DrawCmd::WorldPrompt {
+            world,
+            dy,
+            key: key.into(),
+            text: text.into(),
+        });
     }
 
-    /// Painel com faixa de título e linhas (texto à esquerda, valor à direita). Devolve a altura.
+    pub fn prompt(&mut self, y: f32, key: impl Into<String>, text: impl Into<String>) {
+        self.commands.push(DrawCmd::Prompt {
+            y,
+            key: key.into(),
+            text: text.into(),
+        });
+    }
+
+    pub fn ornament_line(&mut self, x: f32, y: f32, w: f32, alpha: f32) {
+        self.commands.push(DrawCmd::OrnamentLine { x, y, w, alpha });
+    }
+
+    /// Kleines Hogwarts-Messing-Rauten-Ornament um den Mittelpunkt `(cx, cy)`.
+    pub fn diamond(&mut self, cx: f32, cy: f32, color: Rgba) {
+        self.rect(cx - 1.0, cy - 4.0, 2.0, 8.0, color);
+        self.rect(cx - 4.0, cy - 1.0, 8.0, 2.0, color);
+        self.rect(cx - 2.0, cy - 2.0, 4.0, 4.0, color);
+    }
+
+    /// Symmetrische Altmessing-Haarlinie mit zentraler Raute (Hogwarts-Legacy-Trenner).
+    pub fn hairline_centered(&mut self, cx: f32, y: f32, width: f32, color: Rgba) {
+        let half = width / 2.0;
+        let inner = half * 0.62;
+        // Äußerer zarter Auslauf + stärkerer Mittelteil + Raute in der Mitte.
+        self.rect(cx - half, y, width, 1.0, color.with_alpha(color.a * 0.35));
+        self.rect(cx - inner, y, inner * 2.0, 1.0, color.with_alpha(color.a * 0.85));
+        self.diamond(cx, y + 0.5, color);
+    }
+
+    /// Offene, rahmenlose Fläche im Hogwarts-Legacy-Handbuch-Stil:
+    /// sanft abgedunkelter Schleier + nur oben & unten eine hauchfeine `1 px`-Altmessing-Haarlinie
+    /// (keine eckigen Kästen und keine klobigen Ecken mehr).
+    pub fn frame_box(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.gradient(
+            x,
+            y,
+            w,
+            h,
+            palette::PANEL_LIGHT.with_alpha(0.74),
+            palette::PANEL.with_alpha(0.80),
+        );
+        self.rect(x, y, w, 1.0, palette::FRAME.with_alpha(0.75));
+        self.rect(x, y + h - 1.0, w, 1.0, palette::FRAME.with_alpha(0.75));
+    }
+
+    /// Schlankes Hogwarts-Seitenpanel (Spielerliste, Inventar): Überschrift in Altmessing,
+    /// feine Haarlinie, ruhige Zeilen mit rechtsbündigem Wert. Gibt die Gesamthöhe zurück.
     pub fn panel(&mut self, x: f32, y: f32, width: f32, title: &str, rows: &[Row]) -> f32 {
         let height = HEADER_HEIGHT + ROW_HEIGHT * rows.len() as f32 + PAD;
         self.frame_box(x, y, width, height);
         self.gradient(
-            x + 3.0,
-            y + 3.0,
-            width - 6.0,
-            HEADER_HEIGHT - 3.0,
+            x + 4.0,
+            y + 4.0,
+            width - 8.0,
+            HEADER_HEIGHT - 4.0,
             palette::HEADER_TOP,
             palette::HEADER_BOTTOM,
         );
-        self.rect(x + 3.0, y + HEADER_HEIGHT, width - 6.0, 2.0, palette::FRAME);
+        self.rect(x + 8.0, y + HEADER_HEIGHT, width - 16.0, 1.0, palette::FRAME);
+        self.diamond(x + 15.0, y + HEADER_HEIGHT / 2.0 + 1.0, palette::GOLD);
         self.text(
-            x + PAD,
+            x + 26.0,
             y + (HEADER_HEIGHT - size::LARGE) / 2.0 + 1.0,
             title,
-            TextStyle::bold(size::LARGE, palette::GOLD),
+            TextStyle::heading(size::LARGE, palette::GOLD),
         );
         let mut row_y = y + HEADER_HEIGHT + PAD / 2.0;
         for (i, row) in rows.iter().enumerate() {
             if i % 2 == 1 {
-                self.rect(x + 4.0, row_y, width - 8.0, ROW_HEIGHT, palette::STRIPE);
+                self.rect(x + 6.0, row_y, width - 12.0, ROW_HEIGHT, palette::STRIPE);
             }
             let text_y = row_y + (ROW_HEIGHT - size::BODY) / 2.0;
             self.text(
                 x + PAD,
                 text_y,
                 row.text.clone(),
-                TextStyle::bold(size::BODY, row.color),
+                TextStyle::body(size::BODY, row.color),
             );
             if let Some((value, color)) = &row.value {
                 self.text(
@@ -401,23 +517,18 @@ impl HudFrame {
         }
     }
 
-    /// Selo de tecla (`[E]`): caixa dourada com a letra. Devolve a largura usada.
+    /// Schlichte, edle Tastenkapsel im Hogwarts-Legacy-Stil (`[F4]`, `[F6]`, `[1]`):
+    /// dunkler Schiefer-Hintergrund, ein einzelner feiner `1 px`-Altmessing-Rand, klare Schrift.
     pub fn key_badge(&mut self, x: f32, y: f32, label: &str, height: f32) -> f32 {
-        let w = (text_width(label, height * 0.75, Weight::Bold) + 16.0).max(height);
-        self.gradient(
-            x,
-            y,
-            w,
-            height,
-            palette::GOLD,
-            palette::WARN.lerp(palette::HEADER_BOTTOM, 0.5),
-        );
-        self.border(x, y, w, height, 2.0, palette::HEADER_BOTTOM);
+        let font_size = (height * 0.56).max(12.0);
+        let w = (text_width(label, font_size, Weight::Bold) + 12.0).max(height);
+        self.rect(x, y, w, height, palette::KEY_BG_BOT);
+        self.border(x, y, w, height, 1.0, palette::FRAME);
         self.text(
             x + w / 2.0,
-            y + height * 0.125,
+            y + (height - font_size) / 2.0,
             label,
-            TextStyle::bold(height * 0.75, palette::HEADER_BOTTOM).align(Align::Center),
+            TextStyle::bold(font_size, palette::TEXT).align(Align::Center),
         );
         w
     }
@@ -449,14 +560,84 @@ pub fn bold_safe(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Largura aproximada de um texto na tela virtual (para montar caixas em volta). A camada
-/// gráfica mede de verdade para alinhar; aqui a conta erra para mais, nunca para menos.
+/// Largura aproximada de um texto na tela virtual (para montar caixas e quebras de linha).
+/// A camada gráfica mede de verdade para alinhar; aqui a conta erra ligeiramente para mais,
+/// para nenhum texto vazar para fora dos painéis.
 pub fn text_width(text: &str, size: f32, weight: Weight) -> f32 {
     let per_char = match weight {
-        Weight::Regular => 0.52,
-        Weight::Bold => 0.62,
+        Weight::Regular => 0.56,
+        Weight::Bold => 0.64,
     };
     text.chars().count() as f32 * size * per_char
+}
+
+/// Bricht einen langen Text an Wortgrenzen auf maximal `max_width` virtuelle Pixel um,
+/// damit im gesamten HUD (Chat, Dialoge, Quest-Tracker, Hinweise) niemals Text aus einem
+/// Panel überläuft.
+pub fn wrap_lines(text: &str, max_width: f32, font_size: f32, weight: Weight) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let char_w = (font_size
+        * match weight {
+            Weight::Regular => 0.56,
+            Weight::Bold => 0.64,
+        })
+    .max(1.0);
+    let max_chars = ((max_width / char_w).floor() as usize).max(8);
+
+    let mut out = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        let mut current_len = 0usize;
+        for word in paragraph.split_whitespace() {
+            let word_len = word.chars().count();
+            if current.is_empty() {
+                if word_len <= max_chars {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    // Sehr langes Einzelwort hart trennen, damit es nie überläuft.
+                    let mut buf = String::new();
+                    for ch in word.chars() {
+                        buf.push(ch);
+                        if buf.chars().count() >= max_chars {
+                            out.push(std::mem::take(&mut buf));
+                        }
+                    }
+                    current = buf;
+                    current_len = current.chars().count();
+                }
+            } else if current_len + 1 + word_len <= max_chars {
+                current.push(' ');
+                current.push_str(word);
+                current_len += 1 + word_len;
+            } else {
+                out.push(std::mem::take(&mut current));
+                if word_len <= max_chars {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    let mut buf = String::new();
+                    for ch in word.chars() {
+                        buf.push(ch);
+                        if buf.chars().count() >= max_chars {
+                            out.push(std::mem::take(&mut buf));
+                        }
+                    }
+                    current = buf;
+                    current_len = current.chars().count();
+                }
+            }
+        }
+        if !current.is_empty() || paragraph.is_empty() {
+            out.push(current);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
 }
 
 /// Converte coordenadas virtuais para a tela real.
@@ -557,5 +738,18 @@ mod tests {
     fn lerp_mixes_colors() {
         let c = Rgba::new(0.0, 0.0, 0.0, 0.0).lerp(Rgba::new(1.0, 0.5, 0.0, 1.0), 0.5);
         assert_eq!(c, Rgba::new(0.5, 0.25, 0.0, 0.5));
+    }
+
+    #[test]
+    fn wrap_lines_keeps_long_chat_inside_box() {
+        let long = "Ziel: Öffnet die Versteckte Truhe von Hogsmeade (0/1) | Schnellreise: /tpquest | Zum Partner: /zusammen";
+        let lines = wrap_lines(long, 600.0, 19.0, Weight::Regular);
+        assert!(lines.len() >= 2, "{lines:?}");
+        for l in &lines {
+            assert!(
+                text_width(l, 19.0, Weight::Regular) <= 620.0,
+                "Zeile zu breit: {l}"
+            );
+        }
     }
 }

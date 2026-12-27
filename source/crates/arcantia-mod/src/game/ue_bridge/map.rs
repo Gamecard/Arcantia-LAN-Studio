@@ -170,6 +170,9 @@ pub(super) struct MapActors {
     warned: HashSet<String>,
     known: Option<KnownClasses>,
     ops: Vec<Op>,
+    /// Zurückgestellte Spawns (z. B. während aktivem FastTravel), damit kein Objekt dauerhaft
+    /// in `Presence::Fallback` steckenbleibt.
+    deferred: Arc<Mutex<Vec<Op>>>,
     tx: mpsc::Sender<Spawned>,
     rx: mpsc::Receiver<Spawned>,
     /// Respostas prontas sem passar pela game thread (classe inexistente).
@@ -187,6 +190,7 @@ impl MapActors {
             warned: HashSet::new(),
             known: None,
             ops: Vec::new(),
+            deferred: Arc::new(Mutex::new(Vec::new())),
             tx,
             rx,
             immediate: Vec::new(),
@@ -316,6 +320,9 @@ impl MapActors {
 
     /// Fim da sessão: destrói todos os atores do mapa agora.
     pub fn clear(&mut self, world_context: Option<ObjectPtr>) {
+        if let Ok(mut def) = self.deferred.lock() {
+            def.clear();
+        }
         self.ops.retain(|op| matches!(op, Op::Destroy { .. }));
         let all: Vec<(ObjectPtr, (u32, u32))> = with_owned(|owned| {
             let list = owned
@@ -336,6 +343,13 @@ impl MapActors {
 
     /// Envia o lote do tick para a game thread.
     pub fn flush(&mut self, world_context: Option<ObjectPtr>) {
+        if let Ok(mut def) = self.deferred.lock()
+            && !def.is_empty()
+        {
+            let mut restored = std::mem::take(&mut *def);
+            restored.append(&mut self.ops);
+            self.ops = restored;
+        }
         if self.ops.is_empty() {
             return;
         }
@@ -363,10 +377,11 @@ impl MapActors {
         let ops = std::mem::take(&mut self.ops);
         let engine = Arc::clone(&self.engine);
         let tx = self.tx.clone();
+        let deferred = Arc::clone(&self.deferred);
         let in_flight = Arc::clone(&self.in_flight);
         in_flight.fetch_add(1, Ordering::AcqRel);
         hooks::run_on_game_thread(move || {
-            execute(&engine, world_context, known, ops, &tx);
+            execute(&engine, world_context, known, ops, &tx, &deferred);
             in_flight.fetch_sub(1, Ordering::AcqRel);
         });
     }
@@ -458,8 +473,10 @@ fn execute(
     known: KnownClasses,
     ops: Vec<Op>,
     tx: &mpsc::Sender<Spawned>,
+    deferred: &Arc<Mutex<Vec<Op>>>,
 ) {
     let context = world_context.filter(|c| engine.is_live(*c));
+    let mut still_fast_travelling = false;
     for op in ops {
         match op {
             Op::Destroy { actor, name } => {
@@ -484,7 +501,19 @@ fn execute(
                 class_name,
                 info,
             } => {
-                let result = spawn_object_now(engine, context, known, class, &info);
+                if still_fast_travelling || calls::is_fast_traveling_now(engine) {
+                    still_fast_travelling = true;
+                    if let Ok(mut def) = deferred.lock() {
+                        def.push(Op::Spawn {
+                            ticket,
+                            class,
+                            class_name,
+                            info,
+                        });
+                    }
+                    continue;
+                }
+                let result = spawn_object_now(engine, context, known, class, &class_name, &info);
                 let actor = match result {
                     Ok(actor) => object_name(actor).map(|name| (actor, name, class_name)),
                     Err(e) => {
@@ -513,6 +542,7 @@ fn spawn_object_now(
     context: Option<ObjectPtr>,
     known: KnownClasses,
     class: ClassRef,
+    class_name: &str,
     info: &MapObjectInfo,
 ) -> Result<ObjectPtr> {
     let Some(context) = context else {
@@ -520,15 +550,41 @@ fn spawn_object_now(
     };
     let class = match class {
         ClassRef::Loaded(class) if engine.is_live(class) => class,
-        ClassRef::Loaded(_) => bail!("a classe foi descarregada"),
+        ClassRef::Loaded(_) => {
+            if let Some(path) = engine.names.blueprint_path(class_name) {
+                calls::load_class_now(engine, &path)?
+            } else {
+                bail!("a classe foi descarregada");
+            }
+        }
         ClassRef::Path(path) => calls::load_class_now(engine, &path)?,
     };
+    let mut transform = info.transform.clone();
+    if matches!(
+        info.kind,
+        MapObjectKind::Chest { .. }
+            | MapObjectKind::Waypoint { .. }
+            | MapObjectKind::Teleport { .. }
+            | MapObjectKind::Prop { .. }
+    ) && let Some(ground_z) = calls::trace_ground_z_now(engine, context, transform.position)
+    {
+        let diff = (ground_z - transform.position.z).abs();
+        if diff > 1.0 {
+            info!(
+                object = info.id,
+                z_toml = transform.position.z,
+                z_ground = ground_z,
+                "Map-Objekt auf echten Boden ausgerichtet"
+            );
+        }
+        transform.position.z = ground_z;
+    }
     let actor = spawn_actor_now(
         engine,
         context,
         known,
         class,
-        &info.transform,
+        &transform,
         spawn_collision(&info.kind),
     )?;
     apply_state_now(engine, known, actor, &info.kind, false)?;

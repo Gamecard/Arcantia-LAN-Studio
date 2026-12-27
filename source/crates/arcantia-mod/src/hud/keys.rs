@@ -51,11 +51,15 @@ impl Key {
         Some(key)
     }
 
-    /// Dígito 1–9 desta tecla (linha de números do teclado), se for um.
+    /// Dígito 1–9 desta tecla (linha de números do teclado ou teclado numérico), se for um.
     pub fn digit(self) -> Option<usize> {
-        (0x31..=0x39)
-            .contains(&self.0)
-            .then(|| usize::from(self.0 - 0x30))
+        if (0x31..=0x39).contains(&self.0) {
+            Some(usize::from(self.0 - 0x30))
+        } else if (0x61..=0x69).contains(&self.0) {
+            Some(usize::from(self.0 - 0x60))
+        } else {
+            None
+        }
     }
 
     /// Nome curto para exibir no HUD.

@@ -32,6 +32,9 @@ const QUEUE_MAX: usize = 256;
 
 static ORIGINAL: AtomicIsize = AtomicIsize::new(0);
 static CAPTURE: AtomicBool = AtomicBool::new(false);
+/// Fängt gezielt nur Ziffern 1–9 ab (z. B. beim Kaufen in einem nativen Hogwarts-Legacy-Shop-Popup),
+/// damit Zauber auf 1–4 nicht ausgelöst werden, während OK / Esc / Enter normal ans Spiel gehen.
+static CAPTURE_DIGITS: AtomicBool = AtomicBool::new(false);
 static EVENTS: Mutex<Vec<InputEvent>> = Mutex::new(Vec::new());
 
 /// `true` se a janela do jogo já foi subclassificada.
@@ -79,6 +82,11 @@ pub fn set_capture(capture: bool) {
     CAPTURE.store(capture, Ordering::Release);
 }
 
+/// Schaltet das gezielte Abfangen der Zifferntasten 1–9 (für Shop-Käufe im nativen Popup) ein/aus.
+pub fn set_digit_capture(capture: bool) {
+    CAPTURE_DIGITS.store(capture, Ordering::Release);
+}
+
 /// Eventos desde a última chamada.
 pub fn drain() -> Vec<InputEvent> {
     EVENTS
@@ -117,15 +125,17 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// Decide se a mensagem fica com o HUD (`true` = não repassar ao jogo).
 fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     let capture = CAPTURE.load(Ordering::Acquire);
+    let capture_digits = CAPTURE_DIGITS.load(Ordering::Acquire);
     match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let repeat = (lparam >> 30) & 1 != 0;
             let key = Key(u16::try_from(wparam & 0xFFFF).unwrap_or(0));
+            let swallow = capture || (capture_digits && key.digit().is_some());
             // Backspace se repete (apagar segurando); o resto, só o primeiro toque.
             if !repeat || (capture && key == Key::BACKSPACE) {
                 push(InputEvent::KeyDown(key));
             }
-            capture
+            swallow
         }
         WM_CHAR if capture => {
             if let Some(c) = u32::try_from(wparam)

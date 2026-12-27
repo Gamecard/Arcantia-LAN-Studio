@@ -21,7 +21,7 @@ use arcantia_protocol::{
 
 use self::draw::{
     Align, HudFrame, Rgba, Row, TextStyle, VIRTUAL_HEIGHT, VIRTUAL_WIDTH, Weight, palette, size,
-    text_width,
+    theme, wrap_lines,
 };
 use self::keys::{Key, KeyBindings};
 use crate::sync::map::{MapLabel, ZoneChange};
@@ -75,11 +75,13 @@ pub enum InteractAction {
     Object { id: MapObjectId, travel: bool },
 }
 
-/// Dica de interação no centro da tela (o mais perto entre NPCs e objetos do mapa).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Interaktions-Hinweis am nächsten NPC oder Kartenobjekt (mit optionaler 3D-Weltposition
+/// für schwebende Callouts direkt am Ziel wie im Originalspiel).
+#[derive(Debug, Clone, PartialEq)]
 pub struct InteractHint {
     pub action: InteractAction,
     pub text: String,
+    pub world: Option<Vec3>,
 }
 
 /// Faixa de entrada/saída de zona.
@@ -156,6 +158,45 @@ pub struct Nameplate {
     pub health: Option<f32>,
 }
 
+/// Kompakter Koop-Partner-Status für die dezente Anzeige unter dem eigenen HUD oben links
+/// sowie den Partner-Kompass am oberen Bildschirmrand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartnerStatus {
+    pub name: String,
+    /// Lebensanteil `0.0..=1.0`, sofern bekannt.
+    pub health: Option<f32>,
+    /// Entfernung zum eigenen Charakter in Metern, sofern Positionen bekannt sind.
+    pub distance_m: Option<u32>,
+    /// Relativer Richtungswinkel zum Partner in Grad (`(-180..=180]`, `0°` = direkt voraus,
+    /// `+90°` = rechts, `-90°` = links, `±180°` = hinter uns).
+    pub relative_bearing_deg: Option<f32>,
+    /// Höhenunterschied zum Partner in Metern (`+` = höher, `-` = tiefer).
+    pub height_diff_m: Option<i32>,
+}
+
+/// Kompakter Koop-Quest-Tracker im HUD (gespeist vom Server über `[QUEST] Titel || Ziel`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestTracker {
+    pub title: String,
+    pub goal: String,
+}
+
+/// Berechnet den relativen Winkel in Grad `(-180..=180]` von `from` (Blickrichtung `from_yaw_deg`)
+/// zu `to` im UE4-Koordinatensystem (`yaw=0` = `+X`, `yaw=+90` = `+Y` rechts).
+pub fn relative_bearing_deg(from: Vec3, from_yaw_deg: f32, to: Vec3) -> f32 {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    if dx * dx + dy * dy < 1e-4 {
+        return 0.0;
+    }
+    let target_yaw = dy.atan2(dx).to_degrees();
+    let mut rel = (target_yaw - from_yaw_deg).rem_euclid(360.0);
+    if rel > 180.0 {
+        rel -= 360.0;
+    }
+    rel
+}
+
 #[derive(Debug)]
 pub struct Hud {
     bindings: KeyBindings,
@@ -167,6 +208,9 @@ pub struct Hud {
     input: Option<String>,
     notifications: VecDeque<Notification>,
     players: Vec<String>,
+    partners: Vec<PartnerStatus>,
+    quest: Option<QuestTracker>,
+    duel_active: bool,
     show_players: bool,
     show_inventory: bool,
     vitals: Option<Vitals>,
@@ -200,6 +244,9 @@ impl Hud {
             input: None,
             notifications: VecDeque::new(),
             players: Vec::new(),
+            partners: Vec::new(),
+            quest: None,
+            duel_active: false,
             show_players: false,
             show_inventory: false,
             vitals: None,
@@ -221,6 +268,10 @@ impl Hud {
 
     pub fn bindings(&self) -> KeyBindings {
         self.bindings
+    }
+
+    pub fn gold(&self) -> u64 {
+        self.inventory.gold
     }
 
     // ----- estado vindo do runtime -----
@@ -254,7 +305,12 @@ impl Hud {
 
     /// Mensagem de chat de um jogador.
     pub fn chat(&mut self, from: &str, text: &str, now: Instant) {
-        self.push_line(Some(from.to_owned()), text.to_owned(), palette::TEXT, now);
+        self.push_line(
+            Some(from.to_owned()),
+            text.to_owned(),
+            palette::SUBTITLE_TEXT,
+            now,
+        );
     }
 
     /// Mensagens antigas, recebidas ao entrar. Numa reconexão, as que já estão na tela são puladas.
@@ -301,9 +357,42 @@ impl Hud {
         });
     }
 
+    /// Übergibt ausstehende Benachrichtigungen an das native Spiel-UI (`AddTextTickerNotification`)
+    /// und entfernt sie aus der 2D-Toast-Liste, sobald das Spiel sie übernommen hat.
+    pub fn forward_notifications(&mut self, mut emit_native: impl FnMut(&str) -> bool) {
+        self.notifications.retain(|n| !emit_native(&n.text));
+    }
+
     pub fn set_players(&mut self, mut names: Vec<String>) {
         names.sort_by_key(|n| n.to_lowercase());
         self.players = names;
+    }
+
+    /// Aktualisiert die kompakte Koop-Partner-Liste (Name, Leben, Entfernung, Richtung).
+    pub fn set_partners(&mut self, mut partners: Vec<PartnerStatus>) {
+        partners.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.partners = partners;
+    }
+
+    /// Aktualisiert den kompakten Koop-Quest-Tracker im HUD.
+    pub fn set_quest(&mut self, title: impl Into<String>, goal: impl Into<String>) {
+        let title = title.into().trim().to_owned();
+        let goal = goal.into().trim().to_owned();
+        if title.is_empty() && goal.is_empty() {
+            self.quest = None;
+        } else {
+            self.quest = Some(QuestTracker { title, goal });
+        }
+    }
+
+    /// Blendet den Koop-Quest-Tracker aus.
+    pub fn clear_quest(&mut self) {
+        self.quest = None;
+    }
+
+    /// Zeigt im HUD an, ob gerade ein freundschaftliches Zauberduell aktiv ist.
+    pub fn set_duel_active(&mut self, active: bool) {
+        self.duel_active = active;
     }
 
     pub fn set_vitals(&mut self, vitals: Vitals) {
@@ -362,6 +451,7 @@ impl Hud {
         self.interact = target.map(|(entity, name)| InteractHint {
             action: InteractAction::Npc(entity),
             text: format!("{} {name}", crate::lang::t("Sprechen mit", "Talk to")),
+            world: None,
         });
     }
 
@@ -612,6 +702,7 @@ impl Hud {
         self.draw_map_labels(&mut f);
         self.draw_nameplates(&mut f);
         self.draw_status(&mut f, now);
+        self.draw_partner_compass(&mut f);
         self.draw_zone_banner(&mut f, now);
         self.draw_notifications(&mut f, now);
         self.draw_chat(&mut f, now);
@@ -633,8 +724,8 @@ impl Hud {
         }
     }
 
-    /// Faixa de zona: nome grande no alto, com o resumo das regras embaixo; some no último
-    /// segundo.
+    /// Zonen-Banner im Hogwarts-Legacy-Stil: komplett ohne Kasten, nur weich eingeblendeter
+    /// Pergament-Titel, hauchfeine zentrierte Linie und ruhiger Untertitel.
     fn draw_zone_banner(&self, f: &mut HudFrame, now: Instant) {
         let Some(banner) = self.zone_banner.as_ref().filter(|b| b.until > now) else {
             return;
@@ -644,47 +735,30 @@ impl Hud {
             .saturating_duration_since(now)
             .as_secs_f32()
             .min(1.0);
-        let y = 300.0;
-        let width = 900.0;
-        let x = (VIRTUAL_WIDTH - width) / 2.0;
-        f.gradient(
-            x,
-            y,
-            width,
-            110.0,
-            palette::PANEL.with_alpha(0.0),
-            palette::PANEL.with_alpha(0.7 * fade),
-        );
-        f.rect(
-            x,
-            y + 108.0,
-            width,
-            2.0,
-            palette::FRAME_DIM.with_alpha(fade),
-        );
+        let y = 248.0;
+        let cx = VIRTUAL_WIDTH / 2.0;
         f.text(
-            VIRTUAL_WIDTH / 2.0,
-            y + 14.0,
+            cx,
+            y,
             banner.title.clone(),
-            TextStyle::outlined(size::TITLE + 8.0, palette::GOLD.with_alpha(fade))
-                .align(Align::Center),
+            TextStyle::heading(32.0, palette::TEXT.with_alpha(fade)).align(Align::Center),
         );
+        f.ornament_line(cx - 210.0, y + 40.0, 420.0, fade);
         if let Some((text, color)) = &banner.subtitle {
             f.text(
-                VIRTUAL_WIDTH / 2.0,
-                y + 66.0,
+                cx,
+                y + 60.0,
                 text.clone(),
-                TextStyle::outlined(size::BODY, color.with_alpha(fade)).align(Align::Center),
+                TextStyle::body(size::SMALL, color.with_alpha(fade)).align(Align::Center),
             );
         }
     }
 
-    /// Nomes sobre a cabeça: nome em negrito com contorno, nível das criaturas e barra de vida
-    /// de quem está ferido (ou é hostil).
+    /// Namensplaketten im Hogwarts-Legacy-Stil: dezentere Schrift und schlanke 5-px-HP-Leiste.
     fn draw_nameplates(&self, f: &mut HudFrame) {
         for plate in &self.nameplates {
             let color = match plate.kind {
-                PlateKind::Player => palette::INFO,
+                PlateKind::Player => palette::TEXT,
                 PlateKind::Npc => palette::GOLD,
                 PlateKind::Creature { hostile: true } => palette::BAD,
                 PlateKind::Creature { hostile: false } => palette::WARN,
@@ -695,7 +769,7 @@ impl Hud {
             };
             f.world_text(
                 plate.world,
-                -34.0,
+                -28.0,
                 text,
                 TextStyle::outlined(size::SMALL, color).align(Align::Center),
             );
@@ -706,7 +780,7 @@ impl Hud {
                 } else {
                     palette::FRIEND_BAR
                 };
-                f.world_bar(plate.world, -8.0, 120.0, 9.0, health, fill);
+                f.world_bar(plate.world, -6.0, 102.0, 5.0, health, fill);
             }
         }
     }
@@ -753,8 +827,9 @@ impl Hud {
             ),
         };
 
-        // 1) Sanfter, nach rechts komplett ausblendender Schatten-Schleier (kein Kasten!).
-        const FADE_STEPS: usize = 12;
+        // 1) Sanfter, nach rechts komplett ausblendender Schatten-Schleier (8 weiche Streifen,
+        // kaum DrawRect-Last, aber ohne sichtbare Stufen).
+        const FADE_STEPS: usize = 8;
         let step_w = w / FADE_STEPS as f32;
         for i in 0..FADE_STEPS {
             let t = i as f32 / (FADE_STEPS - 1) as f32;
@@ -794,7 +869,7 @@ impl Hud {
             x + 22.0,
             y + 3.0,
             title,
-            TextStyle::outlined(19.0, title_color),
+            TextStyle::heading(19.0, title_color),
         );
         if self.level > 0 {
             let lvl = if crate::lang::is_en() {
@@ -875,49 +950,267 @@ impl Hud {
             ));
         }
         f.spans(x + 10.0, y + 44.0, spans);
+
+        // 7) Kompakte Koop-Partner-Zeilen direkt darunter (nur sichtbar, wenn Mitspieler online sind).
+        let mut py = y + h + 8.0;
+        if self.duel_active {
+            let dh = 22.0;
+            let dw = 200.0;
+            f.gradient(
+                x,
+                py,
+                dw,
+                dh,
+                Rgba::new(0.42, 0.10, 0.08, 0.88),
+                Rgba::new(0.22, 0.05, 0.04, 0.88),
+            );
+            f.border(x, py, dw, dh, 1.0, BRASS.with_alpha(0.85));
+            f.text(
+                x + dw / 2.0,
+                py + 2.0,
+                crate::lang::t("ZAUBERDUELL AKTIV", "WIZARD DUEL ACTIVE"),
+                TextStyle::outlined(14.0, palette::GOLD).align(Align::Center),
+            );
+            py += dh + 6.0;
+        }
+        for partner in self.partners.iter().take(3) {
+            let ph = 32.0;
+            let pw = 252.0;
+            let p_step = pw / FADE_STEPS as f32;
+            for i in 0..FADE_STEPS {
+                let t = i as f32 / (FADE_STEPS - 1) as f32;
+                let alpha = 0.34 * (1.0 - t) * (1.0 - t);
+                if alpha > 0.01 {
+                    f.rect(
+                        x + i as f32 * p_step,
+                        py,
+                        p_step + 0.5,
+                        ph,
+                        Rgba::new(0.03, 0.03, 0.035, alpha),
+                    );
+                }
+            }
+            let p_hp = partner.health.unwrap_or(1.0).clamp(0.0, 1.0);
+            let p_dot = if p_hp <= 0.01 {
+                palette::BAD
+            } else {
+                EMERALD_TOP
+            };
+            // Mini-Kompass (11×11 px): Altmessing-Rahmen + smaragdgrüner Richtungszeiger zum Partner.
+            let cx = x + 12.0;
+            let cy = py + 11.0;
+            if let Some(rel_deg) = partner.relative_bearing_deg {
+                f.border(cx - 5.5, cy - 5.5, 11.0, 11.0, 1.0, BRASS.with_alpha(0.65));
+                f.rect(cx - 1.0, cy - 1.0, 2.0, 2.0, MUTED_PARCH.with_alpha(0.6));
+                let rad = rel_deg.to_radians();
+                let ox = rad.sin() * 4.0;
+                let oy = -rad.cos() * 4.0;
+                f.rect(cx + ox - 1.5, cy + oy - 1.5, 3.0, 3.0, p_dot);
+            } else {
+                f.rect(cx - 2.0, cy - 2.0, 4.0, 4.0, p_dot);
+            }
+            f.text(
+                x + 24.0,
+                py + 1.0,
+                partner.name.clone(),
+                TextStyle::outlined(14.0, PARCHMENT),
+            );
+            let right_label = if p_hp <= 0.01 {
+                crate::lang::t("Besiegt", "Down").to_owned()
+            } else if let Some(m) = partner.distance_m {
+                match partner.height_diff_m {
+                    Some(dz) if dz >= 4 => format!("{m} m  +{dz}m"),
+                    Some(dz) if dz <= -4 => format!("{m} m  {dz}m"),
+                    _ => format!("{m} m"),
+                }
+            } else {
+                format!("{:.0}%", p_hp * 100.0)
+            };
+            let right_color = if p_hp <= 0.01 {
+                palette::BAD
+            } else {
+                MUTED_PARCH
+            };
+            f.text(
+                x + pw - 10.0,
+                py + 2.0,
+                right_label,
+                TextStyle::outlined(13.0, right_color).align(Align::Right),
+            );
+            let pb_x = x + 24.0;
+            let pb_y = py + 21.0;
+            let pb_w = 166.0;
+            let pb_h = 5.0;
+            f.rect(pb_x, pb_y, pb_w, pb_h, HP_BG);
+            if p_hp > 0.0 {
+                f.gradient(pb_x, pb_y, pb_w * p_hp, pb_h, EMERALD_TOP, EMERALD_BOT);
+            }
+            f.border(pb_x, pb_y, pb_w, pb_h, 1.0, BRASS.with_alpha(0.45));
+            py += ph + 4.0;
+        }
+
+        // 8) Kompakter Koop-Quest-Tracker direkt unter den Partner-Zeilen (mit sauberem Umbruch).
+        if let Some(quest) = &self.quest {
+            py += 4.0;
+            let qw = 360.0;
+            let goal_lines = if quest.goal.is_empty() {
+                Vec::new()
+            } else {
+                wrap_lines(&quest.goal, qw - 32.0, 14.0, Weight::Regular)
+                    .into_iter()
+                    .take(2)
+                    .collect()
+            };
+            let qh = 26.0 + goal_lines.len() as f32 * 18.0 + if goal_lines.is_empty() { 2.0 } else { 4.0 };
+            let q_step = qw / FADE_STEPS as f32;
+            for i in 0..FADE_STEPS {
+                let t = i as f32 / (FADE_STEPS - 1) as f32;
+                let alpha = 0.38 * (1.0 - t) * (1.0 - t);
+                if alpha > 0.01 {
+                    f.rect(
+                        x + i as f32 * q_step,
+                        py,
+                        q_step + 0.5,
+                        qh,
+                        Rgba::new(0.03, 0.03, 0.035, alpha),
+                    );
+                }
+            }
+            // Kleine Altmessing-Raute + Titel + umgebrochenes Ziel.
+            f.rect(x + 9.0, py + 7.0, 2.0, 6.0, BRASS);
+            f.rect(x + 7.0, py + 9.0, 6.0, 2.0, BRASS);
+            f.text(
+                x + 20.0,
+                py + 2.0,
+                quest.title.clone(),
+                TextStyle::heading(14.0, palette::GOLD),
+            );
+            for (idx, line) in goal_lines.into_iter().enumerate() {
+                f.text(
+                    x + 20.0,
+                    py + 21.0 + idx as f32 * 18.0,
+                    line,
+                    TextStyle::body(14.0, PARCHMENT),
+                );
+            }
+        }
     }
 
-    /// Avisos no topo, ao centro: cartão com faixa colorida à esquerda; somem no último segundo.
+    /// Schlanker Koop-Partner-Kompass am oberen Bildschirmrand (zentriert).
+    /// Zeigt die relative Richtung und Entfernung jedes Mitspielers im Sichtfeld (±85°),
+    /// bzw. geklemmt mit `<` / `>` am Rand, wenn der Partner hinter einem steht.
+    fn draw_partner_compass(&self, f: &mut HudFrame) {
+        let tracked: Vec<&PartnerStatus> = self
+            .partners
+            .iter()
+            .filter(|p| p.relative_bearing_deg.is_some())
+            .take(3)
+            .collect();
+        if tracked.is_empty() {
+            return;
+        }
+        const BRASS: Rgba = Rgba::new(0.82, 0.69, 0.40, 1.0);
+        const EMERALD: Rgba = Rgba::new(0.32, 0.82, 0.52, 0.98);
+        const PARCHMENT: Rgba = Rgba::new(0.95, 0.92, 0.84, 1.0);
+
+        let w = 360.0;
+        let x = (VIRTUAL_WIDTH - w) / 2.0;
+        let y = 10.0;
+        let cx = x + w / 2.0;
+
+        // Sanfter Hintergrundstreifen + Altmessing-Haarlinie + Mittelmarkierung.
+        f.rect(x, y, w, 24.0, Rgba::new(0.03, 0.03, 0.035, 0.46));
+        f.rect(x + 12.0, y + 11.0, w - 24.0, 1.0, BRASS.with_alpha(0.55));
+        f.rect(cx - 1.0, y + 6.0, 2.0, 10.0, BRASS.with_alpha(0.75));
+        // Viertel-Teilstriche (-45° / +45°).
+        f.rect(cx - w * 0.22, y + 8.0, 1.0, 6.0, BRASS.with_alpha(0.45));
+        f.rect(cx + w * 0.22, y + 8.0, 1.0, 6.0, BRASS.with_alpha(0.45));
+
+        let half_span = (w / 2.0) - 24.0;
+        for (idx, p) in tracked.iter().enumerate() {
+            let Some(rel) = p.relative_bearing_deg else {
+                continue;
+            };
+            let clamped = rel.clamp(-85.0, 85.0);
+            let mx = cx + (clamped / 85.0) * half_span;
+            let marker_color = if p.health.unwrap_or(1.0) <= 0.01 {
+                palette::BAD
+            } else {
+                EMERALD
+            };
+            // Smaragdgrüne Raute auf dem Kompass-Balken.
+            f.rect(mx - 3.0, y + 8.0, 6.0, 6.0, marker_color);
+            f.border(mx - 4.0, y + 7.0, 8.0, 8.0, 1.0, BRASS.with_alpha(0.85));
+
+            let dist = p.distance_m.map_or(String::new(), |m| format!(" {m}m"));
+            let arrow = if rel < -85.0 {
+                "< "
+            } else if rel > 85.0 {
+                " >"
+            } else {
+                ""
+            };
+            let label = if rel < -85.0 {
+                format!("{arrow}{}{dist}", p.name)
+            } else {
+                format!("{}{dist}{arrow}", p.name)
+            };
+            // Beschriftung knapp unterhalb des Balkens (bei mehreren Partnern leicht gestaffelt).
+            let ly = y + 24.0 + (idx as f32) * 14.0;
+            f.text(
+                mx,
+                ly,
+                label,
+                TextStyle::outlined(12.0, PARCHMENT).align(Align::Center),
+            );
+        }
+    }
+
+    /// Benachrichtigungen oben mittig im Hogwarts-Legacy-Stil:
+    /// schmaler Obsidian-Schleier, feine 1-px-Altmessing-Linien, kleine Raute links und
+    /// ruhiger Pergament-Text.
     fn draw_notifications(&self, f: &mut HudFrame, now: Instant) {
-        let width = 680.0;
+        let width = 560.0;
         let x = (VIRTUAL_WIDTH - width) / 2.0;
-        let mut y = 28.0;
-        let h = 48.0;
+        let mut y = 56.0;
+        let h = 34.0;
         for n in self.notifications.iter().filter(|n| n.until > now) {
             let left = n.until.saturating_duration_since(now).as_secs_f32();
             let fade = left.min(1.0);
-            let color = n.kind.color();
+            let accent = n.kind.color();
             f.gradient(
                 x,
                 y,
                 width,
                 h,
-                palette::PANEL_LIGHT.with_alpha(0.85 * fade),
-                palette::PANEL.with_alpha(0.85 * fade),
+                palette::PANEL_LIGHT.with_alpha(0.78 * fade),
+                palette::PANEL.with_alpha(0.78 * fade),
             );
-            f.rect(x, y, 8.0, h, color.with_alpha(fade));
-            f.border(
+            f.rect(x, y, width, 1.0, palette::FRAME.with_alpha(0.55 * fade));
+            f.rect(
                 x,
-                y,
+                y + h - 1.0,
                 width,
-                h,
-                2.0,
-                palette::FRAME_DIM.with_alpha(0.35 * fade),
+                1.0,
+                palette::FRAME.with_alpha(0.55 * fade),
             );
+            f.diamond(x + 16.0, y + h / 2.0, accent.with_alpha(fade));
             f.text(
-                x + width / 2.0 + 4.0,
-                y + (h - size::LARGE) / 2.0,
+                x + width / 2.0 + 6.0,
+                y + (h - 17.0) / 2.0,
                 n.text.clone(),
-                TextStyle::outlined(size::LARGE, color.with_alpha(fade)).align(Align::Center),
+                TextStyle::outlined(17.0, palette::TEXT.with_alpha(fade)).align(Align::Center),
             );
-            y += h + 8.0;
+            y += h + 6.0;
         }
     }
 
-    /// Chat acima do minimapa do jogo: autor em negrito dourado, mensagem em texto corrido.
+    /// Chat links über der Minimap im originalen Hogwarts-Legacy-Untertitel-Stil:
+    /// komplett kastenfrei direkt über der Spielwelt, Sprechername in warmem Pergamentgold,
+    /// Nachricht in hellem Elfenbein-Steingrau, beides mit klarer schwarzer Kontur.
     fn draw_chat(&self, f: &mut HudFrame, now: Instant) {
         let open = self.input.is_some();
-        let lines: Vec<&ChatLine> = if open {
+        let src_lines: Vec<&ChatLine> = if open {
             self.chat.iter().rev().take(CHAT_VISIBLE_OPEN).collect()
         } else {
             self.chat
@@ -927,65 +1220,141 @@ impl Hud {
                 .filter(|l| now.saturating_duration_since(l.at) < CHAT_FADE)
                 .collect()
         };
-        let rows = lines.len() + usize::from(open);
+        if src_lines.is_empty() && !open {
+            return;
+        }
+        let x = theme::SCREEN_MARGIN + 6.0;
+        let width = theme::CHAT_WIDTH;
+        let line_h = theme::CHAT_LINE_H;
+        let font = theme::CHAT_FONT;
+        let inner_w = width;
+
+        // Jede Nachricht an Wortgrenzen auf `inner_w` umbrechen — komplett ohne Kasten.
+        let mut visual: Vec<Vec<(String, TextStyle)>> = Vec::new();
+        for line in src_lines.iter().rev() {
+            let fade = if open {
+                1.0
+            } else {
+                let remaining = CHAT_FADE.saturating_sub(now.saturating_duration_since(line.at));
+                (remaining.as_secs_f32() / 2.0).clamp(0.0, 1.0)
+            };
+            let name_style = TextStyle::subtitle(font, palette::SUBTITLE_NAME.with_alpha(fade));
+            let text_style = TextStyle::subtitle(font, palette::SUBTITLE_TEXT.with_alpha(fade));
+            match &line.author {
+                Some(author) => {
+                    let prefix = format!("{author}: ");
+                    let full = format!("{prefix}{}", line.text);
+                    let wrapped = wrap_lines(&full, inner_w, font, Weight::Regular);
+                    for (idx, chunk) in wrapped.into_iter().enumerate() {
+                        if idx == 0
+                            && let Some(rest) = chunk.strip_prefix(&prefix)
+                        {
+                            visual.push(vec![
+                                (prefix.clone(), name_style),
+                                (rest.to_owned(), text_style),
+                            ]);
+                        } else {
+                            visual.push(vec![(chunk, text_style)]);
+                        }
+                    }
+                }
+                None => {
+                    // System-/Quest-Zeilen mit `[Tag] ...` heben den Tag wie einen Sprechernamen hervor.
+                    let tag_prefix = line
+                        .text
+                        .starts_with('[')
+                        .then(|| line.text.find("] ").map(|end| &line.text[..end + 2]))
+                        .flatten();
+                    let wrapped = wrap_lines(&line.text, inner_w, font, Weight::Regular);
+                    for (idx, chunk) in wrapped.into_iter().enumerate() {
+                        if idx == 0
+                            && let Some(tag) = tag_prefix
+                            && let Some(rest) = chunk.strip_prefix(tag)
+                        {
+                            visual.push(vec![
+                                (tag.to_owned(), name_style),
+                                (rest.to_owned(), text_style),
+                            ]);
+                        } else {
+                            let style = if line.color == palette::GOLD {
+                                name_style
+                            } else {
+                                TextStyle::subtitle(font, line.color.with_alpha(fade))
+                            };
+                            visual.push(vec![(chunk, style)]);
+                        }
+                    }
+                }
+            }
+        }
+        let max_rows = if open {
+            CHAT_VISIBLE_OPEN
+        } else {
+            CHAT_VISIBLE_CLOSED + 2
+        };
+        if visual.len() > max_rows {
+            visual.drain(0..visual.len() - max_rows);
+        }
+
+        let rows = visual.len() + usize::from(open);
         if rows == 0 {
             return;
         }
-        let x = 24.0;
-        let line_h = 32.0;
-        // Acima do minimapa do jogo, que ocupa o canto inferior esquerdo.
+        // Über der Spiel-Minimap unten links — komplett kastenfrei.
         let bottom = VIRTUAL_HEIGHT - 300.0;
-        let width = 720.0;
-        let height = line_h * rows as f32 + 16.0;
+        let height = line_h * rows as f32;
         let top = bottom - height;
-        if open {
-            f.frame_box(x, top, width, height);
-        } else {
-            f.gradient(
-                x,
-                top,
-                width,
-                height,
-                palette::PANEL.with_alpha(0.0),
-                palette::PANEL.with_alpha(0.55),
-            );
-        }
-        for (i, line) in lines.iter().rev().enumerate() {
-            let y = top + 8.0 + line_h * i as f32;
-            let spans = match &line.author {
-                Some(author) => vec![
-                    (
-                        format!("{author}: "),
-                        TextStyle::outlined(size::BODY, palette::GOLD),
-                    ),
-                    (
-                        line.text.clone(),
-                        TextStyle::body(size::BODY, line.color).align(Align::Left),
-                    ),
-                ],
-                None => vec![(
-                    line.text.clone(),
-                    TextStyle::outlined(size::BODY, line.color),
-                )],
-            };
-            f.spans(x + 14.0, y, spans);
+        for (i, spans) in visual.into_iter().enumerate() {
+            let y = top + line_h * i as f32;
+            f.spans(x, y, spans);
         }
         if let Some(input) = &self.input {
-            let y = top + 8.0 + line_h * lines.len() as f32;
-            f.rect(x + 8.0, y - 2.0, width - 16.0, line_h, palette::STRIPE);
-            f.text(
-                x + 14.0,
+            let y = top + line_h * (rows - 1) as f32 + 4.0;
+            let speaker = if self.player_name.is_empty() {
+                crate::lang::t("Du", "You")
+            } else {
+                self.player_name.as_str()
+            };
+            let prefix = format!("{speaker}: ");
+            let max_in = ((inner_w / (font * 0.52)).floor() as usize)
+                .saturating_sub(prefix.chars().count() + 2)
+                .max(16);
+            let shown = if input.chars().count() > max_in {
+                let skip = input.chars().count() - max_in;
+                input.chars().skip(skip).collect::<String>()
+            } else {
+                input.clone()
+            };
+            let content = if shown.is_empty() {
+                format!(
+                    "_  ({})",
+                    crate::lang::t("Enter senden · Esc abbrechen", "Enter send · Esc cancel")
+                )
+            } else {
+                format!("{shown}_")
+            };
+            let content_color = if shown.is_empty() {
+                palette::SUBTITLE_TEXT.with_alpha(0.68)
+            } else {
+                palette::SUBTITLE_TEXT
+            };
+            f.spans(
+                x,
                 y,
-                format!("> {input}_"),
-                TextStyle::bold(size::BODY, palette::GOLD),
+                vec![
+                    (prefix, TextStyle::subtitle(font, palette::SUBTITLE_NAME)),
+                    (content, TextStyle::subtitle(font, content_color)),
+                ],
             );
+            // Dezente Hogwarts-Legacy-Blattgold-Linie unter der aktiven Eingabezeile (kein Kasten).
+            f.ornament_line(x, y + line_h + 2.0, 440.0, 0.90);
         }
     }
 
     fn draw_side_panels(&self, f: &mut HudFrame) {
-        let width = 340.0;
-        let x = VIRTUAL_WIDTH - width - 24.0;
-        let mut y = 140.0;
+        let width = theme::PANEL_WIDTH;
+        let x = VIRTUAL_WIDTH - width - theme::SCREEN_MARGIN;
+        let mut y = 136.0;
         if self.show_players {
             let mut rows: Vec<Row> = self
                 .players
@@ -1046,62 +1415,52 @@ impl Hud {
             return;
         }
         if self.dead {
-            // Faixa escura de lado a lado, com o aviso grande no meio.
-            let y = 420.0;
+            // Originalgetreue, völlig kastenlose Hogwarts-Legacy-Niederlage-Vignette:
+            // sanfte vollflächige Abdunklung, ruhiger Titel in Spiel-Schriftart und
+            // schwebender `[F6]`-Hinweis ohne Box.
+            let cx = VIRTUAL_WIDTH / 2.0;
             f.gradient(
                 0.0,
-                y,
+                0.0,
                 VIRTUAL_WIDTH,
-                170.0,
-                palette::PANEL.with_alpha(0.0),
-                palette::PANEL.with_alpha(0.85),
+                VIRTUAL_HEIGHT * 0.5,
+                palette::PANEL.with_alpha(0.35),
+                palette::PANEL.with_alpha(0.72),
             );
-            f.rect(0.0, y + 168.0, VIRTUAL_WIDTH, 2.0, palette::FRAME_DIM);
+            f.gradient(
+                0.0,
+                VIRTUAL_HEIGHT * 0.5,
+                VIRTUAL_WIDTH,
+                VIRTUAL_HEIGHT * 0.5,
+                palette::PANEL.with_alpha(0.72),
+                palette::PANEL.with_alpha(0.45),
+            );
             f.text(
-                VIRTUAL_WIDTH / 2.0,
-                y + 30.0,
+                cx,
+                432.0,
                 crate::lang::t("DU WURDEST BESIEGT", "YOU WERE DEFEATED"),
-                TextStyle::outlined(size::HUGE, palette::BAD).align(Align::Center),
+                TextStyle::heading(size::HUGE, palette::BAD).align(Align::Center),
             );
+            f.ornament_line(cx - 210.0, 488.0, 420.0, 0.95);
             let hint = crate::lang::t("zum Wiedererscheinen", "to respawn");
             let key = b.respawn.label();
-            let total = text_width(&key, 30.0, Weight::Bold)
-                + 28.0
-                + text_width(hint, size::LARGE, Weight::Bold);
-            let start = (VIRTUAL_WIDTH - total) / 2.0;
-            let kw = f.key_badge(start, y + 108.0, &key, 40.0);
-            f.text(
-                start + kw + 12.0,
-                y + 114.0,
-                hint,
-                TextStyle::outlined(size::LARGE, palette::TEXT),
-            );
+            f.prompt(534.0, key, hint);
             return;
         }
         if let Some(hint) = &self.interact {
-            let text = hint.text.clone();
             let key = b.interact.label();
-            let w = text_width(&text, size::LARGE, Weight::Bold) + 90.0;
-            let (x, y) = ((VIRTUAL_WIDTH - w) / 2.0, 760.0);
-            f.frame_box(x, y, w, 56.0);
-            let kw = f.key_badge(x + 12.0, y + 10.0, &key, 36.0);
-            f.text(
-                x + 12.0 + kw + 14.0,
-                y + (56.0 - size::LARGE) / 2.0,
-                text,
-                TextStyle::bold(size::LARGE, palette::GOLD),
-            );
+            f.prompt(784.0, key, hint.text.clone());
         }
     }
 
-    /// Menu de viagem rápida: pontos descobertos, o escolhido destacado, números de atalho.
+    /// Schnellreise-Menü im Hogwarts-Legacy-Handbuch-Stil (`F8`).
     fn draw_travel_menu(&self, f: &mut HudFrame, selected: usize) {
-        let width = 700.0;
+        let width = theme::TRAVEL_WIDTH;
         let x = (VIRTUAL_WIDTH - width) / 2.0;
-        let y = 220.0;
-        let row_h = 44.0;
+        let y = 224.0;
+        let row_h = 36.0;
         let count = self.destinations.len();
-        // Janela de linhas em volta da escolhida.
+        // Ausschnitt um den gewählten Eintrag.
         let first = selected
             .saturating_sub(TRAVEL_VISIBLE / 2)
             .min(count.saturating_sub(TRAVEL_VISIBLE));
@@ -1112,137 +1471,165 @@ impl Hud {
             .skip(first)
             .take(TRAVEL_VISIBLE)
             .collect();
-        let height = draw::HEADER_HEIGHT + 20.0 + row_h * rows.len() as f32 + 60.0;
+        let header_h = 46.0;
+        let footer_h = 44.0;
+        let height = header_h + 16.0 + row_h * rows.len() as f32 + footer_h;
         f.frame_box(x, y, width, height);
         f.gradient(
-            x + 3.0,
-            y + 3.0,
-            width - 6.0,
-            draw::HEADER_HEIGHT + 4.0,
+            x + 4.0,
+            y + 4.0,
+            width - 8.0,
+            header_h - 4.0,
             palette::HEADER_TOP,
             palette::HEADER_BOTTOM,
         );
-        f.rect(
-            x + 3.0,
-            y + draw::HEADER_HEIGHT + 7.0,
-            width - 6.0,
-            2.0,
-            palette::FRAME,
-        );
+        f.rect(x + 12.0, y + header_h, width - 24.0, 1.0, palette::FRAME);
+        f.diamond(x + 24.0, y + header_h / 2.0 + 1.0, palette::GOLD);
         f.text(
-            x + 20.0,
-            y + 10.0,
+            x + 38.0,
+            y + (header_h - size::TITLE) / 2.0 + 1.0,
             crate::lang::t("Schnellreise", "Fast Travel"),
-            TextStyle::bold(size::TITLE, palette::GOLD),
+            TextStyle::heading(size::TITLE, palette::GOLD),
         );
         f.text(
             x + width - 20.0,
-            y + 16.0,
+            y + (header_h - size::SMALL) / 2.0 + 2.0,
             format!("{} {} {count}", selected + 1, crate::lang::t("von", "of")),
-            TextStyle::bold(size::SMALL, palette::MUTED).align(Align::Right),
+            TextStyle::body(size::SMALL, palette::MUTED).align(Align::Right),
         );
-        let mut row_y = y + draw::HEADER_HEIGHT + 22.0;
+        let mut row_y = y + header_h + 12.0;
         for (i, waypoint) in rows {
             let chosen = i == selected;
             if chosen {
                 f.rect(
                     x + 12.0,
-                    row_y - 4.0,
+                    row_y - 3.0,
                     width - 24.0,
                     row_h - 4.0,
-                    palette::GOLD.with_alpha(0.18),
+                    palette::GOLD.with_alpha(0.14),
                 );
-                f.rect(x + 12.0, row_y - 4.0, 4.0, row_h - 4.0, palette::GOLD);
+                f.rect(
+                    x + 12.0,
+                    row_y - 3.0,
+                    width - 24.0,
+                    1.0,
+                    palette::FRAME.with_alpha(0.55),
+                );
+                f.diamond(x + 20.0, row_y + (row_h - 10.0) / 2.0, palette::GOLD);
             } else if i % 2 == 0 {
                 f.rect(
                     x + 12.0,
-                    row_y - 4.0,
+                    row_y - 3.0,
                     width - 24.0,
                     row_h - 4.0,
                     palette::STRIPE,
                 );
             }
-            let mut text_x = x + 28.0;
+            let mut text_x = x + 32.0;
             if i < 9 {
-                text_x += f.key_badge(text_x, row_y, &(i + 1).to_string(), 32.0) + 14.0;
+                text_x += f.key_badge(text_x, row_y + 1.0, &(i + 1).to_string(), 24.0) + 12.0;
             }
             let color = if chosen { palette::GOLD } else { palette::TEXT };
             f.text(
                 text_x,
-                row_y + 2.0,
+                row_y + 3.0,
                 waypoint.name.clone(),
-                TextStyle::bold(size::LARGE, color),
+                TextStyle::outlined(20.0, color),
             );
             row_y += row_h;
         }
+        f.rect(
+            x + 18.0,
+            y + height - footer_h + 4.0,
+            width - 36.0,
+            1.0,
+            palette::FRAME_DIM,
+        );
         f.text(
             x + width / 2.0,
-            y + height - 44.0,
+            y + height - footer_h + 14.0,
             crate::lang::t(
                 "Pfeiltasten wählen  ·  Enter reist  ·  Esc schließt",
                 "Arrows select  ·  Enter travels  ·  Esc closes",
             ),
-            TextStyle::bold(size::BODY, palette::MUTED).align(Align::Center),
+            TextStyle::body(size::SMALL, palette::MUTED).align(Align::Center),
         );
     }
 
-    /// Conversa com um NPC: falas e, se for lojista, ofertas numeradas com preço à direita.
+    /// NPC-Dialog & Laden im Hogwarts-Legacy-Stil: globales Theme + sauberer Wortumbruch.
     fn draw_dialogue(&self, f: &mut HudFrame, d: &Dialogue) {
-        let width = 860.0;
+        let width = theme::DIALOGUE_WIDTH;
         let x = (VIRTUAL_WIDTH - width) / 2.0;
-        let y = 250.0;
+        let y = 260.0;
+        let header_h = 46.0;
+        let footer_h = 44.0;
         let offers: Vec<_> = d.shop.iter().take(9).collect();
-        let lines_h = 34.0 * d.lines.len() as f32;
+        let line_h = 27.0;
+        let offer_h = 36.0;
+        let wrapped_lines: Vec<String> = d
+            .lines
+            .iter()
+            .flat_map(|l| wrap_lines(l, width - 48.0, size::BODY, Weight::Regular))
+            .collect();
+        let lines_h = line_h * wrapped_lines.len() as f32;
         let offers_h = if offers.is_empty() {
             0.0
         } else {
-            20.0 + 44.0 * offers.len() as f32
+            16.0 + offer_h * offers.len() as f32
         };
-        let height = draw::HEADER_HEIGHT + 20.0 + lines_h + offers_h + 60.0;
+        let height = header_h + 20.0 + lines_h + offers_h + footer_h;
         f.frame_box(x, y, width, height);
         f.gradient(
-            x + 3.0,
-            y + 3.0,
-            width - 6.0,
-            draw::HEADER_HEIGHT + 4.0,
+            x + 4.0,
+            y + 4.0,
+            width - 8.0,
+            header_h - 4.0,
             palette::HEADER_TOP,
             palette::HEADER_BOTTOM,
         );
-        f.rect(
-            x + 3.0,
-            y + draw::HEADER_HEIGHT + 7.0,
-            width - 6.0,
-            2.0,
-            palette::FRAME,
-        );
+        f.rect(x + 12.0, y + header_h, width - 24.0, 1.0, palette::FRAME);
+        f.diamond(x + 24.0, y + header_h / 2.0 + 1.0, palette::GOLD);
         f.text(
-            x + 20.0,
-            y + 10.0,
+            x + 38.0,
+            y + (header_h - size::TITLE) / 2.0 + 1.0,
             d.name.clone(),
-            TextStyle::bold(size::TITLE, palette::GOLD),
+            TextStyle::heading(size::TITLE, palette::GOLD),
         );
-        let mut row_y = y + draw::HEADER_HEIGHT + 22.0;
-        for line in &d.lines {
+        let mut row_y = y + header_h + 14.0;
+        for line in &wrapped_lines {
             f.text(
                 x + 24.0,
                 row_y,
                 line.clone(),
-                TextStyle::body(size::LARGE, palette::TEXT),
+                TextStyle::body(size::BODY, palette::TEXT),
             );
-            row_y += 34.0;
+            row_y += line_h;
         }
         if !offers.is_empty() {
-            row_y += 12.0;
+            f.rect(
+                x + 18.0,
+                row_y + 4.0,
+                width - 36.0,
+                1.0,
+                palette::FRAME_DIM,
+            );
+            row_y += 14.0;
             for (i, offer) in offers.iter().enumerate() {
                 if i % 2 == 0 {
-                    f.rect(x + 12.0, row_y - 4.0, width - 24.0, 40.0, palette::STRIPE);
+                    f.rect(
+                        x + 12.0,
+                        row_y - 3.0,
+                        width - 24.0,
+                        offer_h - 4.0,
+                        palette::STRIPE,
+                    );
                 }
-                let kw = f.key_badge(x + 20.0, row_y, &(i + 1).to_string(), 32.0);
+                let kw = f.key_badge(x + 20.0, row_y + 1.0, &(i + 1).to_string(), 24.0);
                 f.text(
-                    x + 20.0 + kw + 14.0,
-                    row_y + 2.0,
+                    x + 20.0 + kw + 12.0,
+                    row_y + 3.0,
                     offer.name.clone(),
-                    TextStyle::bold(size::LARGE, palette::TEXT),
+                    TextStyle::outlined(20.0, palette::TEXT),
                 );
                 let affordable = u64::from(offer.price) <= self.inventory.gold;
                 let price_color = if affordable {
@@ -1251,22 +1638,29 @@ impl Hud {
                     palette::BAD
                 };
                 f.text(
-                    x + width - 24.0,
-                    row_y + 2.0,
+                    x + width - 22.0,
+                    row_y + 3.0,
                     format!("{} Gold", offer.price),
-                    TextStyle::bold(size::LARGE, price_color).align(Align::Right),
+                    TextStyle::bold(19.0, price_color).align(Align::Right),
                 );
                 if let Some(stock) = offer.stock {
                     f.text(
-                        x + width - 190.0,
-                        row_y + 6.0,
+                        x + width - 170.0,
+                        row_y + 5.0,
                         format!("{} {stock}", crate::lang::t("Vorrat", "Stock")),
                         TextStyle::body(size::SMALL, palette::MUTED).align(Align::Right),
                     );
                 }
-                row_y += 44.0;
+                row_y += offer_h;
             }
         }
+        f.rect(
+            x + 18.0,
+            y + height - footer_h + 4.0,
+            width - 36.0,
+            1.0,
+            palette::FRAME_DIM,
+        );
         let hint = if offers.is_empty() {
             crate::lang::t("Esc schließt", "Esc to close").to_owned()
         } else if crate::lang::is_en() {
@@ -1282,9 +1676,9 @@ impl Hud {
         };
         f.text(
             x + width / 2.0,
-            y + height - 44.0,
+            y + height - footer_h + 14.0,
             hint,
-            TextStyle::bold(size::BODY, palette::MUTED).align(Align::Center),
+            TextStyle::body(size::SMALL, palette::MUTED).align(Align::Center),
         );
     }
 }
@@ -1329,7 +1723,10 @@ mod tests {
         f.commands
             .iter()
             .filter_map(|c| match c {
-                DrawCmd::Text { text, .. } | DrawCmd::WorldText { text, .. } => Some(text.clone()),
+                DrawCmd::Text { text, .. }
+                | DrawCmd::WorldText { text, .. }
+                | DrawCmd::WorldPrompt { text, .. }
+                | DrawCmd::Prompt { text, .. } => Some(text.clone()),
                 DrawCmd::Spans { spans, .. } => {
                     Some(spans.iter().map(|(t, _)| t.as_str()).collect::<String>())
                 }
@@ -1416,8 +1813,8 @@ mod tests {
         h.on_input(InputEvent::KeyDown(b.players), now);
         h.set_players(vec!["Zé".into(), "ana".into()]);
         let t = texts(&h.frame(now));
-        assert!(t.iter().any(|t| t == "Jogadores (3)"));
-        assert!(t.iter().any(|t| t.contains("DERROTADO")));
+        assert!(t.iter().any(|t| t == "Spieler (3)"));
+        assert!(t.iter().any(|t| t.contains("BESIEGT")));
     }
 
     #[test]
@@ -1437,7 +1834,7 @@ mod tests {
         });
         assert!(h.wants_capture());
         let t = texts(&h.frame(now));
-        for expected in ["Poção", "10 ouro", "estoque 2"] {
+        for expected in ["Poção", "10 Gold", "Vorrat 2"] {
             assert!(t.iter().any(|t| t == expected), "{expected}: {t:?}");
         }
         assert_eq!(
@@ -1497,7 +1894,7 @@ mod tests {
         assert!(
             texts(&h.frame(now))
                 .iter()
-                .any(|t| t.contains("tentativa 2"))
+                .any(|t| t.contains("Neuverbindung #2"))
         );
         h.set_inventory(Inventory {
             gold: 42,
@@ -1511,7 +1908,7 @@ mod tests {
         let t = texts(&h.frame(now));
         assert!(t.iter().any(|t| t == "varinha"));
         assert!(t.iter().any(|t| t == "×1"));
-        assert!(t.iter().any(|t| t.contains("42 ouro")));
+        assert!(t.iter().any(|t| t.contains("42 G")));
     }
 
     #[test]
@@ -1557,7 +1954,7 @@ mod tests {
         assert!(
             texts(&h.frame(now))
                 .iter()
-                .any(|t| t.contains("Nenhum ponto"))
+                .any(|t| t.contains("Noch keine Schnellreisepunkte"))
         );
         h.set_destinations(vec![
             waypoint("praca", "Praça"),
@@ -1566,7 +1963,7 @@ mod tests {
         ]);
         h.on_input(InputEvent::KeyDown(b.travel), now);
         assert!(h.travel_menu_open() && h.wants_capture());
-        assert!(texts(&h.frame(now)).iter().any(|t| t == "Viagem rápida"));
+        assert!(texts(&h.frame(now)).iter().any(|t| t == "Schnellreise"));
         // Para cima a partir do primeiro dá a volta no último.
         h.on_input(InputEvent::KeyDown(Key::UP), now);
         h.on_input(InputEvent::KeyDown(Key::DOWN), now);
@@ -1597,6 +1994,7 @@ mod tests {
                 travel: false,
             },
             text: "Abrir porta".into(),
+            world: Some(Vec3::new(100.0, 200.0, 50.0)),
         }));
         assert!(texts(&h.frame(now)).iter().any(|t| t == "Abrir porta"));
         assert_eq!(
@@ -1610,6 +2008,7 @@ mod tests {
                 travel: true,
             },
             text: "Viajar".into(),
+            world: None,
         }));
         assert_eq!(
             h.on_input(InputEvent::KeyDown(b.interact), now),
@@ -1632,7 +2031,7 @@ mod tests {
         let t = texts(&h.frame(now));
         assert!(t.iter().any(|t| t == "Vila"));
         assert!(
-            t.iter().any(|t| t == "Área segura"),
+            t.iter().any(|t| t == "Sichere Zone"),
             "segura vem antes do PvP"
         );
         let arena = ZoneInfo {
@@ -1640,9 +2039,9 @@ mod tests {
             ..zone.clone()
         };
         h.zone_changed(&ZoneChange::Entered(arena), now);
-        assert!(texts(&h.frame(now)).iter().any(|t| t == "PvP: ligado"));
+        assert!(texts(&h.frame(now)).iter().any(|t| t == "PvP: aktiv"));
         h.zone_changed(&ZoneChange::Left(zone), now);
-        assert!(texts(&h.frame(now)).iter().any(|t| t == "Saindo de Vila"));
+        assert!(texts(&h.frame(now)).iter().any(|t| t == "Verlasse Vila"));
         let later = now + ZONE_BANNER_TTL;
         h.prune(later);
         assert!(!texts(&h.frame(later)).iter().any(|t| t.contains("Vila")));
@@ -1696,7 +2095,7 @@ mod tests {
             frame
                 .commands
                 .iter()
-                .any(|c| matches!(c, DrawCmd::WorldText { text, .. } if text == "Troll  Nv 7"))
+                .any(|c| matches!(c, DrawCmd::WorldText { text, .. } if text == "Troll  St. 7"))
         );
         // Barra de vida: só o hostil (o jogador está com a vida cheia).
         let bars: Vec<Vec3> = frame
@@ -1708,5 +2107,51 @@ mod tests {
             })
             .collect();
         assert_eq!(bars, [Vec3::new(5.0, 2.0, 3.0)]);
+    }
+
+    #[test]
+    fn partner_hud_shows_ally_health_and_distance() {
+        let now = Instant::now();
+        let mut h = hud();
+        h.set_partners(vec![
+            PartnerStatus {
+                name: "Luna".into(),
+                health: Some(0.85),
+                distance_m: Some(18),
+                relative_bearing_deg: Some(25.0),
+                height_diff_m: Some(6),
+            },
+            PartnerStatus {
+                name: "Bram".into(),
+                health: Some(0.0),
+                distance_m: Some(5),
+                relative_bearing_deg: Some(-120.0),
+                height_diff_m: Some(0),
+            },
+        ]);
+        h.set_quest("Kapitel 3: Wölfe", "Besiegt Schattenwölfe (1/3)");
+        h.set_duel_active(true);
+        let t = texts(&h.frame(now));
+        assert!(t.iter().any(|s| s == "Luna"), "{t:?}");
+        assert!(t.iter().any(|s| s == "18 m  +6m"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Luna 18m"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Bram"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Besiegt"), "{t:?}");
+        assert!(t.iter().any(|s| s == "< Bram 5m"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Kapitel 3: Wölfe"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Besiegt Schattenwölfe (1/3)"), "{t:?}");
+        assert!(t.iter().any(|s| s == "ZAUBERDUELL AKTIV"), "{t:?}");
+    }
+
+    #[test]
+    fn relative_bearing_follows_ue4_yaw_convention() {
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        // yaw=0 -> vorwärts ist +X, rechts ist +Y
+        assert!(relative_bearing_deg(origin, 0.0, Vec3::new(500.0, 0.0, 0.0)).abs() < 0.01);
+        assert!((relative_bearing_deg(origin, 0.0, Vec3::new(0.0, 500.0, 0.0)) - 90.0).abs() < 0.01);
+        assert!((relative_bearing_deg(origin, 0.0, Vec3::new(0.0, -500.0, 0.0)) + 90.0).abs() < 0.01);
+        assert!((relative_bearing_deg(origin, 0.0, Vec3::new(-500.0, 0.0, 0.0)).abs() - 180.0).abs() < 0.01);
+        // Blick nach +Y (yaw=90): +Y liegt jetzt direkt vor uns (0°).
+        assert!(relative_bearing_deg(origin, 90.0, Vec3::new(0.0, 500.0, 0.0)).abs() < 0.01);
     }
 }

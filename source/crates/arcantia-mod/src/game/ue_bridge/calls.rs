@@ -8,14 +8,16 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use arcantia_protocol::{AvatarPreset, AvatarSlot, CharacterLook, Vec3};
+use arcantia_protocol::{
+    AvatarPreset, AvatarSlot, CharacterLook, CharacterOutfit, MAX_OUTFIT_SLOTS, OutfitPiece, Vec3,
+};
 use arcantia_sdk::types::{
     EAutoPossessAI, ESaveBlockReason, ESpawnActorCollisionHandlingMethod, FQuat, FRotator,
     FTransform, FVector,
 };
 use arcantia_sdk::ue::containers::TMAP_SIZE;
 use arcantia_sdk::ue::{FName, UObjectBase};
-use arcantia_sdk::{engine, gamescheduler, multifx2, phoenix, weather};
+use arcantia_sdk::{engine, gamescheduler, multifx2, phoenix, umg, weather};
 use tracing::{debug, info};
 
 use crate::game::{CreatedCharacter, server_gender};
@@ -51,6 +53,7 @@ pub(super) fn cdo(engine: &Engine, class_full: &str) -> Result<ObjectPtr> {
 pub(super) struct LookSpec {
     pub gender: u8,
     pub look: CharacterLook,
+    pub outfit: Option<CharacterOutfit>,
 }
 
 /// Aplica o visual do servidor ao personagem local: grava corpo e peças no estado do jogo (a
@@ -157,6 +160,194 @@ fn dress_look_now(engine: &Engine, component: ObjectPtr, spec: &LookSpec) -> Res
         presets = ?ordered.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         "Remote-Charakter-Aussehen angewendet"
     );
+    if let Some(ref outfit) = spec.outfit {
+        apply_outfit_on_component_now(engine, component, outfit)?;
+    }
+    Ok(())
+}
+
+/// Liest die aktuell sichtbare Kleidung (inkl. Transmog & Kapuze) vom lokalen Spieler über
+/// `UCustomizableCharacterComponent::GetAllOutfitItemTypes()` + `GetAddOnMeshPieceName()`.
+pub(super) fn read_outfit_now(
+    engine: &Engine,
+    actor: ObjectPtr,
+) -> Result<Option<CharacterOutfit>> {
+    use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
+
+    if is_fast_traveling_now(engine) || is_character_loading_now(engine, actor) {
+        return Ok(None);
+    }
+    let component = component_now(engine, actor, ccc::FULL_NAME)?;
+    if component == 0 || !engine.is_live(component) {
+        return Ok(None);
+    }
+
+    // `GetAllOutfitItemTypes()` allokiert ein UE4-TArray — einmal pro Prozess cachen.
+    static OUTFIT_SLOTS: std::sync::Mutex<Option<Vec<(FName, String)>>> =
+        std::sync::Mutex::new(None);
+    let slots = {
+        let mut guard = OUTFIT_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *guard {
+            cached.clone()
+        } else {
+            let ccc_cdo = cdo(engine, ccc::FULL_NAME)?;
+            let mut frame = engine.frame(&ccc::functions::GET_ALL_OUTFIT_ITEM_TYPES)?;
+            // SAFETY: game thread; statische Methode auf CDO.
+            unsafe { engine.invoke(ccc_cdo, &mut frame) };
+            let array: RawArray = frame.get("ReturnValue")?;
+            let mut resolved = Vec::new();
+            if array.data != 0 && array.num > 0 {
+                let count = (array.num as usize).min(MAX_OUTFIT_SLOTS * 2);
+                for i in 0..count {
+                    let Some(fname) =
+                        read_checked::<FName>(array.data + i * core::mem::size_of::<FName>())
+                    else {
+                        break;
+                    };
+                    if fname.comparison_index == 0 {
+                        continue;
+                    }
+                    // SAFETY: FName aus frisch vom Spiel gefülltem TArray.
+                    if let Some(text) = unsafe { engine.names.resolve(fname) }
+                        && !text.is_empty()
+                        && !text.eq_ignore_ascii_case("None")
+                        && !resolved.iter().any(|(_, s): &(FName, String)| s == &text)
+                    {
+                        resolved.push((fname, text));
+                        if resolved.len() >= MAX_OUTFIT_SLOTS {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !resolved.is_empty() {
+                info!(
+                    slots = ?resolved.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+                    "UE4-Outfit-Slots ermittelt"
+                );
+                *guard = Some(resolved.clone());
+            }
+            resolved
+        }
+    };
+    if slots.is_empty() {
+        return Ok(None);
+    }
+
+    let mut f = engine.frame(&ccc::functions::GET_ADD_ON_MESH_PIECE_NAME)?;
+    let mut pieces = Vec::with_capacity(slots.len());
+    let mut non_empty = 0usize;
+    for (slot_fname, slot_name) in &slots {
+        f.reset();
+        f.set("Name", *slot_fname)?;
+        // SAFETY: game thread; component ist eine lebende UCustomizableCharacterComponent.
+        unsafe { engine.invoke(component, &mut f) };
+        let piece_fname: FName = f.get("ReturnValue").unwrap_or(FName {
+            comparison_index: 0,
+            number: 0,
+        });
+        let piece_name = if piece_fname.comparison_index == 0 {
+            String::new()
+        } else {
+            // SAFETY: FName direkt von GetAddOnMeshPieceName zurückgegeben.
+            let raw = unsafe { engine.names.resolve(piece_fname) }.unwrap_or_default();
+            if raw.eq_ignore_ascii_case("None") {
+                String::new()
+            } else {
+                raw
+            }
+        };
+        if !piece_name.is_empty() {
+            non_empty += 1;
+        }
+        pieces.push(OutfitPiece {
+            slot: slot_name.clone(),
+            piece: piece_name,
+        });
+    }
+    if non_empty == 0 {
+        return Ok(None);
+    }
+    pieces.sort_by(|a, b| a.slot.cmp(&b.slot));
+    let outfit = CharacterOutfit { pieces };
+    if arcantia_protocol::validate::character_outfit(&outfit).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(outfit))
+}
+
+/// Wendet Kleidung / Outfits / Transmog auf einem Remote-Puppet an (`SetAddOnMesh` + `RebuildAddOnMeshes`).
+/// Verändert ausschließlich den `UCustomizableCharacterComponent` des Remote-Puppets —
+/// das lokale Inventar und `GearManager` des Spielers bleiben völlig unberührt.
+pub(super) fn apply_outfit_now(
+    engine: &Engine,
+    actor: ObjectPtr,
+    outfit: &CharacterOutfit,
+) -> Result<()> {
+    use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
+
+    if is_fast_traveling_now(engine) {
+        bail!("FastTravel aktiv — Remote-Outfit verschoben");
+    }
+    let component = component_now(engine, actor, ccc::FULL_NAME)?;
+    if component == 0 || !engine.is_live(component) {
+        bail!("Puppet ohne CustomizableCharacterComponent");
+    }
+    apply_outfit_on_component_now(engine, component, outfit)
+}
+
+fn apply_outfit_on_component_now(
+    engine: &Engine,
+    component: ObjectPtr,
+    outfit: &CharacterOutfit,
+) -> Result<()> {
+    use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
+
+    if outfit.pieces.is_empty() {
+        return Ok(());
+    }
+    if is_fast_traveling_now(engine) {
+        bail!("FastTravel aktiv — Remote-Outfit verschoben");
+    }
+    if let Ok(mut async_cfg) = engine.frame(&ccc::functions::SET_ASYNC_LOAD)
+        && async_cfg.set_bool("bInAsyncLoad", false).is_ok()
+    {
+        // SAFETY: game thread; component vivo.
+        unsafe { engine.invoke(component, &mut async_cfg) };
+    }
+    let mut set_count = 0usize;
+    let mut cleared_count = 0usize;
+    for item in &outfit.pieces {
+        // SAFETY: game thread (contrato do módulo).
+        let slot_fname = unsafe { engine.make_name(&item.slot) }?;
+        let piece_fname = if item.piece.is_empty() {
+            cleared_count += 1;
+            FName {
+                comparison_index: 0,
+                number: 0,
+            }
+        } else {
+            set_count += 1;
+            // SAFETY: game thread (contrato do módulo).
+            unsafe { engine.make_name(&item.piece) }?
+        };
+        let mut set = engine.frame(&ccc::functions::SET_ADD_ON_MESH)?;
+        set.set("CharacterPieceType", slot_fname)?;
+        set.set("CharacterPieceName", piece_fname)?;
+        set.set_bool("bResetMaterialParams", true)?;
+        // SAFETY: game thread; component ist eine lebende UCustomizableCharacterComponent.
+        unsafe { engine.invoke(component, &mut set) };
+    }
+    let mut rebuild = engine.frame(&ccc::functions::REBUILD_ADD_ON_MESHES)?;
+    // SAFETY: game thread; baut AddOn-Meshes für das neue Outfit des Puppets neu.
+    unsafe { engine.invoke(component, &mut rebuild) };
+    info!(
+        set_count,
+        cleared_count,
+        "Remote-Kleidung/Transmog angewendet"
+    );
     Ok(())
 }
 
@@ -189,36 +380,147 @@ pub(super) fn on_ground_now(engine: &Engine, actor: ObjectPtr, position: Vec3) -
     ground_height_now(engine, actor, position).map_or(position, |z| Vec3 { z, ..position })
 }
 
-/// Altura do centro do ator de pé no chão de `position`.
+/// Echte Ingame-Kollisionsabfrage (Kapsel-Sweep mit Profil `"Pawn"`, genau wie UE4s
+/// `UCharacterMovementComponent::FindFloor`) — trifft ausschließlich begehbare Boden-Kollision
+/// statt Deko/Laub im Visibility-Kanal. Fällt nur bei fehlendem Treffer auf `LineTraceSingle` zurück.
 fn ground_height_now(engine: &Engine, actor: ObjectPtr, position: Vec3) -> Option<f32> {
     use engine::kismet_system_library::{FULL_NAME, functions};
-    /// Procura o chão de 4 m acima a 30 m abaixo da posição do servidor.
-    const ABOVE: f32 = 400.0;
+    /// Suchbereich: 1,8 m über bis 30 m unter der Server-Position (vermeidet Torbögen/Dächer).
+    const ABOVE: f32 = 180.0;
     const BELOW: f32 = 3_000.0;
-    /// `HitResult.ImpactPoint.Z`.
+    /// `FHitResult.Location.Z` (exakte Kapsel-Mitte beim Bodenkontakt).
+    const LOC_Z: usize = 0x0c + 8;
+    /// `FHitResult.ImpactPoint.Z` (exakte Boden-Oberfläche).
     const IMPACT_Z: usize = 0x18 + 8;
+    /// `FHitResult.bStartPenetrating` (Bit 1 an Offset 0x5d).
+    const FLAGS_OFFSET: usize = 0x5d;
 
     let library = cdo(engine, FULL_NAME).ok()?;
-    let mut trace = engine.frame(&functions::LINE_TRACE_SINGLE).ok()?;
+    let capsule_half = half_height(actor)?;
+    let capsule_radius = capsule_radius(actor).unwrap_or(28.0).clamp(12.0, 32.0);
+    let mesh_drop = mesh_foot_drop(actor);
+    // Korrektur, falls Character.Mesh tiefer hängt als die Kapsel-Unterkante (z. B. BP_Student_C:
+    // CapsuleHalfHeight = 88 cm, Mesh.RelativeLocation.Z = -90 cm -> +2 cm, damit die Sohle exakt
+    // auf dem Boden liegt und weder einsinkt noch schwebt).
+    let mesh_extra = mesh_drop
+        .map(|m| (m - capsule_half).clamp(0.0, 20.0))
+        .unwrap_or(0.0);
     let at = |z: f32| FVector {
         x: position.x,
         y: position.y,
         z,
     };
-    trace.set("WorldContextObject", actor).ok()?;
-    trace.set("Start", at(position.z + ABOVE)).ok()?;
-    trace.set("End", at(position.z - BELOW)).ok()?;
-    // Canal 0 = visibilidade; o próprio ator é ignorado.
-    trace.set_bool("bIgnoreSelf", true).ok()?;
-    // SAFETY: game thread; função estática no CDO; ator vivo (conferido pelo chamador).
-    unsafe { engine.invoke(library, &mut trace) };
-    if !trace.get_bool("ReturnValue").ok()? {
+
+    // 1. Primär: echter UE4-Kapsel-Sweep mit Kollisionsprofil "Pawn" (wie der echte Spieler).
+    let mut swept: Option<(f32, f32, &'static str)> = None;
+    if let Ok(profile) = unsafe { engine.make_name("Pawn") }
+        && let Ok(mut trace) = engine.frame(&functions::CAPSULE_TRACE_SINGLE_BY_PROFILE)
+    {
+        if trace.set("WorldContextObject", actor).is_ok()
+            && trace.set("Start", at(position.z + ABOVE)).is_ok()
+            && trace.set("End", at(position.z - BELOW)).is_ok()
+            && trace.set::<f32>("Radius", capsule_radius).is_ok()
+            && trace.set::<f32>("HalfHeight", capsule_half).is_ok()
+            && trace.set("ProfileName", profile).is_ok()
+            && trace.set_bool("bTraceComplex", false).is_ok()
+            && trace.set_bool("bIgnoreSelf", true).is_ok()
+        {
+            // SAFETY: game thread; statische Funktion auf CDO; actor vivo.
+            unsafe { engine.invoke(library, &mut trace) };
+            if trace.get_bool("ReturnValue").unwrap_or(false)
+                && let Ok(hit) = trace.raw("OutHit")
+                && let Some(flags) = hit.get(FLAGS_OFFSET).copied()
+                && (flags & 0x02) == 0
+                && let (Some(loc_bytes), Some(imp_bytes)) = (
+                    hit.get(LOC_Z..LOC_Z + 4),
+                    hit.get(IMPACT_Z..IMPACT_Z + 4),
+                )
+            {
+                let loc_z = f32::from_le_bytes(loc_bytes.try_into().ok()?);
+                let imp_z = f32::from_le_bytes(imp_bytes.try_into().ok()?);
+                if loc_z.is_finite() && imp_z.is_finite() {
+                    swept = Some((loc_z + mesh_extra, imp_z, "CapsulePawn"));
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: klassischer LineTraceSingle, falls der Kapsel-Sweep im Start überlappte.
+    let (height, ground, method) = match swept {
+        Some(v) => v,
+        None => {
+            let mut trace = engine.frame(&functions::LINE_TRACE_SINGLE).ok()?;
+            trace.set("WorldContextObject", actor).ok()?;
+            trace.set("Start", at(position.z + ABOVE)).ok()?;
+            trace.set("End", at(position.z - BELOW)).ok()?;
+            trace.set_bool("bTraceComplex", false).ok()?;
+            trace.set_bool("bIgnoreSelf", true).ok()?;
+            // SAFETY: game thread; statische Funktion auf CDO; actor vivo.
+            unsafe { engine.invoke(library, &mut trace) };
+            if !trace.get_bool("ReturnValue").ok()? {
+                return None;
+            }
+            let hit = trace.raw("OutHit").ok()?;
+            let ground = f32::from_le_bytes(hit.get(IMPACT_Z..IMPACT_Z + 4)?.try_into().ok()?);
+            (ground + capsule_half + mesh_extra, ground, "LineFallback")
+        }
+    };
+
+    // Einmal pro Actor-Kapselgröße loggen, damit sowohl Menschen (88 cm) als auch Monster sichtbar sind.
+    static LOGGED_HEIGHTS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let bucket = capsule_half.round() as i32;
+    let first = LOGGED_HEIGHTS
+        .lock()
+        .map(|mut v| {
+            if v.contains(&bucket) {
+                false
+            } else {
+                v.push(bucket);
+                true
+            }
+        })
+        .unwrap_or(false);
+    if first {
+        info!(
+            method,
+            capsule_half,
+            capsule_radius,
+            ?mesh_drop,
+            mesh_extra,
+            ground,
+            final_z = height,
+            "Boden-Kollision (Kapsel-Sweep) berechnet"
+        );
+    }
+
+    height.is_finite().then_some(height)
+}
+
+/// Radius der Kollisionskapsel des Charakters, in cm. Só leitura.
+fn capsule_radius(actor: ObjectPtr) -> Option<f32> {
+    let capsule = read_checked::<usize>(actor + engine::character::offsets::CAPSULE_COMPONENT)
+        .filter(|c| *c != 0)?;
+    let radius: f32 =
+        read_checked(capsule + engine::capsule_component::offsets::CAPSULE_RADIUS)?;
+    let scale: FVector =
+        read_checked(capsule + engine::scene_component::offsets::RELATIVE_SCALE3_D)?;
+    let scaled = radius * scale.x.max(scale.y);
+    (scaled.is_finite() && scaled > 0.0).then_some(scaled)
+}
+
+/// Abstand von der Actor-Mitte bis zum Ursprung (Füße) des `Character.Mesh`, in cm.
+fn mesh_foot_drop(actor: ObjectPtr) -> Option<f32> {
+    let mesh = read_checked::<usize>(actor + engine::character::offsets::MESH).filter(|m| *m != 0)?;
+    let rel_loc: FVector = read_checked(mesh + engine::scene_component::offsets::RELATIVE_LOCATION)?;
+    if !rel_loc.z.is_finite() || rel_loc.z >= 0.0 {
         return None;
     }
-    let hit = trace.raw("OutHit").ok()?;
-    let ground = f32::from_le_bytes(hit.get(IMPACT_Z..IMPACT_Z + 4)?.try_into().ok()?);
-    let height = ground + half_height(actor)?;
-    height.is_finite().then_some(height)
+    let capsule = read_checked::<usize>(actor + engine::character::offsets::CAPSULE_COMPONENT)
+        .filter(|c| *c != 0)?;
+    let scale: FVector =
+        read_checked(capsule + engine::scene_component::offsets::RELATIVE_SCALE3_D)?;
+    let drop = (-rel_loc.z) * scale.z;
+    (drop.is_finite() && drop > 0.0).then_some(drop)
 }
 
 /// Do centro do personagem até o topo (ou os pés), em cm. Só leitura.
@@ -411,6 +713,55 @@ pub(super) fn spawn_now(
     Ok(finished)
 }
 
+/// Spawnt einen rein visuellen Besen (`AFlyingBroom`-Prop) für einen fliegenden Remote-Spieler.
+///
+/// Deaktiviert Kollision, Physik, AI, Tick und `FlyingBroomMovementComponent`, damit der Besen
+/// kein Eigenleben entwickelt und 100 % crashsicher exakt unter dem Remote-Puppet mitfliegt.
+pub(super) fn spawn_broom_prop_now(
+    engine: &Engine,
+    world_context: ObjectPtr,
+    class: ObjectPtr,
+    position: Vec3,
+    yaw: f32,
+) -> Result<ObjectPtr> {
+    let broom = spawn_now(engine, world_context, class, position, yaw, 1.0, false)?;
+    // Tick auf dem Besen abschalten (stoppt DismountTimeline / Audio / Flight-Update).
+    if let Ok(mut tick) = engine.frame(&engine::actor::functions::SET_ACTOR_TICK_ENABLED)
+        && tick.set_bool("bEnabled", false).is_ok()
+    {
+        // SAFETY: game thread; broom vivo.
+        unsafe { engine.invoke(broom, &mut tick) };
+    }
+    // Falls vorhanden, `FlyingBroomMovementComponent` deaktivieren.
+    if let Ok(mc) = component_now(engine, broom, "Phoenix.FlyingBroomMovementComponent")
+        && mc != 0
+        && engine.is_live(mc)
+    {
+        if let Ok(mut tick) =
+            engine.frame(&engine::actor_component::functions::SET_COMPONENT_TICK_ENABLED)
+            && tick.set_bool("bEnabled", false).is_ok()
+        {
+            // SAFETY: game thread; mc vivo.
+            unsafe { engine.invoke(mc, &mut tick) };
+        }
+        if let Ok(mut deact) = engine.frame(&engine::actor_component::functions::DEACTIVATE) {
+            // SAFETY: game thread; mc vivo.
+            unsafe { engine.invoke(mc, &mut deact) };
+        }
+    }
+    let _ = show_now(engine, broom);
+    Ok(broom)
+}
+
+/// Prüft (nur lesend), ob `actor` eine `Phoenix.FlyingBroom`-Instanz ist.
+pub(super) fn is_flying_broom(engine: &Engine, actor: ObjectPtr) -> bool {
+    let Some(broom_class) = engine.find_class("Phoenix.FlyingBroom") else {
+        return false;
+    };
+    // SAFETY: `is_a` prüft Speicherlesungen; `broom_class` kommt aus GObjects.
+    engine.is_live(actor) && unsafe { engine.is_a(actor, broom_class) }
+}
+
 pub(super) fn set_collision_now(engine: &Engine, actor: ObjectPtr, enabled: bool) -> Result<()> {
     let mut frame = engine.frame(&engine::actor::functions::SET_ACTOR_ENABLE_COLLISION)?;
     frame.set_bool("bNewActorEnableCollision", enabled)?;
@@ -573,6 +924,7 @@ fn clip_for(
     let order: &[Clip] = match wanted {
         Clip::Walk => &[Clip::Walk, Clip::Jog],
         Clip::Jog | Clip::Sprint => &[Clip::Sprint, Clip::Jog, Clip::Walk],
+        Clip::BroomFly => &[Clip::BroomFly, Clip::Fall],
         _ => &[],
     };
     if let Some(arch) = archetype {
@@ -665,6 +1017,27 @@ pub(super) fn dress_now(engine: &Engine, actor: ObjectPtr, dress: &Dress) -> Res
         engine.invoke(component, &mut reload);
     }
     Ok(())
+}
+
+/// Prüft per `UCustomizableCharacterComponent::IsLoading()` (reiner Read-Only-Check), ob ein
+/// asynchroner `ReloadCharacter()`-Mesh-Tausch noch läuft. Verhindert zu frühes `PlayAnimation`
+/// (T-Pose-Schutz z. B. bei langsameren SSDs).
+fn is_character_loading_now(engine: &Engine, actor: ObjectPtr) -> bool {
+    use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
+
+    let Ok(component) = component_now(engine, actor, ccc::FULL_NAME) else {
+        return false;
+    };
+    if component == 0 || !engine.is_live(component) {
+        return false;
+    }
+    let Ok(mut frame) = engine.frame(&ccc::functions::IS_LOADING) else {
+        return false;
+    };
+    // SAFETY: game thread; component ist eine lebende UCustomizableCharacterComponent;
+    // IsLoading() liest nur drei interne Lade-Felder ohne Nebeneffekte.
+    unsafe { engine.invoke(component, &mut frame) };
+    frame.get_bool("ReturnValue").unwrap_or(false)
 }
 
 /// Mostra o boneco. O jogo esconde os NPCs que o sistema de população dele não criou e ignora
@@ -772,6 +1145,90 @@ pub(super) fn load_class_now(engine: &Engine, path: &str) -> Result<ObjectPtr> {
     Ok(class)
 }
 
+/// Lädt ein einzelnes Asset (`/Game/.../Name.Name`, z. B. eine `UAnimSequence`) synchron über
+/// `KismetSystemLibrary.LoadAsset_Blocking`. Nie während aktivem Fast-Travel aufrufen.
+pub(super) fn load_asset_now(engine: &Engine, path: &str) -> Result<ObjectPtr> {
+    use engine::kismet_system_library::{FULL_NAME, functions};
+    /// `TSoftObjectPtr`: `FWeakObjectPtr` (8), etiqueta (4 + 4) und `FSoftObjectPath` (0x18).
+    const PATH_OFFSET: usize = 0x10;
+
+    if is_fast_traveling_now(engine) {
+        bail!("FastTravel aktiv — LoadAsset_Blocking für {path} zurückgestellt");
+    }
+
+    let library = cdo(engine, FULL_NAME)?;
+    let text = UeString::new(path);
+    let mut make = engine.frame(&functions::MAKE_SOFT_OBJECT_PATH)?;
+    make.set("PathString", text.as_fstring())?;
+    // SAFETY: game thread; statische Funktion auf CDO; `text` lebt bis nach invoke.
+    unsafe { engine.invoke(library, &mut make) };
+    let soft_path = make.raw("ReturnValue")?.to_vec();
+
+    let mut load = engine.frame(&functions::LOAD_ASSET_BLOCKING)?;
+    let mut soft = vec![0u8; load.size_of("Asset")?];
+    if soft.len() != PATH_OFFSET + soft_path.len() {
+        bail!("TSoftObjectPtr mit unerwarteter Größe ({})", soft.len());
+    }
+    soft[..4].copy_from_slice(&(-1i32).to_le_bytes());
+    soft[PATH_OFFSET..].copy_from_slice(&soft_path);
+    load.set_raw("Asset", &soft)?;
+    // SAFETY: game thread; statische Funktion auf CDO.
+    unsafe { engine.invoke(library, &mut load) };
+    let asset: ObjectPtr = load.get("ReturnValue")?;
+    if asset == 0 {
+        bail!("{path} konnte nicht geladen werden");
+    }
+    Ok(asset)
+}
+
+/// Vertikaler Boden-Trace (`KismetSystemLibrary.LineTraceSingle`) von `pos.z + 350` bis
+/// `pos.z - 1500` cm, damit Map-Objekte (Truhen, Feuerstellen, Props) exakt auf dem Terrain
+/// stehen statt in der Luft zu schweben. Game thread.
+pub(super) fn trace_ground_z_now(
+    engine: &Engine,
+    world_context: ObjectPtr,
+    pos: Vec3,
+) -> Option<f32> {
+    use engine::kismet_system_library::{FULL_NAME, functions};
+
+    // FHitResult-Layout aus Engine_struct.h:
+    //   0x18..0x24: ImpactPoint (FVector: x, y, z)
+    //   0x5d:       Bit 0 = bBlockingHit
+    const IMPACT_Z_OFFSET: usize = 0x20;
+    const BLOCKING_BIT_OFFSET: usize = 0x5d;
+
+    if !engine.is_live(world_context) {
+        return None;
+    }
+    let library = cdo(engine, FULL_NAME).ok()?;
+    let mut frame = engine.frame(&functions::LINE_TRACE_SINGLE).ok()?;
+    let start_z = pos.z + 350.0;
+    let end_z = pos.z - 1500.0;
+    frame.set("WorldContextObject", world_context).ok()?;
+    frame
+        .set("Start", fvector(Vec3::new(pos.x, pos.y, start_z)))
+        .ok()?;
+    frame
+        .set("End", fvector(Vec3::new(pos.x, pos.y, end_z)))
+        .ok()?;
+    frame.set::<u8>("TraceChannel", 0).ok()?;
+    frame.set_bool("bTraceComplex", false).ok()?;
+    frame.set::<u8>("DrawDebugType", 0).ok()?;
+    frame.set_bool("bIgnoreSelf", true).ok()?;
+    // SAFETY: game thread; CDO & world_context lebendig; ActorsToIgnore ist null-initialisiertes
+    // leeres TArray, OutHit ist ein Zeroed-Struct-Buffer im CallFrame.
+    unsafe { engine.invoke(library, &mut frame) };
+    if !frame.get_bool("ReturnValue").unwrap_or(false) {
+        return None;
+    }
+    let hit = frame.raw("OutHit").ok()?;
+    if hit.len() <= BLOCKING_BIT_OFFSET || (hit[BLOCKING_BIT_OFFSET] & 1) == 0 {
+        return None;
+    }
+    let z = f32::from_le_bytes(hit[IMPACT_Z_OFFSET..IMPACT_Z_OFFSET + 4].try_into().ok()?);
+    (z.is_finite() && z >= end_z && z <= start_z).then_some(z)
+}
+
 /// Leva o jogador para longe com o teleporte do jogo, que espera o chão carregar antes de
 /// soltar o personagem.
 pub(super) fn travel_now(
@@ -805,9 +1262,13 @@ pub(super) fn travel_now(
     Ok(())
 }
 
-/// Laufender Animations-Cache `(mesh_ptr, mesh_name) -> (clip_ptr, clip_name)`.
-static PLAYING: std::sync::Mutex<Option<HashMap<(usize, (u32, u32)), (usize, (u32, u32))>>> =
-    std::sync::Mutex::new(None);
+/// Laufender Animations-Cache `(mesh_ptr, mesh_name, skeletal_mesh_ptr) -> (clip_ptr, clip_name)`.
+/// Enthält auch den `USkeletalMesh*`-Asset-Pointer, damit nach einem asynchronen
+/// `CustomizableCharacterComponent::ReloadCharacter()` (z. B. Meister-Alchemistin Ilda)
+/// sofort erkannt wird, dass das Mesh getauscht wurde — sonst bliebe der NPC in T-Pose.
+static PLAYING: std::sync::Mutex<
+    Option<HashMap<(usize, (u32, u32), usize), (usize, (u32, u32))>>,
+> = std::sync::Mutex::new(None);
 
 /// Leert den Animations-Cache (z. B. nach Fast-Travel / Weltwechsel).
 pub(super) fn clear_playing_cache() {
@@ -845,6 +1306,9 @@ fn play_clip_now(
     let Some(mesh_name) = object_name(mesh) else {
         return Ok(false);
     };
+    let skel_mesh_ptr =
+        read_checked::<usize>(mesh + engine::skinned_mesh_component::offsets::SKELETAL_MESH)
+            .unwrap_or(0);
     let Some(skeleton) = mesh_skeleton(mesh).filter(|sk| engine.is_live(*sk)) else {
         return Ok(false);
     };
@@ -874,7 +1338,7 @@ fn play_clip_now(
     // Eigener Cache: welche Animation läuft auf welchem Mesh. `AnimationData` wird von
     // PlayAnimation in der Shipping-Version nicht aktualisiert -> ohne Cache würde die
     // Animation bei jeder Bewegung neu gestartet (Monster frieren im 1. Frame ein / gleiten).
-    let mesh_key = (mesh, mesh_name);
+    let mesh_key = (mesh, mesh_name, skel_mesh_ptr);
     let clip_val = (clip, cached_clip.name);
     let cached = PLAYING
         .lock()
@@ -1007,7 +1471,7 @@ pub(super) fn apply_motion_now(
     archetype: Option<&str>,
     motion: PuppetMotion,
     clips: &Clips,
-) {
+) -> bool {
     let hidden = engine::actor::offsets::B_HIDDEN;
     if read_checked::<u8>(actor + hidden.offset).is_some_and(|b| b & hidden.mask() != 0)
         && let Err(e) = show_now(engine, actor)
@@ -1015,11 +1479,14 @@ pub(super) fn apply_motion_now(
         debug!("mostrar boneco: {e:#}");
     }
     let Some(character) = engine.find_class(engine::character::FULL_NAME) else {
-        return;
+        return true;
     };
     // SAFETY: `actor` está vivo (conferido pelo chamador); `character` é UClass do GObjects.
     if !unsafe { engine.is_a(actor, character) } {
-        return;
+        return true;
+    }
+    if is_character_loading_now(engine, actor) {
+        return false;
     }
     let component = |offset: usize| {
         read_checked::<usize>(actor + offset).filter(|p| *p != 0 && engine.is_live(*p))
@@ -1027,14 +1494,17 @@ pub(super) fn apply_motion_now(
     if let Some(mesh) = find_mesh_with_skeleton_now(engine, actor)
         .or_else(|| component(engine::character::offsets::MESH))
     {
+        // Vor PlayAnimation sicherstellen, dass AblAbilityComponent+0xf8 nicht mehr auf die
+        // alte AnimInstance zeigt (die durch SingleNode zerstört wird).
+        clear_abl_cached_ptr_now(engine, actor, false);
         match play_clip_now(engine, mesh, archetype, clips, motion.clip, motion.rate) {
-            Ok(true) => return,
+            Ok(true) => return true,
             Ok(false) => {}
             Err(e) => debug!("animação do boneco: {e:#}"),
         }
     }
     let Some(cmc) = component(engine::character::offsets::CHARACTER_MOVEMENT) else {
-        return;
+        return true;
     };
     // SAFETY: game thread; `cmc` é o UCharacterMovementComponent vivo do ator; offsets do SDK
     // (`MovementComponent.Velocity` FVector, `CharacterMovementComponent.MovementMode` u8).
@@ -1048,17 +1518,104 @@ pub(super) fn apply_motion_now(
             motion.movement_mode,
         );
     }
+    true
+}
+
+/// Beseitigt den Dangling-Pointer in `UAblAbilityComponent + 0xf8` auf gespawnten Puppets.
+///
+/// Forensik-Beweis aus 3 Minidumps (`+0x1a47670`, `+0x3af3958`, `+0x56bf8b0`):
+/// 1. `PlayAnimation` (SingleNode) zerstört die ursprüngliche `AnimInstance`, aber
+///    `UAblAbilityComponent` (`UNPC_Component + 0x10e8` in Build 1.0.2206568) behält an `+0xf8`
+///    den alten Raw-Pointer (obwohl der `FWeakObjectPtr` an `+0xf0` abgelaufen ist).
+/// 2. Beim späteren NPC-Suspend (`+0x2c7d127 -> +0x1a6f5f0 -> +0x1a47670`) prüft das Spiel
+///    nur `[abl + 0xf8] != 0` OHNE `+0xf0`-IsValid-Check und schreibt `0x01` an `[ptr + 0xa9]`.
+/// 3. Zeigt der freigegebene Pointer auf unmapped Memory -> Crash `+0x1a47670`.
+///    Wurde der Speicher an ein `USkeletalMeshComponent` neu vergeben -> das `0x01`-Byte trifft
+///    exakt `+0x771` (`LinkedInstances.ArrayNum = 0x100 = 256` bei `Data = NULL`) ->
+///    GC-Crash `+0x3af3958` oder PreDestroy-Crash `+0x56bf8b0`.
+fn clear_abl_cached_ptr_now(engine: &Engine, actor: ObjectPtr, stop_abilities: bool) {
+    use arcantia_sdk::FunctionRef;
+
+    const ABL_CLASS: &str = "AbleCore.AblAbilityComponent";
+    const ABL_WEAK_OFFSET: usize = 0xf0;
+    const ABL_CACHED_PTR_OFFSET: usize = 0xf8;
+    const ABL_CANCEL_ALL: FunctionRef = FunctionRef {
+        full_name: "Function AbleCore.AblAbilityComponent.CancelAllAbilities",
+        owner: "AbleCore.AblAbilityComponent",
+        name: "CancelAllAbilities",
+        signature: "void CancelAllAbilities(enum class EAblAbilityTaskResult ResultToUse, bool bHideActor)",
+        flags: "Final|Native|Public|BlueprintCallable",
+    };
+    const ABL_SET_IGNORE: FunctionRef = FunctionRef {
+        full_name: "Function AbleCore.AblAbilityComponent.SetIgnorePlayAbility",
+        owner: "AbleCore.AblAbilityComponent",
+        name: "SetIgnorePlayAbility",
+        signature: "void SetIgnorePlayAbility(bool bFlag)",
+        flags: "Final|Native|Public|BlueprintCallable",
+    };
+
+    let Ok(abl) = component_now(engine, actor, ABL_CLASS) else {
+        return;
+    };
+    if abl == 0 || !engine.is_live(abl) {
+        return;
+    }
+    if stop_abilities {
+        if let Ok(mut cancel) = engine.frame(&ABL_CANCEL_ALL)
+            && cancel.set::<u8>("ResultToUse", 2).is_ok()
+            && cancel.set_bool("bHideActor", false).is_ok()
+        {
+            // SAFETY: game thread; abl vivo.
+            unsafe { engine.invoke(abl, &mut cancel) };
+        }
+        if let Ok(mut ignore) = engine.frame(&ABL_SET_IGNORE)
+            && ignore.set_bool("bFlag", true).is_ok()
+        {
+            // SAFETY: game thread; abl vivo.
+            unsafe { engine.invoke(abl, &mut ignore) };
+        }
+        if let Ok(mut tick) =
+            engine.frame(&engine::actor_component::functions::SET_COMPONENT_TICK_ENABLED)
+            && tick.set_bool("bEnabled", false).is_ok()
+        {
+            // SAFETY: game thread; abl vivo.
+            unsafe { engine.invoke(abl, &mut tick) };
+        }
+        if let Ok(mut deact) = engine.frame(&engine::actor_component::functions::DEACTIVATE) {
+            // SAFETY: game thread; abl vivo.
+            unsafe { engine.invoke(abl, &mut deact) };
+        }
+    }
+
+    let old_ptr = read_checked::<usize>(abl + ABL_CACHED_PTR_OFFSET).unwrap_or(0);
+    if old_ptr != 0 {
+        // SAFETY: game thread; `abl` ist nachweislich ein lebender `UAblAbilityComponent`.
+        // Sowohl `0x142c7d12e` als auch `0x141a3a6f6` prüfen `[abl + 0xf8] == 0` und
+        // überspringen den Schreibzugriff sicher.
+        unsafe {
+            write::<i32>(abl + ABL_WEAK_OFFSET, -1);
+            write::<i32>(abl + ABL_WEAK_OFFSET + 4, 0);
+            write::<usize>(abl + ABL_CACHED_PTR_OFFSET, 0);
+        }
+        static LOGGED_ABL_CLEAR: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_ABL_CLEAR.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            info!(
+                abl = format_args!("0x{abl:x}"),
+                old_ptr = format_args!("0x{old_ptr:x}"),
+                "AblAbilityComponent +0xf0/+0xf8 genullt (Fix für +0x1a47670 / +0x3af3958 / +0x56bf8b0)"
+            );
+        }
+    }
 }
 
 /// Deaktiviert auf gespawnten NPC-/Monster-Puppets die interne Hogwarts-Legacy-KI
-/// (`UNPC_Component`, `UBehaviorTreeComponent`, Perception, Actor-Tick), damit sie ohne
-/// `AIController` nicht im `NPC_Manager`/Suspend-System auf verwaiste Pointer zugreifen
-/// (Minidump `HogwartsLegacy.exe+0x1a47670` via `UNPC_Component+0x10e8`).
+/// (`UAblAbilityComponent`, `UBehaviorTreeComponent`, `UNPC_Component`, Perception).
 fn stop_npc_ai_now(engine: &Engine, actor: ObjectPtr) {
     use arcantia_sdk::FunctionRef;
 
     const NPC_COMPONENT_CLASS: &str = "Phoenix.NPC_Component";
-    const NPC_COMP_BT_OFFSET: usize = 0x10e8;
+    const BT_CLASS: &str = "AIModule.BehaviorTreeComponent";
     const BRAIN_STOP_LOGIC: FunctionRef = FunctionRef {
         full_name: "Function AIModule.BrainComponent.StopLogic",
         owner: "AIModule.BrainComponent",
@@ -1084,28 +1641,32 @@ fn stop_npc_ai_now(engine: &Engine, actor: ObjectPtr) {
         }
     };
 
+    clear_abl_cached_ptr_now(engine, actor, true);
+
+    if let Ok(bt) = component_now(engine, actor, BT_CLASS)
+        && bt != 0
+        && engine.is_live(bt)
+    {
+        if let Ok(mut stop) = engine.frame(&BRAIN_STOP_LOGIC) {
+            let reason = UeString::new("Arcantia");
+            if stop.set("Reason", reason.as_fstring()).is_ok() {
+                // SAFETY: game thread; bt vivo; reason vive até o fim da chamada.
+                unsafe { engine.invoke(bt, &mut stop) };
+            }
+        }
+        disable_comp(bt);
+    }
+
     if let Ok(npc_comp) = component_now(engine, actor, NPC_COMPONENT_CLASS)
         && npc_comp != 0
         && engine.is_live(npc_comp)
     {
-        if let Some(bt) = read_checked::<usize>(npc_comp + NPC_COMP_BT_OFFSET)
-            .filter(|p| *p != 0 && engine.is_live(*p))
-        {
-            if let Ok(mut stop) = engine.frame(&BRAIN_STOP_LOGIC) {
-                let reason = UeString::new("Arcantia");
-                if stop.set("Reason", reason.as_fstring()).is_ok() {
-                    // SAFETY: game thread; bt vivo; reason vive até o fim da chamada.
-                    unsafe { engine.invoke(bt, &mut stop) };
-                }
-            }
-            disable_comp(bt);
-        }
         disable_comp(npc_comp);
 
         static LOGGED_ONCE: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if !LOGGED_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            info!("NPC_Component + BehaviorTree auf gespawntem Puppet deaktiviert");
+            info!("NPC_Component + AblAbilityComponent auf gespawntem Puppet deaktiviert");
         }
     }
 
@@ -1119,12 +1680,6 @@ fn stop_npc_ai_now(engine: &Engine, actor: ObjectPtr) {
         {
             // SAFETY: game thread; actor vivo.
             unsafe { engine.invoke(actor, &mut perc) };
-        }
-        if let Ok(mut atick) = engine.frame(&engine::actor::functions::SET_ACTOR_TICK_ENABLED)
-            && atick.set_bool("bEnabled", false).is_ok()
-        {
-            // SAFETY: game thread; actor vivo.
-            unsafe { engine.invoke(actor, &mut atick) };
         }
     }
 }
@@ -1268,6 +1823,9 @@ pub(super) fn apply_loadout_now(
     if !engine.is_live(player) {
         bail!("o personagem local saiu do mundo");
     }
+    if is_fast_traveling_now(engine) {
+        bail!("FastTravel aktiv — Zauber-Loadout zurückgestellt");
+    }
     if !loadout.announce {
         // O jogo enfileira um aviso de tela cheia por feitiço.
         const QUIET: Duration = Duration::from_secs(3);
@@ -1321,6 +1879,7 @@ pub(super) fn apply_loadout_now(
         let mut tabs = engine.frame(&ui::functions::UNLOCK_ALL_PAUSE_MENU_TABS)?;
         // SAFETY: game thread; gerenciador vivo.
         unsafe { engine.invoke(ui_manager, &mut tabs) };
+        unlock_map_now(engine, ui_manager, manager);
 
         if let Ok(mut lock) = engine.frame(&ui::functions::SET_TEMP_PAUSE_LOCK) {
             if lock.set_bool("pTempPauseLock", false).is_ok() {
@@ -1357,13 +1916,38 @@ pub(super) fn apply_loadout_now(
         bail!("QuickActionManager.Get() sem instância");
     }
     for slot in &loadout.slots {
-        let name = UeString::new(&slot.spell);
-        let mut put = engine.frame(&bar::functions::SLOT_SPELL_FROM_CODE)?;
-        put.set("SpellID", name.as_fstring())?;
-        put.set::<i32>("Slot", slot.slot.into())?;
-        put.set::<i32>("Group", slot.group.into())?;
-        // SAFETY: game thread; gerenciador vivo; `name` vive até o fim da chamada.
-        unsafe { engine.invoke(bar_manager, &mut put) };
+        if slot.action == 0 {
+            let name = UeString::new(&slot.spell);
+            let mut put = engine.frame(&bar::functions::SLOT_SPELL_FROM_CODE)?;
+            put.set("SpellID", name.as_fstring())?;
+            put.set::<i32>("Slot", slot.slot.into())?;
+            put.set::<i32>("Group", slot.group.into())?;
+            // SAFETY: game thread; gerenciador vivo; `name` vive até o fim da chamada.
+            unsafe { engine.invoke(bar_manager, &mut put) };
+        } else {
+            let item_name = UeString::new(&slot.spell);
+            let variation = UeString::new("");
+            let holder = UeString::new("ActorBackpack");
+            let mut put = engine.frame(&bar::functions::UPDATE_SELECTED_ACTION_ITEM)?;
+            put.set("ItemName", item_name.as_fstring())?;
+            put.set("ItemVariation", variation.as_fstring())?;
+            put.set::<u8>("ItemType", 0)?; // EUIQActionBarType::QuickAction_Spells
+            put.set("ItemHolder", holder.as_fstring())?;
+            put.set::<i32>("RequestedGroupIndex", slot.group.into())?;
+            put.set::<i32>("Amount", 0)?;
+            put.set::<i32>("RequestedMacroIndex", slot.slot.into())?;
+            put.set::<i32>("Index", slot.action.into())?;
+            // SAFETY: game thread; statische Methode auf CDO; FStrings leben bis nach invoke.
+            unsafe { engine.invoke(bar_library, &mut put) };
+        }
+    }
+    if !loadout.slots.is_empty()
+        && let Ok(mut reload) = engine.frame(&wand::functions::LOAD_ALL_SLOTTED_SPELLS)
+        && reload.set("InActor", player).is_ok()
+    {
+        // Nach dem Slotten alle geslotteten Zauber erneut in den Zauberstab laden.
+        // SAFETY: game thread; statische Methode auf CDO; player vivo.
+        unsafe { engine.invoke(wand_library, &mut reload) };
     }
     let mut shield = engine.frame(&biped_player::functions::SET_INVULNERABLE)?;
     shield.set_bool("bInInvulnerable", true)?;
@@ -1377,12 +1961,218 @@ pub(super) fn apply_loadout_now(
     Ok(())
 }
 
-/// Öffnet das Handbuch-/Einstellungsmenü direkt über UIManager (Notfall-Taste F9).
-pub(super) fn open_pause_menu_now(engine: &Engine, ui_manager: ObjectPtr) -> Result<()> {
+/// Schaltet die Weltkarte (`M` / `PAGE_MAP`) und das `MapSubSystem` auch ohne gespieltes
+/// Story-Intro frei (`M_Intro3_Complete`, `ToggleMenuTab`, `SetHasIntroPlayed`,
+/// `SetOverrideFIG01FTCheck`).
+fn unlock_map_now(engine: &Engine, ui_manager: ObjectPtr, lock_manager: ObjectPtr) {
+    use arcantia_sdk::FunctionRef;
+    use phoenix::{lock_manager_interface as locks, ui_manager as ui};
+
+    const MAP_SET_INTRO: FunctionRef = FunctionRef {
+        full_name: "Function Phoenix.MapSubSystem.SetHasIntroPlayed",
+        owner: "Phoenix.MapSubSystem",
+        name: "SetHasIntroPlayed",
+        signature: "void SetHasIntroPlayed(bool HasPlayed)",
+        flags: "Final|Native|Public|BlueprintCallable",
+    };
+    const MAP_GET_INTRO: FunctionRef = FunctionRef {
+        full_name: "Function Phoenix.MapSubSystem.GetHasIntroPlayed",
+        owner: "Phoenix.MapSubSystem",
+        name: "GetHasIntroPlayed",
+        signature: "bool GetHasIntroPlayed()",
+        flags: "Final|Native|Public|BlueprintCallable",
+    };
+    const MAP_OVERRIDE_FIG01: FunctionRef = FunctionRef {
+        full_name: "Function Phoenix.MapSubSystem.SetOverrideFIG01FTCheck",
+        owner: "Phoenix.MapSubSystem",
+        name: "SetOverrideFIG01FTCheck",
+        signature: "void SetOverrideFIG01FTCheck(bool pOverrideCheck)",
+        flags: "Final|Native|Public|BlueprintCallable",
+    };
+
+    const STATS_CLASS: &str = "Phoenix.StatsManager";
+    const STATS_ADD_NEW: FunctionRef = FunctionRef {
+        full_name: "Function Phoenix.StatsManager.AddNewStat",
+        owner: "Phoenix.StatsManager",
+        name: "AddNewStat",
+        signature: "bool AddNewStat(struct FName StatID, int32_t Value)",
+        flags: "Final|Native|Static|Public|BlueprintCallable",
+    };
+    const STATS_SET: FunctionRef = FunctionRef {
+        full_name: "Function Phoenix.StatsManager.SetStat",
+        owner: "Phoenix.StatsManager",
+        name: "SetStat",
+        signature: "void SetStat(struct FName Key, int32_t Value)",
+        flags: "Final|Native|Static|Public|BlueprintCallable",
+    };
+    const STATS_READ: FunctionRef = FunctionRef {
+        full_name: "Function Phoenix.StatsManager.ReadStat",
+        owner: "Phoenix.StatsManager",
+        name: "ReadStat",
+        signature: "int32_t ReadStat(struct FName Key)",
+        flags: "Final|Native|Static|Public|BlueprintCallable",
+    };
+
+    // Disassembly-Beweis (`UIManager::FieldGuideMenuStart` @ 0x14346e665..0x14346e6a1):
+    // Das Spiel prüft `StatsManager::StatExists("M_WEK_01_FieldGuideGiven") && ReadStat(...) != 0`
+    // (NICHT LockManager!). Ist der Stat 0, springt es in "No Field Guide - Straight To Settings"
+    // und sperrt Ausrüstung + Karte (`M`).
+    let mut fg_stat_after: Option<i32> = None;
+    if let Ok(stats_cdo) = cdo(engine, STATS_CLASS)
+        && let Ok(stat_name) = unsafe { engine.make_name("M_WEK_01_FieldGuideGiven") }
+    {
+        if let Ok(mut add) = engine.frame(&STATS_ADD_NEW)
+            && add.set("StatID", stat_name).is_ok()
+            && add.set::<i32>("Value", 1).is_ok()
+        {
+            // SAFETY: game thread; statische Methode auf CDO.
+            unsafe { engine.invoke(stats_cdo, &mut add) };
+        }
+        if let Ok(mut set) = engine.frame(&STATS_SET)
+            && set.set("Key", stat_name).is_ok()
+            && set.set::<i32>("Value", 1).is_ok()
+        {
+            // SAFETY: game thread; statische Methode auf CDO.
+            unsafe { engine.invoke(stats_cdo, &mut set) };
+        }
+        fg_stat_after = engine.frame(&STATS_READ).ok().and_then(|mut f| {
+            f.set("Key", stat_name).ok()?;
+            // SAFETY: game thread; statische Methode auf CDO.
+            unsafe { engine.invoke(stats_cdo, &mut f) };
+            f.get::<i32>("ReturnValue").ok()
+        });
+    }
+
+    // Zusätzlich alle 8 im Binary nachgewiesenen `MenuTab_*`- und Prolog-Locks im LockManager
+    // öffnen (u. a. `MenuTab_Map`, geprüft in `UIManager::FieldGuideMenuStart` @ 0x14346e6de).
+    for lock_name in [
+        "M_WEK_01_FieldGuideGiven",
+        "M_Intro3_Complete",
+        "M_OLI_01_HogwartsExteriors",
+        "BroomAvailable",
+        "MenuTab_Challenges",
+        "MenuTab_Character",
+        "MenuTab_Collections",
+        "MenuTab_Inventory",
+        "MenuTab_Mail",
+        "MenuTab_Map",
+        "MenuTab_Quests",
+        "MenuTab_Talents",
+    ] {
+        if let Ok(id) = unsafe { engine.make_name(lock_name) }
+            && let Ok(mut frame) = engine.frame(&locks::functions::UNLOCK)
+            && frame.set("LockId", id).is_ok()
+        {
+            // SAFETY: game thread; lock_manager ist CDO.
+            unsafe { engine.invoke(lock_manager, &mut frame) };
+        }
+    }
+
+    // Alle 9 Pause-/Handbuch-Tabs explizit einblenden (inkl. PAGE_MAP = 4).
+    for page in 0u8..9u8 {
+        if let Ok(mut tab) = engine.frame(&ui::functions::TOGGLE_MENU_TAB)
+            && tab.set::<u8>("MenuPage", page).is_ok()
+            && tab.set_bool("ShouldShow", true).is_ok()
+        {
+            // SAFETY: game thread; ui_manager vivo.
+            unsafe { engine.invoke(ui_manager, &mut tab) };
+        }
+    }
+
+    // MapSubSystem über UIManager holen und als „Intro abgeschlossen“ markieren.
+    // ACHTUNG: Niemals `MapSubSystem.IsMapReady()` bei geschlossener Karte aufrufen —
+    // `HogwartsLegacy.exe+0x34056c7` dereferenziert `ActiveMap` ohne NULL-Check!
+    let map_sub: ObjectPtr = engine
+        .frame(&ui::functions::GET_MAP_SUB_SYSTEM)
+        .ok()
+        .and_then(|mut f| {
+            // SAFETY: game thread; ui_manager vivo.
+            unsafe { engine.invoke(ui_manager, &mut f) };
+            f.get("ReturnValue").ok()
+        })
+        .unwrap_or(0);
+    if map_sub == 0 || !engine.is_live(map_sub) {
+        debug!("MapSubSystem nicht verfügbar beim Freischalten der Karte");
+        return;
+    }
+
+    let intro_before = engine.frame(&MAP_GET_INTRO).ok().and_then(|mut f| {
+        // SAFETY: game thread; map_sub vivo.
+        unsafe { engine.invoke(map_sub, &mut f) };
+        f.get_bool("ReturnValue").ok()
+    });
+    if let Ok(mut set_intro) = engine.frame(&MAP_SET_INTRO)
+        && set_intro.set_bool("HasPlayed", true).is_ok()
+    {
+        // SAFETY: game thread; map_sub vivo.
+        unsafe { engine.invoke(map_sub, &mut set_intro) };
+    }
+    if let Ok(mut fig01) = engine.frame(&MAP_OVERRIDE_FIG01)
+        && fig01.set_bool("pOverrideCheck", true).is_ok()
+    {
+        // SAFETY: game thread; map_sub vivo.
+        unsafe { engine.invoke(map_sub, &mut fig01) };
+    }
+    let intro_after = engine.frame(&MAP_GET_INTRO).ok().and_then(|mut f| {
+        unsafe { engine.invoke(map_sub, &mut f) };
+        f.get_bool("ReturnValue").ok()
+    });
+    info!(
+        fg_stat_after = ?fg_stat_after,
+        intro_before = ?intro_before,
+        intro_after = ?intro_after,
+        "Weltkarte / Handbuch / MapSubSystem freigeschaltet"
+    );
+}
+
+/// Öffnet das Handbuch-/Einstellungsmenü sauber über `UIManager.FieldGuideMenuStart()` (F9).
+/// Im Gegensatz zu `LoadFieldGuideScreen()` initialisiert `FieldGuideMenuStart()` auch die
+/// 3D-Vorschau-Welt (`FieldGuideWorld`), sodass der Vorschau-Charakter nach Reisen nie NULL ist.
+pub(super) fn open_pause_menu_now(
+    engine: &Engine,
+    player: ObjectPtr,
+    ui_manager: ObjectPtr,
+) -> Result<()> {
     use phoenix::ui_manager as ui;
 
-    if !engine.is_live(ui_manager) {
-        bail!("UIManager nicht mehr aktiv");
+    static LAST_F9: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    if let Ok(mut last) = LAST_F9.lock() {
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
+            debug!("F9 ignoriert (Cooldown 2 s gegen Mehrfach-Auslösung)");
+            return Ok(());
+        }
+        *last = Some(now);
+    }
+
+    if is_fast_traveling_now(engine) {
+        debug!("F9 ignoriert (FastTravel aktiv)");
+        return Ok(());
+    }
+    if !engine.is_live(player) || !engine.is_live(ui_manager) {
+        bail!("Spieler oder UIManager nicht mehr aktiv");
+    }
+    let in_pause = engine
+        .frame(&ui::functions::IN_PAUSE_MODE)
+        .ok()
+        .and_then(|mut f| {
+            // SAFETY: game thread; ui_manager vivo.
+            unsafe { engine.invoke(ui_manager, &mut f) };
+            f.get_bool("ReturnValue").ok()
+        })
+        .unwrap_or(false);
+    let in_fg_trans = engine
+        .frame(&ui::functions::IN_FIELD_GUIDE_MENU_TRANSITION)
+        .ok()
+        .and_then(|mut f| {
+            // SAFETY: game thread; ui_manager vivo.
+            unsafe { engine.invoke(ui_manager, &mut f) };
+            f.get_bool("ReturnValue").ok()
+        })
+        .unwrap_or(false);
+    if in_pause || in_fg_trans {
+        debug!(in_pause, in_fg_trans, "F9 ignoriert (Menü bereits offen oder im Übergang)");
+        return Ok(());
     }
     if let Ok(mut pre) = engine.frame(&ui::functions::SET_IN_PRE_GAMEPLAY_STATE) {
         if pre.set_bool("InPreGameplayState", false).is_ok() {
@@ -1415,64 +2205,286 @@ pub(super) fn open_pause_menu_now(engine: &Engine, ui_manager: ObjectPtr) -> Res
     // SAFETY: game thread; ui_manager vivo.
     unsafe { engine.invoke(ui_manager, &mut tabs) };
 
-    let mut load = engine.frame(&ui::functions::LOAD_FIELD_GUIDE_SCREEN)?;
+    let mut start = engine.frame(&ui::functions::FIELD_GUIDE_MENU_START)?;
+    let _ = start.set::<u8>("PrePauseSeason", 0);
     // SAFETY: game thread; ui_manager vivo.
-    unsafe { engine.invoke(ui_manager, &mut load) };
-    info!("Handbuch-/Einstellungsmenü per F9 direkt geöffnet");
+    unsafe { engine.invoke(ui_manager, &mut start) };
+    info!("Handbuch-/Einstellungsmenü per F9 über UIManager.FieldGuideMenuStart geöffnet");
     Ok(())
 }
 
-/// Liest die aktuell belegten Zauber-Slots (Gruppen 0..3, Slots 0..3) über `QuickActionManager`.
+pub(super) const UI_ADD_TICKER: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.UIManager.AddTextTickerNotification",
+    owner: "Phoenix.UIManager",
+    name: "AddTextTickerNotification",
+    signature: "void AddTextTickerNotification(struct FString NotificationText)",
+    flags: "Final|Native|Static|Public|BlueprintCallable",
+};
+const UI_SHOW_OK_POPUP: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.UIManager.ShowOkPopup",
+    owner: "Phoenix.UIManager",
+    name: "ShowOkPopup",
+    signature: "struct UPopupScreen* ShowOkPopup(struct FString TitleString, struct FString DescriptionString, bool IsDescTranslated, bool bPausesTheGame, struct UUserWidget* ContentWidget, enum class EUIPopupPriority PopupPriority, bool bAutoCloseOnButtonPress, int32_t ZOrder)",
+    flags: "Final|Native|Public|BlueprintCallable",
+};
+const UI_IS_POPUP_READY: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.UIManager.IsPopupReady",
+    owner: "Phoenix.UIManager",
+    name: "IsPopupReady",
+    signature: "bool IsPopupReady()",
+    flags: "Final|Native|Public|BlueprintCallable",
+};
+const POPUP_SET_DESCRIPTION: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.PopupScreen.SetPopupDescription",
+    owner: "Phoenix.PopupScreen",
+    name: "SetPopupDescription",
+    signature: "void SetPopupDescription(struct FString DescriptionString, bool isTranslated)",
+    flags: "Event|Public|BlueprintEvent",
+};
+const POPUP_CLOSE: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.PopupScreen.ClosePopup",
+    owner: "Phoenix.PopupScreen",
+    name: "ClosePopup",
+    signature: "void ClosePopup(int32_t CompletionActionIndex)",
+    flags: "Final|Native|Public|BlueprintCallable",
+};
+
+/// Offset von `UPopupScreen::bPopupClosedEventSent` (laut `Phoenix_classes.h`, `0x3bb`).
+const POPUP_CLOSED_EVENT_SENT_OFFSET: usize = 0x3bb;
+
+/// Verifizierbares Handle auf ein geöffnetes natives `UPopupScreen` (inkl. `FName`-Identität
+/// gegen UE4-Pointer-Recycling nach GC).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NativePopupHandle {
+    pub ptr: ObjectPtr,
+    pub name: (u32, u32),
+}
+
+/// Zeigt eine native Hogwarts-Legacy-Ticker-Benachrichtigung über
+/// `Phoenix.UIManager.AddTextTickerNotification` (statische Native-Funktion auf dem CDO).
+pub(super) fn show_native_ticker_now(engine: &Engine, text: &str) -> Result<()> {
+    if text.is_empty() || is_fast_traveling_now(engine) {
+        bail!("Ticker während Fast-Travel oder leer übersprungen");
+    }
+    let ui_cdo = cdo(engine, phoenix::ui_manager::FULL_NAME)?;
+    let mut frame = engine.frame(&UI_ADD_TICKER)?;
+    let msg = UeString::new(text);
+    frame.set("NotificationText", msg.as_fstring())?;
+    // SAFETY: game thread; `ui_cdo` ist der lebende UIManager-CDO; `msg` lebt bis nach invoke.
+    unsafe { engine.invoke(ui_cdo, &mut frame) };
+    Ok(())
+}
+
+/// Öffnet ein echtes Hogwarts-Legacy-OK-Popup-Fenster über `Phoenix.UIManager.ShowOkPopup`
+/// (Original-Hintergrund, -Schriftart, -Ornamente und -Sound, ohne das Spiel zu pausieren).
+pub(super) fn show_native_popup_now(
+    engine: &Engine,
+    title: &str,
+    description: &str,
+) -> Result<Option<NativePopupHandle>> {
+    if is_fast_traveling_now(engine) {
+        return Ok(None);
+    }
+    let Some(ui_manager) = engine
+        .first_instance(phoenix::ui_manager::FULL_NAME)
+        .filter(|ptr| engine.is_live(*ptr))
+    else {
+        return Ok(None);
+    };
+    if let Ok(mut ready) = engine.frame(&UI_IS_POPUP_READY) {
+        // SAFETY: game thread; ui_manager geprüft live.
+        unsafe { engine.invoke(ui_manager, &mut ready) };
+        if !ready.get_bool("ReturnValue").unwrap_or(true) {
+            return Ok(None);
+        }
+    }
+    let mut frame = engine.frame(&UI_SHOW_OK_POPUP)?;
+    let title_s = UeString::new(title);
+    let desc_s = UeString::new(description);
+    frame.set("TitleString", title_s.as_fstring())?;
+    frame.set("DescriptionString", desc_s.as_fstring())?;
+    let _ = frame.set_bool("IsDescTranslated", true);
+    let _ = frame.set_bool("bPausesTheGame", false);
+    let _ = frame.set::<usize>("ContentWidget", 0);
+    let _ = frame.set::<u8>("PopupPriority", 0);
+    let _ = frame.set_bool("bAutoCloseOnButtonPress", true);
+    let _ = frame.set::<i32>("ZOrder", 10);
+    // SAFETY: game thread; `ui_manager` lebt; `title_s` & `desc_s` leben bis nach invoke.
+    unsafe { engine.invoke(ui_manager, &mut frame) };
+    let popup_ptr: usize = frame.get("ReturnValue").unwrap_or(0);
+    if popup_ptr == 0 || !engine.is_live(popup_ptr) {
+        return Ok(None);
+    }
+    // SAFETY: `popup_ptr` wurde gerade von `ShowOkPopup` erzeugt und als live geprüft.
+    let Some(header) = (unsafe { engine.header(popup_ptr) }) else {
+        return Ok(None);
+    };
+    let handle = NativePopupHandle {
+        ptr: popup_ptr,
+        name: (
+            header.name_private.comparison_index,
+            header.name_private.number,
+        ),
+    };
+    info!(
+        title,
+        popup = format_args!("0x{popup_ptr:x}"),
+        "natives Hogwarts-Legacy-Popup über UIManager.ShowOkPopup geöffnet"
+    );
+    Ok(Some(handle))
+}
+
+/// Prüft auf der Game-Thread, ob das über `ShowOkPopup` geöffnete Fenster noch aktiv im Viewport ist.
+pub(super) fn is_native_popup_open_now(engine: &Engine, handle: NativePopupHandle) -> bool {
+    if !engine.is_live(handle.ptr) {
+        return false;
+    }
+    // SAFETY: `handle.ptr` ist live; `header` prüft die Seite vor dem Lesen.
+    let Some(header) = (unsafe { engine.header(handle.ptr) }) else {
+        return false;
+    };
+    if (
+        header.name_private.comparison_index,
+        header.name_private.number,
+    ) != handle.name
+    {
+        return false;
+    }
+    if crate::ue::memory::read_checked::<u8>(handle.ptr + POPUP_CLOSED_EVENT_SENT_OFFSET)
+        .unwrap_or(1)
+        != 0
+    {
+        return false;
+    }
+    if let Ok(mut frame) = engine.frame(&umg::user_widget::functions::IS_IN_VIEWPORT) {
+        // SAFETY: game thread; `handle.ptr` ist als lebendes UPopupScreen verifiziert.
+        unsafe { engine.invoke(handle.ptr, &mut frame) };
+        return frame.get_bool("ReturnValue").unwrap_or(false);
+    }
+    true
+}
+
+/// Aktualisiert den Beschreibungstext eines offenen nativen `UPopupScreen` live (z. B. nach Kauf).
+pub(super) fn update_native_popup_body_now(
+    engine: &Engine,
+    handle: NativePopupHandle,
+    description: &str,
+) -> Result<bool> {
+    if !is_native_popup_open_now(engine, handle) {
+        return Ok(false);
+    }
+    let mut frame = engine.frame(&POPUP_SET_DESCRIPTION)?;
+    let desc_s = UeString::new(description);
+    frame.set("DescriptionString", desc_s.as_fstring())?;
+    let _ = frame.set_bool("isTranslated", true);
+    // SAFETY: game thread; `handle.ptr` ist offen & verifiziert; `desc_s` lebt bis nach invoke.
+    unsafe { engine.invoke(handle.ptr, &mut frame) };
+    Ok(true)
+}
+
+/// Schließt ein offenes natives `UPopupScreen` sauber über `UPopupScreen::ClosePopup(0)`.
+pub(super) fn close_native_popup_now(engine: &Engine, handle: NativePopupHandle) -> Result<()> {
+    if !is_native_popup_open_now(engine, handle) {
+        return Ok(());
+    }
+    let mut frame = engine.frame(&POPUP_CLOSE)?;
+    let _ = frame.set::<i32>("CompletionActionIndex", 0);
+    // SAFETY: game thread; `handle.ptr` ist offen & verifiziert.
+    unsafe { engine.invoke(handle.ptr, &mut frame) };
+    Ok(())
+}
+
+/// Liest alle aktuell belegten Zauber-Slots aus `QuickActionManager` über alle 3 Indizes
+/// (`GroupIndex`, `MacroIndex`, `ActionIndex`), gefiltert auf `EUIQActionBarType::QuickAction_Spells` (0).
 pub(super) fn read_spell_slots_now(engine: &Engine) -> Result<Vec<SpellSlot>> {
     use arcantia_sdk::ue::FName;
     use phoenix::quick_action_manager as bar;
 
+    const QUICK_ACTION_SPELLS: u8 = 0;
+
     let bar_library = cdo(engine, bar::FULL_NAME)?;
 
-    let query = |group_idx: i32, macro_idx: i32, action_idx: i32| -> Option<String> {
-        let mut frame = engine.frame(&bar::functions::GET_ITEM_NAME).ok()?;
-        frame.set::<i32>("GroupIndex", group_idx).ok()?;
-        frame.set::<i32>("MacroIndex", macro_idx).ok()?;
-        frame.set::<i32>("ActionIndex", action_idx).ok()?;
-        // SAFETY: game thread; statische Methode auf CDO.
-        unsafe { engine.invoke(bar_library, &mut frame) };
-        let fname: FName = frame.get("ItemName").ok()?;
-        let s = engine.names.resolve_checked(fname)?;
-        let trimmed = s.trim();
-        let norm = trimmed
-            .strip_prefix("Spell_")
-            .unwrap_or(trimmed)
-            .strip_suffix("SpellTool")
-            .unwrap_or(trimmed.strip_prefix("Spell_").unwrap_or(trimmed));
-        if norm.is_empty()
-            || norm.eq_ignore_ascii_case("None")
-            || !norm
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return None;
-        }
-        Some(norm.to_owned())
-    };
+    let group_count = engine
+        .frame(&bar::functions::GET_ACTION_GROUP_COUNT)
+        .ok()
+        .and_then(|mut f| {
+            // SAFETY: game thread; statische Methode auf CDO.
+            unsafe { engine.invoke(bar_library, &mut f) };
+            f.get::<i32>("ReturnValue").ok()
+        })
+        .unwrap_or(4)
+        .clamp(1, 4) as u8;
 
-    // Aus Live-Log verifiziert: Bei QuickActionManager.GetItemName(GroupIndex, MacroIndex, ActionIndex)
-    // ist GroupIndex = Zauberset (0..3), MacroIndex = Slot (0..3, Tasten 1..4), ActionIndex = 0.
+    // Frames einmal vor der Schleife bauen (0 Allokationen/Mutex-Locks pro Slot) und nur
+    // `ActionIndex = 0` abfragen (Zaubersets liegen laut Live-Log immer auf ActionIndex 0 ->
+    // 16 statt 80-96 ProcessEvent-Aufrufe pro Poll, keine Mikroruckler!).
+    let mut ty = engine.frame(&bar::functions::GET_ITEM_TYPE)?;
+    let mut frame = engine.frame(&bar::functions::GET_ITEM_NAME)?;
+
     let mut slots = Vec::new();
-    for group in 0u8..4 {
+    for group in 0u8..group_count {
         for slot in 0u8..4 {
-            if let Some(spell) = query(group.into(), slot.into(), 0) {
-                slots.push(SpellSlot { group, slot, spell });
+            ty.reset();
+            if ty.set::<i32>("GroupIndex", group.into()).is_err()
+                || ty.set::<i32>("MacroIndex", slot.into()).is_err()
+                || ty.set::<i32>("ItemIndex", 0).is_err()
+            {
+                continue;
             }
+            // SAFETY: game thread; statische Methode auf CDO.
+            unsafe { engine.invoke(bar_library, &mut ty) };
+            let Ok(item_type) = ty.get::<u8>("ReturnValue") else {
+                continue;
+            };
+            if item_type != QUICK_ACTION_SPELLS {
+                continue;
+            }
+
+            frame.reset();
+            if frame.set::<i32>("GroupIndex", group.into()).is_err()
+                || frame.set::<i32>("MacroIndex", slot.into()).is_err()
+                || frame.set::<i32>("ActionIndex", 0).is_err()
+            {
+                continue;
+            }
+            // SAFETY: game thread; statische Methode auf CDO.
+            unsafe { engine.invoke(bar_library, &mut frame) };
+            let Ok(fname) = frame.get::<FName>("ItemName") else {
+                continue;
+            };
+            let Some(s) = engine.names.resolve_checked(fname) else {
+                continue;
+            };
+            let trimmed = s.trim();
+            let norm = trimmed
+                .strip_prefix("Spell_")
+                .unwrap_or(trimmed)
+                .strip_suffix("SpellTool")
+                .unwrap_or(trimmed.strip_prefix("Spell_").unwrap_or(trimmed));
+            if norm.is_empty()
+                || norm.eq_ignore_ascii_case("None")
+                || !norm
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                continue;
+            }
+            slots.push(SpellSlot {
+                group,
+                slot,
+                action: 0,
+                spell: norm.to_owned(),
+            });
         }
     }
 
     static LOGGED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !LOGGED_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        info!(slots = ?slots, "QuickActionManager erste Slot-Abfrage");
+        info!(group_count, slots = ?slots, "QuickActionManager erste Slot-Abfrage");
     }
 
     slots.sort();
-    slots.dedup_by(|a, b| a.group == b.group && a.slot == b.slot);
+    slots.dedup_by(|a, b| a.group == b.group && a.slot == b.slot && a.action == b.action);
     Ok(slots)
 }
 

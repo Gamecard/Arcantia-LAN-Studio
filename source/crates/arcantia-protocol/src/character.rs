@@ -55,6 +55,28 @@ impl CharacterLook {
     }
 }
 
+/// Maximale Anzahl an synchronisierten Kleidungs-/Outfit-Slots pro Spieler.
+pub const MAX_OUTFIT_SLOTS: usize = 24;
+/// Maximale Länge eines Outfit-Slot-Namens (`FName` aus `GetAllOutfitItemTypes`).
+pub const OUTFIT_SLOT_MAX: usize = 64;
+/// Maximale Länge eines `CharacterPiece`-Namens (`FName` aus `GetAddOnMeshPieceName`).
+pub const OUTFIT_PIECE_MAX: usize = 128;
+
+/// Ein einzelnes sichtbares Kleidungs-/Transmog-Teil (`UCustomizableCharacterComponent`).
+///
+/// `piece == ""` bedeutet: Slot wurde ausgezogen oder per Transmog unsichtbar geschaltet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OutfitPiece {
+    pub slot: String,
+    pub piece: String,
+}
+
+/// Kompletter sichtbarer Kleidungs-/Transmog-Zustand eines Spielers (v8).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterOutfit {
+    pub pieces: Vec<OutfitPiece>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AvatarPreset {
     pub slot: AvatarSlot,

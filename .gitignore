@@ -10,7 +10,7 @@ target/
 *.log
 Arcantia-Launcher
 Arcantia-Launcher.exe
-arcantia-server
+/server/arcantia-server
 arcantia_mod.dll
 Arcantia-Client-Windows.zip
 UEBERGABE.md

@@ -28,7 +28,10 @@ pub mod validate;
 pub mod world_map;
 
 pub use address::{HostPort, ServerAddress};
-pub use character::{AvatarPreset, AvatarSlot, Character, CharacterLook, SavedTransform};
+pub use character::{
+    AvatarPreset, AvatarSlot, Character, CharacterLook, CharacterOutfit, MAX_OUTFIT_SLOTS,
+    OUTFIT_PIECE_MAX, OUTFIT_SLOT_MAX, OutfitPiece, SavedTransform,
+};
 pub use codec::{CodecError, MAX_FRAME_SIZE};
 pub use gameplay::{
     Actor, DamageEvent, Dialogue, Disposition, EntityAction, EntityId, EntityInfo, EntityKind,
@@ -50,8 +53,10 @@ pub use world_map::{
 /// rates e limite de nível do PvP nas regras, experiência por evento em 64 bits;
 /// 5 = o corpo escolhido no criador do jogo vai junto com o visual; travas do jogo liberadas pelo
 /// servidor no `Welcome`; 6 = mapa do servidor (objetos, portas, baús, teleportes, viagem rápida,
-/// zonas, regras sobre o que é nativo do jogo e importação do mapa do jogo).
-pub const PROTOCOL_VERSION: u16 = 7;
+/// zonas, regras sobre o que é nativo do jogo e importação do mapa do jogo); 7 = Host-NPC-Sync
+/// (LAN-Spiegelung von Welt-NPCs); 8 = Live-Sync getragener Kleidung/Outfits/Transmogs
+/// (`CharacterOutfit`, `ClientMessage::UpdateOutfit`, `ServerMessage::PlayerOutfit`).
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Identificador ALPN negociado no handshake QUIC/TLS.
 pub const ALPN: &[u8] = b"arcantia/1";

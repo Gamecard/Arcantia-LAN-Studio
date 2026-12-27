@@ -173,8 +173,26 @@ function grantRewardToAll(chapter) {
   }
 }
 
+function questHudLine() {
+  const ch = currentChapter();
+  if (!ch) {
+    return `[QUEST] Koop-Story gemeistert! || Freie Jagd: ${state.bonusKills} Bonus-Kills (/quest neu)`;
+  }
+  return `[QUEST] ${ch.title} || ${ch.goalText(state)}`;
+}
+
+function syncQuestHud(targetPlayer) {
+  const line = questHudLine();
+  if (targetPlayer) {
+    targetPlayer.sendMessage(line);
+  } else {
+    arcantia.world.broadcast(line);
+  }
+}
+
 function showStatus(targetPlayer) {
   const ch = currentChapter();
+  syncQuestHud(targetPlayer);
   if (!ch) {
     targetPlayer.sendMessage(
       `[Koop-Story] Alle 6 Kapitel abgeschlossen! (Durchläufe: ${state.runsCompleted}, Bonus-Jagden: ${state.bonusKills}) — Tippe /quest neu für einen neuen Durchlauf.`
@@ -210,6 +228,7 @@ function completeCurrentChapter(triggerName) {
       `[Koop-Story] GLÜCKWUNSCH! Ihr habt „Die Schatten über Hogsmeade“ gemeinsam gemeistert! Jeder weitere Monster-Kill gibt jetzt Koop-Bonusgold (oder /quest neu für einen neuen Durchlauf).`
     );
   }
+  syncQuestHud(null);
 }
 
 function spawnChapterBoss(ch) {
@@ -224,6 +243,7 @@ function spawnChapterBoss(ch) {
   arcantia.world.broadcast(
     `[Koop-Story] ACHTUNG! ${ch.bossName} ist erschienen! Besiegt den Boss gemeinsam!`
   );
+  syncQuestHud(null);
 }
 
 // --- Events ---
@@ -283,6 +303,7 @@ arcantia.on("entityDied", (entity, killer) => {
       arcantia.world.broadcast(
         `[Koop-Jagd] ${entity.name} gemeinsam besiegt! +${bonus} Bonus-Gold für alle.`
       );
+      syncQuestHud(null);
     }
     return;
   }
@@ -296,6 +317,7 @@ arcantia.on("entityDied", (entity, killer) => {
       arcantia.world.broadcast(
         `[Koop-Story] ${ch.title}: ${ch.goalText(state)}`
       );
+      syncQuestHud(null);
     }
     return;
   }
@@ -310,6 +332,7 @@ arcantia.on("entityDied", (entity, killer) => {
         arcantia.world.broadcast(
           `[Koop-Story] ${ch.title}: ${ch.goalText(state)}`
         );
+        syncQuestHud(null);
       }
     } else if (state.bossSpawned && entity.def === ch.bossDef) {
       completeCurrentChapter(killerName);
@@ -329,6 +352,7 @@ function handleQuestCommand(player, args) {
     arcantia.world.broadcast(
       `[Koop-Story] ${player.nickname} hat die Questreihe neu gestartet! ${CHAPTERS[0].title}: ${CHAPTERS[0].story}`
     );
+    syncQuestHud(null);
     return;
   }
   if (sub === "weiter" || sub === "skip") {

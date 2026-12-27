@@ -38,9 +38,25 @@ fn score(name: &str, clip: Clip) -> Option<i32> {
     let mut points = -(words.len() as i32);
     match clip {
         Clip::Idle => {
-            if !has(&["idle"]) {
+            // Viele Kreaturen (z. B. Wölfe) benennen ihre Stand-Clips als `Idle01`, `Stand`,
+            // `Alert`, `Breathe` oder `Relaxed`. Bewegungs- und Angriffs-Clips bleiben ausgeschlossen.
+            let is_idle_like =
+                starts(&["idle", "stand", "breath", "pant", "alert", "sit", "rest", "relaxed"]);
+            let is_moving_or_attack =
+                starts(&["walk", "run", "jog", "sprint", "gallop", "trot", "charge", "lumber", "stride", "move"])
+                    || has(&["atk", "attack", "bite", "swipe", "leap", "lunge", "howl"])
+                    || has(&SIDEWAYS);
+            if !is_idle_like || is_moving_or_attack {
                 return None;
             }
+            if has(&["idle"]) || starts(&["idle"]) {
+                points += 8;
+            } else if starts(&["stand", "relaxed", "rest"]) {
+                points += 4;
+            } else {
+                points += 2;
+            }
+            points += 4 * i32::from(has(&["loop"]));
             points += 3 * i32::from(has(&["bm"]));
         }
         Clip::Walk | Clip::Jog => {
@@ -63,7 +79,7 @@ fn score(name: &str, clip: Clip) -> Option<i32> {
                 return None;
             }
         }
-        Clip::Sprint | Clip::Fall | Clip::Swim => return None,
+        Clip::Sprint | Clip::Fall | Clip::Swim | Clip::BroomFly => return None,
     }
     Some(points)
 }
@@ -131,6 +147,32 @@ mod tests {
                 "Trl_Cmbt_LF_Idle_Turn_Rht_90_anm"
             ])
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn picks_wolf_idle_without_confusing_alert_walk() {
+        let chosen = pick(&[
+            "WLF_BM_Alert_Walk_Loop_Fwd_anm",
+            "WLF_BM_Walk_anm",
+            "WLF_BM_Gallop_anm",
+            "WLF_BM_Stand_Loop_anm",
+            "WLF_CMBT_Gallop_Bite_Leap_anm",
+        ]);
+        assert_eq!(
+            chosen,
+            [
+                (Clip::Idle, "WLF_BM_Stand_Loop_anm".to_owned()),
+                (Clip::Walk, "WLF_BM_Alert_Walk_Loop_Fwd_anm".to_owned()),
+                (Clip::Jog, "WLF_BM_Gallop_anm".to_owned()),
+                (Clip::Cast, "WLF_CMBT_Gallop_Bite_Leap_anm".to_owned()),
+            ]
+        );
+
+        let numbered_idle = pick(&["WLF_BM_Idle01_anm", "WLF_BM_Stand_anm"]);
+        assert_eq!(
+            numbered_idle,
+            [(Clip::Idle, "WLF_BM_Idle01_anm".to_owned())]
         );
     }
 }

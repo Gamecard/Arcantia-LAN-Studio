@@ -431,6 +431,7 @@ pub fn run(subject: Subject, motion: Motion, net: Net, seed: u64, secs: f64) -> 
         nickname: "remoto".into(),
         appearance: Default::default(),
         look: None,
+        outfit: None,
     });
     let mut new_entities = RemoteEntities::new(Duration::from_millis(100));
     new_entities.set_tick_rate(SERVER_HZ as u16);

@@ -29,11 +29,14 @@ pub struct GameLock {
 /// Feitiço a pôr na barra.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SpellSlot {
-    /// Zauberset 0 bis 3.
+    /// Zauberset / Action-Gruppe (`GroupIndex`, 0..7).
     #[serde(default)]
     pub group: u8,
-    /// Slot 0 bis 3 (Tasten 1 bis 4).
+    /// Slot / Makro (`MacroIndex`, 0..3).
     pub slot: u8,
+    /// Action-Index innerhalb des Makros (`ActionIndex`, 0..3; Standard 0).
+    #[serde(default)]
+    pub action: u8,
     /// Nome no jogo, sem prefixo (`Confringo`).
     pub spell: String,
 }
@@ -130,8 +133,9 @@ pub fn build(
         .skip(equipped)
         .map(|(slot, name)| SpellSlot {
             group: 0,
-            spell: name.to_owned(),
             slot,
+            action: 0,
+            spell: name.to_owned(),
         })
         .collect();
     Loadout {
@@ -239,5 +243,36 @@ mod tests {
         );
         // Sem a lista do jogo, os nomes exatos continuam valendo.
         assert_eq!(expand_unlocks(&server, &[]), ["Spell_Lumos"]);
+    }
+
+    #[test]
+    fn merge_saved_slots_preserves_all_four_spell_sets_and_unlocks() {
+        let mut loadout = Loadout {
+            unlocks: vec!["Spell_Confringo".into()],
+            slots: vec![SpellSlot {
+                group: 0,
+                slot: 0,
+                action: 0,
+                spell: "Confringo".into(),
+            }],
+            announce: false,
+        };
+        let saved: Vec<SpellSlot> = (0u8..4)
+            .flat_map(|group| {
+                (0u8..4).map(move |slot| SpellSlot {
+                    group,
+                    slot,
+                    action: 0,
+                    spell: format!("TestSpell_{group}_{slot}"),
+                })
+            })
+            .collect();
+
+        merge_saved_slots(&mut loadout, &saved);
+
+        assert_eq!(loadout.slots.len(), 16);
+        assert_eq!(loadout.slots, saved);
+        assert!(loadout.unlocks.contains(&"Spell_TestSpell_3_3".to_owned()));
+        assert!(loadout.unlocks.contains(&"Spell_Confringo".to_owned()));
     }
 }

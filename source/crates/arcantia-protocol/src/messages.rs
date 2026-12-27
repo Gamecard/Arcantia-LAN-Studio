@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::PlayerId;
-use crate::character::{Character, CharacterLook};
+use crate::character::{Character, CharacterLook, CharacterOutfit};
 use crate::gameplay::{
     Actor, DamageEvent, Dialogue, EntityId, EntityInfo, EntitySnapshot, Inventory, ItemStack,
     SpellInfo, Target, Vitals, WorldTime,
@@ -84,6 +84,9 @@ pub enum ClientMessage {
     HostNpcsSpawned(Vec<EntityInfo>),
     /// Der Host meldet Welt-NPCs ab, die seinen Umkreis verlassen haben oder verschwunden sind.
     HostNpcsDespawned(Vec<EntityId>),
+    // --- v8: Live-Synchronisation getragener Kleidung / Outfits / Transmog ---
+    /// Aktuell angelegtes Outfit (AddOn-Meshes inkl. Transmog & Kapuze) des lokalen Spielers.
+    UpdateOutfit(CharacterOutfit),
 }
 
 /// Servidor → cliente, no stream de controle.
@@ -221,6 +224,12 @@ pub enum ServerMessage {
         request: u32,
         radius: f32,
     },
+    // --- v8: Live-Synchronisation getragener Kleidung / Outfits / Transmog ---
+    /// Ein Mitspieler hat seine sichtbare Kleidung / Transmog geändert.
+    PlayerOutfit {
+        player_id: PlayerId,
+        outfit: CharacterOutfit,
+    },
 }
 
 /// Máximo de mensagens em [`ServerMessage::ChatHistory`] (cabe com folga num quadro de controle).
@@ -344,6 +353,8 @@ pub struct PlayerInfo {
     pub appearance: Appearance,
     /// Visual completo (vindo do banco) para o boneco remoto.
     pub look: Option<CharacterLook>,
+    /// Aktuell getragene Kleidung / Outfits / Transmog (v8).
+    pub outfit: Option<CharacterOutfit>,
 }
 
 /// Casa e tipo de corpo, escolhidos na criação do personagem (no launcher).

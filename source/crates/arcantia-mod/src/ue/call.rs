@@ -107,10 +107,38 @@ impl Engine {
         self.find_object(&format!("{class} {package}.Default__{class}"))
     }
 
-    /// Primeira instância real de uma classe (ex.: o `PhoenixGameInstance`).
+    /// Primeira instância real de uma classe (ex.: o `PhoenixGameInstance`, `FastTravelManager`).
+    /// Gecacht mit `is_live` + `FName`-Identität + `is_a` (sicher gegen UObject-Pointer-Recycling),
+    /// sodass wiederholte Aufrufe auf der Game-Thread `< 1 µs` statt `~180 ms` dauern.
     pub fn first_instance(&self, class_full: &str) -> Option<ObjectPtr> {
         let class = self.find_class(class_full)?;
-        self.instances_of(class).into_iter().next()
+        if let Some((ptr, saved_name)) = self
+            .first_instances
+            .lock()
+            .ok()
+            .and_then(|c| c.get(class_full).copied())
+            && self.is_live(ptr)
+            // SAFETY: `ptr` ist als live geprüft; Header-Lesung und `is_a` prüfen jede Adresse.
+            && let Some(header) = (unsafe { self.header(ptr) })
+            && (header.name_private.comparison_index, header.name_private.number) == saved_name
+            && (unsafe { self.is_a(ptr, class) })
+        {
+            return Some(ptr);
+        }
+        let obj = self.find_first_instance_of(class)?;
+        // SAFETY: `obj` wurde gerade als lebende Instanz aus GObjects gefunden.
+        if let Some(header) = (unsafe { self.header(obj) })
+            && let Ok(mut cache) = self.first_instances.lock()
+        {
+            cache.insert(
+                class_full.to_owned(),
+                (
+                    obj,
+                    (header.name_private.comparison_index, header.name_private.number),
+                ),
+            );
+        }
+        Some(obj)
     }
 
     /// Executa a chamada.

@@ -147,6 +147,14 @@ impl NetClient {
         self.control(ClientMessage::SubmitLook { gender, look });
     }
 
+    /// Sendet die aktuell getragene Kleidung / Transmog an den Server (v8).
+    pub fn update_outfit(&self, outfit: arcantia_protocol::CharacterOutfit) {
+        match validate::character_outfit(&outfit) {
+            Ok(()) => self.control(ClientMessage::UpdateOutfit(outfit)),
+            Err(why) => warn!(%why, "Outfit-Update ungültig, nicht gesendet"),
+        }
+    }
+
     /// Relata um feitiço lançado (o servidor valida tudo).
     pub fn cast_spell(&self, spell: String, target: Target) {
         match validate::cast(&spell, &target) {

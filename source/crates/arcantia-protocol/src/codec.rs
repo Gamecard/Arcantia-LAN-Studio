@@ -368,4 +368,29 @@ mod tests {
         assert!(frame.len() <= MAX_FRAME_SIZE, "{} bytes", frame.len());
         assert_eq!(decode::<ClientMessage>(&frame[4..]).unwrap(), export);
     }
+
+    #[test]
+    fn outfit_messages_roundtrip_and_fit() {
+        use crate::character::{CharacterOutfit, MAX_OUTFIT_SLOTS, OutfitPiece};
+        let outfit = CharacterOutfit {
+            pieces: (0..MAX_OUTFIT_SLOTS)
+                .map(|i| OutfitPiece {
+                    slot: format!("Slot_{i}"),
+                    piece: format!("GearPiece_Variant_{i}"),
+                })
+                .collect(),
+        };
+        let c = ClientMessage::UpdateOutfit(outfit.clone());
+        let cf = encode_frame(&c).unwrap();
+        assert!(cf.len() <= MAX_FRAME_SIZE, "{} bytes", cf.len());
+        assert_eq!(decode::<ClientMessage>(&cf[4..]).unwrap(), c);
+
+        let s = ServerMessage::PlayerOutfit {
+            player_id: 42,
+            outfit,
+        };
+        let sf = encode_frame(&s).unwrap();
+        assert!(sf.len() <= MAX_FRAME_SIZE, "{} bytes", sf.len());
+        assert_eq!(decode::<ServerMessage>(&sf[4..]).unwrap(), s);
+    }
 }

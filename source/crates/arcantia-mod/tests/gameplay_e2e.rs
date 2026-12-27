@@ -691,3 +691,163 @@ level_required = 5
         h.joined, f.visuals
     );
 }
+
+#[tokio::test]
+async fn outfit_and_broom_flight_sync_between_two_players() {
+    use arcantia_protocol::{CharacterOutfit, MovementMode, OutfitPiece, state_flags};
+
+    let server = TestServer::start(ServerConfig::default()).await.unwrap();
+    let host_token = player_with_look(&server, "HostOutfit").await;
+    let guest_token = player_with_look(&server, "GuestOutfit").await;
+
+    let initial_outfit = CharacterOutfit {
+        pieces: vec![
+            OutfitPiece {
+                slot: "Back".into(),
+                piece: "Gryffindor_Cloak_01".into(),
+            },
+            OutfitPiece {
+                slot: "Hat".into(),
+                piece: "WizardHat_Classic_02".into(),
+            },
+            OutfitPiece {
+                slot: "Outfit".into(),
+                piece: "Student_Robe_03".into(),
+            },
+        ],
+    };
+    let updated_outfit = CharacterOutfit {
+        pieces: vec![
+            OutfitPiece {
+                slot: "Back".into(),
+                piece: "DarkArts_Cloak_01".into(),
+            },
+            OutfitPiece {
+                slot: "Hat".into(),
+                piece: String::new(), // Hut per Transmog ausgeblendet
+            },
+            OutfitPiece {
+                slot: "Outfit".into(),
+                piece: "Student_Robe_03".into(),
+            },
+        ],
+    };
+
+    #[derive(Default)]
+    struct Seen {
+        outfits: Vec<(PlayerId, CharacterOutfit)>,
+        saw_flying_broom: bool,
+    }
+
+    struct CoopBridge {
+        seen: Arc<Mutex<Seen>>,
+        pos: Vec3,
+        flying: bool,
+        outfit: Option<Arc<Mutex<CharacterOutfit>>>,
+    }
+
+    impl GameBridge for CoopBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            let (movement, flags) = if self.flying {
+                (MovementMode::Fly, state_flags::FLYING | state_flags::ON_MOUNT)
+            } else {
+                (MovementMode::Idle, 0)
+            };
+            Some(PlayerState {
+                position: self.pos,
+                movement,
+                flags,
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {}
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, state: &PlayerState) {
+            if state.movement == MovementMode::Fly
+                && (state.flags & state_flags::FLYING) != 0
+            {
+                self.seen.lock().unwrap().saw_flying_broom = true;
+            }
+        }
+        fn show_message(&mut self, _text: &str) {}
+        fn read_local_outfit(&mut self) -> Option<CharacterOutfit> {
+            self.outfit.as_ref().map(|o| o.lock().unwrap().clone())
+        }
+        fn on_player_outfit(&mut self, player_id: PlayerId, outfit: &CharacterOutfit) {
+            self.seen
+                .lock()
+                .unwrap()
+                .outfits
+                .push((player_id, outfit.clone()));
+        }
+    }
+
+    let host_outfit = Arc::new(Mutex::new(initial_outfit.clone()));
+    let guest_seen = Arc::new(Mutex::new(Seen::default()));
+    let host_seen = Arc::new(Mutex::new(Seen::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = ModConfig {
+        sync_rate: 30,
+        interpolation_delay_ms: 50,
+        ..Default::default()
+    };
+
+    let spawn_one = |tk: LaunchTicket, bridge: CoopBridge| {
+        let (stop, config) = (stop.clone(), config.clone());
+        std::thread::spawn(move || {
+            let mut bridge = bridge;
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    let host_thread = spawn_one(
+        ticket(&server, "HostOutfit", &host_token),
+        CoopBridge {
+            seen: host_seen,
+            pos: Vec3::new(0.0, 0.0, 500.0),
+            flying: true,
+            outfit: Some(host_outfit.clone()),
+        },
+    );
+    let guest_thread = spawn_one(
+        ticket(&server, "GuestOutfit", &guest_token),
+        CoopBridge {
+            seen: guest_seen.clone(),
+            pos: Vec3::new(150.0, 0.0, 0.0),
+            flying: false,
+            outfit: None,
+        },
+    );
+
+    // 1) Erstes Outfit + Besen-Flug-Zustand muss beim Mitspieler ankommen.
+    let phase1 = wait_for(|| {
+        let g = guest_seen.lock().unwrap();
+        g.saw_flying_broom && g.outfits.iter().any(|(_, o)| o == &initial_outfit)
+    })
+    .await;
+    assert!(phase1, "Erstes Outfit oder Besen-Flug kam nicht beim Mitspieler an");
+
+    // 2) Live-Kleidungswechsel (inkl. ausgeblendetem Hut) muss ohne Reconnect ankommen.
+    *host_outfit.lock().unwrap() = updated_outfit.clone();
+    let phase2 = wait_for(|| {
+        let g = guest_seen.lock().unwrap();
+        g.outfits.iter().any(|(_, o)| o == &updated_outfit)
+    })
+    .await;
+
+    stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+    guest_thread.join().unwrap();
+    server.shutdown().await;
+
+    assert!(
+        phase2,
+        "Live-Outfit-Wechsel kam nicht an: {:?}",
+        guest_seen.lock().unwrap().outfits
+    );
+}

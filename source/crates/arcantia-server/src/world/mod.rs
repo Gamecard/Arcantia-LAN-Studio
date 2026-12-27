@@ -26,6 +26,7 @@
 pub mod chat;
 pub mod clock;
 pub mod combat;
+pub mod coop;
 pub mod economy;
 pub mod entities;
 pub mod interest;
@@ -269,6 +270,11 @@ pub enum WorldCmd {
     HostNpcStates {
         player_id: PlayerId,
         states: Vec<arcantia_protocol::EntityState>,
+    },
+    // --- v8: Live-Synchronisation getragener Kleidung / Outfits / Transmog ---
+    UpdateOutfit {
+        player_id: PlayerId,
+        outfit: arcantia_protocol::CharacterOutfit,
     },
     // --- Lokale LAN-Admin-Steuerung (Stats live ändern) ---
     AdminOnlineStats {
@@ -558,6 +564,8 @@ pub struct World {
     /// v7: Host-gespiegelte Welt-NPCs (besessen vom Host-Spieler, weitergeleitet an Mitspieler).
     host_npc_owner: Option<PlayerId>,
     host_npcs: HashMap<EntityId, arcantia_protocol::EntityInfo>,
+    /// Freundschaftliche 1v1-Zauberduelle (`/duell`).
+    duels: coop::Duels,
 }
 
 /// Inicia o ator do mundo. Ele termina quando `shutdown` virar `true` (salvando as posições).
@@ -666,6 +674,7 @@ impl World {
             map: map::MapWorld::default(),
             host_npc_owner: None,
             host_npcs: HashMap::new(),
+            duels: coop::Duels::default(),
             config,
         }
     }
@@ -779,6 +788,9 @@ impl World {
             }
             WorldCmd::HostNpcStates { player_id, states } => {
                 self.host_npc_states(player_id, states);
+            }
+            WorldCmd::UpdateOutfit { player_id, outfit } => {
+                self.update_outfit(player_id, outfit);
             }
             WorldCmd::AdminOnlineStats { reply } => {
                 let list = self
@@ -1098,6 +1110,7 @@ impl World {
             nickname: req.username.clone(),
             appearance: req.character.appearance.clone(),
             look: req.character.look.clone(),
+            outfit: None,
         };
         let max_health = combat::max_health(&self.config.gameplay, req.progress.level);
         let (life, cooldowns, death_position) = match departed {
@@ -1186,6 +1199,7 @@ impl World {
             self.emit(ModEvent::PlayerLeave(view));
         }
         let waypoints = self.map_leave(player_id);
+        self.on_duel_player_left(player_id);
         if self.host_npc_owner == Some(player_id) {
             self.host_npc_owner = None;
             let gone: Vec<EntityId> = self.host_npcs.drain().map(|(id, _)| id).collect();
@@ -1245,6 +1259,27 @@ impl World {
             d.gender = gender;
             d.look = Some(look);
         }
+    }
+
+    /// Aktualisiert die aktuell getragene Kleidung (inkl. Transmog & Kapuze) eines Spielers
+    /// und verteilt Änderungen an alle anderen Spieler im LAN.
+    fn update_outfit(&mut self, player_id: PlayerId, outfit: arcantia_protocol::CharacterOutfit) {
+        let Some(player) = self.players.get_mut(&player_id) else {
+            return;
+        };
+        if player.info.outfit.as_ref() == Some(&outfit) {
+            return;
+        }
+        debug!(
+            player_id,
+            pieces = outfit.pieces.len(),
+            "Spieler-Outfit aktualisiert"
+        );
+        player.info.outfit = Some(outfit.clone());
+        self.broadcast(
+            ServerMessage::PlayerOutfit { player_id, outfit },
+            Some(player_id),
+        );
     }
 
     fn persist_gains(&self, account_id: AccountId, progress: Progress, inventory: &Inventory) {
@@ -1371,8 +1406,587 @@ impl World {
                 return;
             }
         };
+        if self.handle_coop_command(player_id, &text, now) {
+            return;
+        }
         if !self.mod_command(player_id, &text) {
             self.hold_chat(player_id, text, now);
+        }
+    }
+
+    /// Eingebaute Koop-Chat-Befehle (`/geben`, `/duell`). Gibt `true` zurück, wenn behandelt.
+    fn handle_coop_command(&mut self, player_id: PlayerId, text: &str, now: f64) -> bool {
+        if let Some(cmd) = coop::parse_give_command(text) {
+            self.exec_give_command(player_id, cmd);
+            return true;
+        }
+        if let Some(cmd) = coop::parse_duel_command(text) {
+            self.exec_duel_command(player_id, cmd, now);
+            return true;
+        }
+        false
+    }
+
+    fn resolve_other_player(
+        &self,
+        sender: PlayerId,
+        query: Option<&str>,
+    ) -> Result<PlayerId, String> {
+        let others: Vec<(PlayerId, &str)> = self
+            .players
+            .iter()
+            .filter(|(id, _)| **id != sender)
+            .map(|(&id, p)| (id, p.info.nickname.as_str()))
+            .collect();
+        if others.is_empty() {
+            return Err("Es ist gerade kein anderer Spieler online.".to_owned());
+        }
+        match query {
+            None => {
+                if others.len() == 1 {
+                    Ok(others[0].0)
+                } else {
+                    let names: Vec<&str> = others.iter().map(|(_, n)| *n).collect();
+                    Err(format!(
+                        "Bitte gib den Spielernamen an (online: {}).",
+                        names.join(", ")
+                    ))
+                }
+            }
+            Some(q) => match coop::resolve_player_name(q, others.into_iter()) {
+                Ok(id) => Ok(id),
+                Err(coop::ResolveErr::NotFound) => {
+                    Err(format!("Spieler „{q}“ ist nicht online."))
+                }
+                Err(coop::ResolveErr::Ambiguous(list)) => Err(format!(
+                    "Spielername „{q}“ ist mehrdeutig: {}.",
+                    list.join(", ")
+                )),
+            },
+        }
+    }
+
+    fn exec_give_command(&mut self, sender_id: PlayerId, cmd: coop::GiveCommand) {
+        let send_notice = |w: &mut Self, to: PlayerId, msg: String| {
+            w.send(to, ServerMessage::Notice { text: msg });
+        };
+        match cmd {
+            coop::GiveCommand::Help => {
+                send_notice(
+                    self,
+                    sender_id,
+                    "[Übergabe] /geben <Spieler> <Menge> gold  |  /geben <Spieler> <Item> [Menge]"
+                        .to_owned(),
+                );
+            }
+            coop::GiveCommand::Invalid(msg) => {
+                send_notice(self, sender_id, format!("[Übergabe] {msg}"));
+            }
+            coop::GiveCommand::Gold { target, amount } => {
+                let target_id = match self.resolve_other_player(sender_id, Some(&target)) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        send_notice(self, sender_id, format!("[Übergabe] {msg}"));
+                        return;
+                    }
+                };
+                let (sender_dead, sender_gold, sender_name) = match self.players.get(&sender_id) {
+                    Some(p) => (p.life.is_dead(), p.inventory.gold, p.info.nickname.clone()),
+                    None => return,
+                };
+                let (target_dead, target_gold, target_name) = match self.players.get(&target_id) {
+                    Some(p) => (p.life.is_dead(), p.inventory.gold, p.info.nickname.clone()),
+                    None => return,
+                };
+                if sender_dead || target_dead {
+                    send_notice(
+                        self,
+                        sender_id,
+                        "[Übergabe] Beide Spieler müssen am Leben sein.".to_owned(),
+                    );
+                    return;
+                }
+                if sender_gold < amount {
+                    send_notice(
+                        self,
+                        sender_id,
+                        format!(
+                            "[Übergabe] Nicht genug Gold (du hast {sender_gold} Gold, benötigt: {amount})."
+                        ),
+                    );
+                    return;
+                }
+                if target_gold.saturating_add(amount) > economy::MAX_GOLD {
+                    send_notice(
+                        self,
+                        sender_id,
+                        format!("[Übergabe] {target_name} kann nicht so viel Gold tragen."),
+                    );
+                    return;
+                }
+                // Atomare Übergabe: erst abziehen, dann gutschreiben, beide speichern & informieren.
+                if let Some(s) = self.players.get_mut(&sender_id) {
+                    s.inventory.gold -= amount;
+                    let inv = s.inventory.clone();
+                    let acc = s.account_id;
+                    self.persist(PersistCmd::SaveInventory {
+                        account_id: acc,
+                        inventory: inv.clone(),
+                    });
+                    self.send(sender_id, ServerMessage::Inventory(inv));
+                }
+                if let Some(t) = self.players.get_mut(&target_id) {
+                    economy::add_gold(&mut t.inventory, amount);
+                    let inv = t.inventory.clone();
+                    let acc = t.account_id;
+                    self.persist(PersistCmd::SaveInventory {
+                        account_id: acc,
+                        inventory: inv.clone(),
+                    });
+                    self.send(target_id, ServerMessage::Inventory(inv));
+                }
+                info!(sender_id, target_id, amount, "Gold an Mitspieler übergeben");
+                send_notice(
+                    self,
+                    sender_id,
+                    format!("[Übergabe] Du hast {amount} Gold an {target_name} übergeben."),
+                );
+                send_notice(
+                    self,
+                    target_id,
+                    format!("[Übergabe] {sender_name} hat dir {amount} Gold gegeben."),
+                );
+            }
+            coop::GiveCommand::Item {
+                target,
+                item,
+                quantity,
+            } => {
+                let target_id = match self.resolve_other_player(sender_id, Some(&target)) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        send_notice(self, sender_id, format!("[Übergabe] {msg}"));
+                        return;
+                    }
+                };
+                let def = match coop::resolve_item(&item, &self.content.items) {
+                    Ok(d) => d.clone(),
+                    Err(coop::ResolveErr::NotFound) => {
+                        send_notice(
+                            self,
+                            sender_id,
+                            format!("[Übergabe] Unbekanntes Item „{item}“."),
+                        );
+                        return;
+                    }
+                    Err(coop::ResolveErr::Ambiguous(list)) => {
+                        send_notice(
+                            self,
+                            sender_id,
+                            format!(
+                                "[Übergabe] Item „{item}“ ist mehrdeutig: {}.",
+                                list.join(", ")
+                            ),
+                        );
+                        return;
+                    }
+                };
+                let (sender_dead, have, sender_name) = match self.players.get(&sender_id) {
+                    Some(p) => (
+                        p.life.is_dead(),
+                        economy::quantity(&p.inventory, &def.id),
+                        p.info.nickname.clone(),
+                    ),
+                    None => return,
+                };
+                let (target_dead, space, target_name) = match self.players.get(&target_id) {
+                    Some(p) => (
+                        p.life.is_dead(),
+                        economy::space_for(&p.inventory, &def.id, def.max_stack),
+                        p.info.nickname.clone(),
+                    ),
+                    None => return,
+                };
+                if sender_dead || target_dead {
+                    send_notice(
+                        self,
+                        sender_id,
+                        "[Übergabe] Beide Spieler müssen am Leben sein.".to_owned(),
+                    );
+                    return;
+                }
+                if have < quantity {
+                    send_notice(
+                        self,
+                        sender_id,
+                        format!(
+                            "[Übergabe] Du hast nur {have}× {} (benötigt: {quantity}).",
+                            def.name
+                        ),
+                    );
+                    return;
+                }
+                if space < quantity {
+                    send_notice(
+                        self,
+                        sender_id,
+                        format!(
+                            "[Übergabe] {target_name} hat keinen Platz für {quantity}× {}.",
+                            def.name
+                        ),
+                    );
+                    return;
+                }
+                let took = self
+                    .players
+                    .get_mut(&sender_id)
+                    .is_some_and(|s| economy::take(&mut s.inventory, &def.id, quantity));
+                if !took {
+                    return;
+                }
+                if let Some(s) = self.players.get(&sender_id) {
+                    let inv = s.inventory.clone();
+                    self.persist(PersistCmd::SaveInventory {
+                        account_id: s.account_id,
+                        inventory: inv.clone(),
+                    });
+                    self.send(sender_id, ServerMessage::Inventory(inv));
+                }
+                if let Some(t) = self.players.get_mut(&target_id) {
+                    economy::add(&mut t.inventory, &def.id, quantity, def.max_stack);
+                    let inv = t.inventory.clone();
+                    let acc = t.account_id;
+                    self.persist(PersistCmd::SaveInventory {
+                        account_id: acc,
+                        inventory: inv.clone(),
+                    });
+                    self.send(target_id, ServerMessage::Inventory(inv));
+                }
+                info!(
+                    sender_id,
+                    target_id,
+                    item = %def.id,
+                    quantity,
+                    "Item an Mitspieler übergeben"
+                );
+                send_notice(
+                    self,
+                    sender_id,
+                    format!(
+                        "[Übergabe] Du hast {quantity}× {} an {target_name} übergeben.",
+                        def.name
+                    ),
+                );
+                send_notice(
+                    self,
+                    target_id,
+                    format!(
+                        "[Übergabe] {sender_name} hat dir {quantity}× {} gegeben.",
+                        def.name
+                    ),
+                );
+            }
+        }
+    }
+
+    fn exec_duel_command(&mut self, player_id: PlayerId, cmd: coop::DuelCommand, now: f64) {
+        match cmd {
+            coop::DuelCommand::Help => {
+                self.send(
+                    player_id,
+                    ServerMessage::Notice {
+                        text: "[Duell] /duell [Spieler] | /duell ja | /duell nein | /duell aufgeben"
+                            .to_owned(),
+                    },
+                );
+            }
+            coop::DuelCommand::Challenge(target_opt) => {
+                let target_id = match self.resolve_other_player(player_id, target_opt.as_deref()) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        self.send(
+                            player_id,
+                            ServerMessage::Notice {
+                                text: format!("[Duell] {msg}"),
+                            },
+                        );
+                        return;
+                    }
+                };
+                let (c_dead, c_pos, c_name) = match self.players.get(&player_id) {
+                    Some(p) => (p.life.is_dead(), p.position(), p.info.nickname.clone()),
+                    None => return,
+                };
+                let (t_dead, t_pos, t_name) = match self.players.get(&target_id) {
+                    Some(p) => (p.life.is_dead(), p.position(), p.info.nickname.clone()),
+                    None => return,
+                };
+                if c_dead || t_dead {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Duell] Beide Spieler müssen am Leben sein.".to_owned(),
+                        },
+                    );
+                    return;
+                }
+                if let (Some(a), Some(b)) = (c_pos, t_pos)
+                    && a.distance(b) > coop::DUEL_START_MAX_DIST_CM
+                {
+                    let m = (a.distance(b) / 100.0).round() as u32;
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: format!(
+                                "[Duell] {t_name} ist zu weit entfernt ({m} m, max. 60 m). Kommt näher zusammen!"
+                            ),
+                        },
+                    );
+                    return;
+                }
+                match self.duels.invite(player_id, target_id, now) {
+                    Ok(()) => {
+                        self.send(
+                            player_id,
+                            ServerMessage::Notice {
+                                text: format!(
+                                    "[Duell] Du hast {t_name} zu einem freundschaftlichen Zauberduell herausgefordert (30 s)."
+                                ),
+                            },
+                        );
+                        self.send(
+                            target_id,
+                            ServerMessage::Notice {
+                                text: format!(
+                                    "[Duell] {c_name} fordert dich zum Zauberduell heraus! Tippe /duell ja oder /duell nein."
+                                ),
+                            },
+                        );
+                    }
+                    Err(coop::DuelErr::ChallengerBusy) => {
+                        self.send(
+                            player_id,
+                            ServerMessage::Notice {
+                                text: "[Duell] Du befindest dich bereits in einem Duell (/duell aufgeben)."
+                                    .to_owned(),
+                            },
+                        );
+                    }
+                    Err(coop::DuelErr::TargetBusy) => {
+                        self.send(
+                            player_id,
+                            ServerMessage::Notice {
+                                text: format!("[Duell] {t_name} ist bereits in einem Duell."),
+                            },
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+            coop::DuelCommand::Accept => {
+                let challenger_id = match self.duels.accept(player_id, now) {
+                    Ok(c) => c,
+                    Err(coop::DuelErr::NoPendingInvite) => {
+                        self.send(
+                            player_id,
+                            ServerMessage::Notice {
+                                text: "[Duell] Es liegt keine offene Herausforderung für dich vor."
+                                    .to_owned(),
+                            },
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        self.send(
+                            player_id,
+                            ServerMessage::Notice {
+                                text: "[Duell] Das Duell konnte nicht gestartet werden.".to_owned(),
+                            },
+                        );
+                        return;
+                    }
+                };
+                if !self.players.contains_key(&challenger_id) {
+                    self.duels.end_for(player_id);
+                    return;
+                }
+                let c_name = self.players[&challenger_id].info.nickname.clone();
+                let t_name = self.players[&player_id].info.nickname.clone();
+                // Beide Duellanten auf volle HP heilen + Schutzzeit löschen, damit es fair losgeht.
+                for id in [challenger_id, player_id] {
+                    self.restore_full_health(id, now);
+                }
+                info!(challenger_id, target_id = player_id, "Zauberduell gestartet");
+                let start_msg = format!(
+                    "[DUELL:START] Zauberduell zwischen {c_name} und {t_name} gestartet! Kein Tod – bei 1 HP endet das Duell."
+                );
+                self.send(challenger_id, ServerMessage::Notice { text: start_msg.clone() });
+                self.send(player_id, ServerMessage::Notice { text: start_msg });
+            }
+            coop::DuelCommand::Decline => {
+                if let Some(challenger_id) = self.duels.decline(player_id) {
+                    let name = self
+                        .players
+                        .get(&player_id)
+                        .map(|p| p.info.nickname.clone())
+                        .unwrap_or_default();
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Duell] Herausforderung abgelehnt.".to_owned(),
+                        },
+                    );
+                    if self.players.contains_key(&challenger_id) {
+                        self.send(
+                            challenger_id,
+                            ServerMessage::Notice {
+                                text: format!("[Duell] {name} hat deine Herausforderung abgelehnt."),
+                            },
+                        );
+                    }
+                } else {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Duell] Keine offene Herausforderung vorhanden.".to_owned(),
+                        },
+                    );
+                }
+            }
+            coop::DuelCommand::Forfeit => {
+                if let Some(winner_id) = self.duels.opponent(player_id) {
+                    self.finish_duel(winner_id, player_id, true, now);
+                } else {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Duell] Du bist in keinem aktiven Duell.".to_owned(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Heilt einen Spieler voll (für Duell-Start / Duell-Ende) und meldet die neuen Lebenspunkte.
+    fn restore_full_health(&mut self, player_id: PlayerId, now: f64) {
+        let Some(p) = self.players.get_mut(&player_id) else {
+            return;
+        };
+        if p.life.is_dead() {
+            return;
+        }
+        p.life.vitals.health = p.life.vitals.max_health;
+        p.life.protected_until = p.life.protected_until.min(now);
+        let vitals = p.life.vitals;
+        let to = self.player_watchers(player_id, &[player_id], None);
+        self.send_to_all(
+            &to,
+            &ServerMessage::VitalsChanged {
+                actor: Actor::Player(player_id),
+                vitals,
+            },
+        );
+    }
+
+    fn finish_duel(&mut self, winner: PlayerId, loser: PlayerId, forfeited: bool, now: f64) {
+        if self.duels.end_for(winner).is_none() {
+            return;
+        }
+        let w_name = self
+            .players
+            .get(&winner)
+            .map(|p| p.info.nickname.clone())
+            .unwrap_or_else(|| format!("#{winner}"));
+        let l_name = self
+            .players
+            .get(&loser)
+            .map(|p| p.info.nickname.clone())
+            .unwrap_or_else(|| format!("#{loser}"));
+        self.restore_full_health(winner, now);
+        self.restore_full_health(loser, now);
+        info!(winner, loser, forfeited, "Zauberduell beendet");
+        let msg = if forfeited {
+            format!("[DUELL:END] {l_name} hat aufgegeben – {w_name} gewinnt das Zauberduell!")
+        } else {
+            format!(
+                "[DUELL:END] Duell beendet! {w_name} besiegt {l_name} im freundschaftlichen Zauberduell!"
+            )
+        };
+        for id in [winner, loser] {
+            if self.players.contains_key(&id) {
+                self.send(id, ServerMessage::Notice { text: msg.clone() });
+            }
+        }
+    }
+
+    fn on_duel_player_left(&mut self, player_id: PlayerId) {
+        let now = self.now();
+        let name = self
+            .players
+            .get(&player_id)
+            .map(|p| p.info.nickname.clone())
+            .unwrap_or_else(|| format!("#{player_id}"));
+        let (opp, notify_invites) = self.duels.remove_player(player_id);
+        if let Some(other) = opp {
+            self.restore_full_health(other, now);
+            if self.players.contains_key(&other) {
+                self.send(
+                    other,
+                    ServerMessage::Notice {
+                        text: format!("[DUELL:END] {name} hat den Server verlassen – Duell beendet."),
+                    },
+                );
+            }
+        }
+        for other in notify_invites {
+            if self.players.contains_key(&other) {
+                self.send(
+                    other,
+                    ServerMessage::Notice {
+                        text: format!("[Duell] Einladung mit {name} abgebrochen."),
+                    },
+                );
+            }
+        }
+    }
+
+    fn tick_duels(&mut self, now: f64) {
+        for (challenger, target) in self.duels.expire_invites(now) {
+            if self.players.contains_key(&challenger) {
+                self.send(
+                    challenger,
+                    ServerMessage::Notice {
+                        text: "[Duell] Deine Herausforderung ist abgelaufen.".to_owned(),
+                    },
+                );
+            }
+            if self.players.contains_key(&target) {
+                self.send(
+                    target,
+                    ServerMessage::Notice {
+                        text: "[Duell] Die Duell-Herausforderung ist abgelaufen.".to_owned(),
+                    },
+                );
+            }
+        }
+        for (a, b) in self.duels.active_pairs() {
+            let too_far = match (
+                self.players.get(&a).and_then(Player::position),
+                self.players.get(&b).and_then(Player::position),
+            ) {
+                (Some(pa), Some(pb)) => pa.distance(pb) > coop::DUEL_ABORT_DIST_CM,
+                _ => false,
+            };
+            if too_far {
+                self.duels.end_for(a);
+                self.restore_full_health(a, now);
+                self.restore_full_health(b, now);
+                let msg = "[DUELL:END] Duell abgebrochen (zu weit voneinander entfernt)."
+                    .to_owned();
+                self.send(a, ServerMessage::Notice { text: msg.clone() });
+                self.send(b, ServerMessage::Notice { text: msg });
+            }
         }
     }
 
@@ -1565,7 +2179,11 @@ impl World {
                 .filter_map(|(&id, p)| p.position().map(|pos| (id, pos))),
             self.config.gameplay.view_distance,
         );
-        self.update_players(now, self.tick.is_multiple_of(tick_rate));
+        let second = self.tick.is_multiple_of(tick_rate);
+        self.update_players(now, second);
+        if second {
+            self.tick_duels(now);
+        }
         self.update_entities(now, dt);
         self.reap_mod_entities(now);
         self.release_chat(now);
@@ -1951,10 +2569,16 @@ impl World {
                         return Err(CastError::TargetDead);
                     }
                 } else {
+                    let in_duel = self.duels.are_dueling(player_id, t);
                     // Zonas do mapa: vale o modo mais restritivo entre os lugares dos dois.
-                    let mode = self.pvp_mode_between(player_id, t);
+                    // Bei aktivem freundschaftlichem `/duell` ist Schaden zwischen den beiden erlaubt.
+                    let mode = if in_duel {
+                        arcantia_protocol::PvpMode::Pvp
+                    } else {
+                        self.pvp_mode_between(player_id, t)
+                    };
                     combat::check_player_damage(mode, player_id, t, &victim.life, now)?;
-                    if self.safe_at(Some(pos)) {
+                    if !in_duel && self.safe_at(Some(pos)) {
                         return Err(CastError::SafeZone);
                     }
                 }
@@ -2057,7 +2681,12 @@ impl World {
         spell: Option<String>,
         now: f64,
     ) {
-        let safe = self.safe_at(self.players.get(&victim).and_then(Player::position));
+        let source_player = match source {
+            Some(Actor::Player(k)) => Some(k),
+            _ => None,
+        };
+        let in_duel = source_player.is_some_and(|k| self.duels.are_dueling(k, victim));
+        let safe = !in_duel && self.safe_at(self.players.get(&victim).and_then(Player::position));
         let Some(v) = self.players.get_mut(&victim) else {
             return;
         };
@@ -2065,8 +2694,27 @@ impl World {
             return;
         }
         let amount = combat::damage(base, 0.0, attacker_level, v.progress.level);
-        let hit = v.life.take_damage(amount, now);
-        if hit.applied <= 0.0 && !hit.died {
+        // Freundschaftliches Zauberduell: kein echter Tod, sondern Sieg bei <= 1 HP.
+        let (hit, duel_won) = if in_duel && v.life.damageable(now) && amount.is_finite() && amount > 0.0
+        {
+            if v.life.vitals.health - amount <= 1.0 {
+                let applied = (v.life.vitals.health - 1.0).max(0.0);
+                v.life.vitals.health = 1.0;
+                v.life.last_combat_at = now;
+                (
+                    combat::Hit {
+                        applied,
+                        died: false,
+                    },
+                    true,
+                )
+            } else {
+                (v.life.take_damage(amount, now), false)
+            }
+        } else {
+            (v.life.take_damage(amount, now), false)
+        };
+        if hit.applied <= 0.0 && !hit.died && !duel_won {
             return;
         }
         let vitals = v.life.vitals;
@@ -2074,10 +2722,6 @@ impl World {
         if hit.died {
             v.death_position = v.position();
         }
-        let source_player = match source {
-            Some(Actor::Player(k)) => Some(k),
-            _ => None,
-        };
         let mut also = vec![victim];
         also.extend(source_player);
         // Dano: só quem vê a vítima (cosmético e vida da placa de nome; ~90% das mensagens de
@@ -2093,6 +2737,10 @@ impl World {
                 vitals,
             }),
         );
+        if duel_won && let Some(winner) = source_player {
+            self.finish_duel(winner, victim, false, now);
+            return;
+        }
         if hit.died {
             info!(victim, killer = ?source, "jogador derrotado");
             let to = self.near(&[pos], &also);
@@ -2135,7 +2783,13 @@ impl World {
             e.profile.level,
         );
         let hit = e.take_damage(amount, Some(attacker), now);
-        let (id, vitals, profile, killer) = (e.id, e.vitals(), e.profile.clone(), e.last_hit_by);
+        let (id, death_pos, vitals, profile, killer) = (
+            e.id,
+            e.position,
+            e.vitals(),
+            e.profile.clone(),
+            e.last_hit_by,
+        );
         let to = self.entity_watchers(idx, &[attacker]);
         self.send_to_all(
             &to,
@@ -2158,7 +2812,7 @@ impl World {
                 },
             );
             self.emit_entity_died(idx, killer);
-            self.reward(killer, &profile);
+            self.reward_coop(killer, death_pos, &profile);
         }
     }
 
@@ -2189,8 +2843,24 @@ impl World {
         );
     }
 
-    /// XP, ouro e itens para quem deu o golpe final numa criatura.
-    fn reward(&mut self, player_id: PlayerId, profile: &entities::Profile) {
+    /// Koop-Belohnung: `killer` sowie alle lebenden Mitspieler im Umkreis von 50 m erhalten
+    /// faire XP und einen eigenen Beute-/Gold-Wurf, damit gemeinsame Kämpfe sich für alle lohnen.
+    fn reward_coop(&mut self, killer: PlayerId, death_pos: Vec3, profile: &entities::Profile) {
+        /// 50 m in cm.
+        const COOP_REWARD_RADIUS: f32 = 5_000.0;
+        let candidates: Vec<(PlayerId, Vec3, bool)> = self
+            .players
+            .iter()
+            .filter_map(|(&pid, p)| Some((pid, p.state?.position, p.life.is_dead())))
+            .collect();
+        let recipients = coop_reward_recipients(killer, death_pos, candidates, COOP_REWARD_RADIUS);
+        for (pid, is_killer) in recipients {
+            self.reward(pid, profile, is_killer);
+        }
+    }
+
+    /// XP, ouro e itens para quem participou da derrota de uma criatura.
+    fn reward(&mut self, player_id: PlayerId, profile: &entities::Profile, is_killer: bool) {
         let curve = self.config.gameplay.curve();
         let rates = self.config.rates;
         let (items, gold) =
@@ -2207,11 +2877,16 @@ impl World {
         let gained = p.progress.gain(xp, &curve);
         if gained > 0 {
             level_before = Some(before);
+            let reason = if is_killer {
+                format!("derrotou {}", profile.name)
+            } else {
+                format!("Koop-Sieg: {}", profile.name)
+            };
             messages.push(ServerMessage::ExperienceGained {
                 amount: gained,
                 total: p.progress.experience,
                 level: p.progress.level,
-                reason: format!("derrotou {}", profile.name),
+                reason,
             });
             self.persist
                 .try_send(PersistCmd::SaveProgress {
@@ -2225,10 +2900,15 @@ impl World {
         economy::add_gold(&mut p.inventory, gold);
         let gold_received = p.inventory.gold - gold_before;
         if !received.is_empty() || gold_received > 0 {
+            let reason = if is_killer {
+                format!("saque de {}", profile.name)
+            } else {
+                format!("Koop-Beute: {}", profile.name)
+            };
             messages.push(ServerMessage::ItemsReceived {
                 items: received,
                 gold: gold_received,
-                reason: format!("saque de {}", profile.name),
+                reason,
             });
             messages.push(ServerMessage::Inventory(p.inventory.clone()));
             self.persist
@@ -2555,6 +3235,24 @@ impl World {
     }
 }
 
+/// Wählt alle Empfänger einer Koop-Monster-Belohnung: `killer` ist immer enthalten;
+/// alle weiteren lebenden Spieler innerhalb von `radius` (cm) um `death_pos` erhalten ebenfalls Belohnung.
+fn coop_reward_recipients(
+    killer: PlayerId,
+    death_pos: Vec3,
+    players: impl IntoIterator<Item = (PlayerId, Vec3, bool)>,
+    radius: f32,
+) -> Vec<(PlayerId, bool)> {
+    let mut ids: Vec<PlayerId> = vec![killer];
+    for (pid, pos, is_dead) in players {
+        if pid != killer && !is_dead && pos.distance(death_pos) <= radius && !ids.contains(&pid) {
+            ids.push(pid);
+        }
+    }
+    ids.sort_unstable();
+    ids.into_iter().map(|pid| (pid, pid == killer)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use arcantia_protocol::codec::{MAX_FRAME_SIZE, encode_frame};
@@ -2583,6 +3281,7 @@ mod tests {
                     })
                     .collect(),
             }),
+            outfit: None,
         }
     }
 
@@ -2673,5 +3372,18 @@ mod tests {
         };
         let size = encode_frame(&ServerMessage::Inventory(inv)).unwrap().len();
         assert!(size < 16 * 1024, "{size} bytes");
+    }
+
+    #[test]
+    fn coop_reward_includes_killer_and_nearby_alive_allies_only() {
+        let death = Vec3::new(1000.0, 2000.0, 0.0);
+        let players = vec![
+            (1, Vec3::new(1200.0, 2000.0, 0.0), false), // Killer (2 m entfernt)
+            (2, Vec3::new(4000.0, 2000.0, 0.0), false), // Koop-Partner (30 m entfernt -> dabei!)
+            (3, Vec3::new(2000.0, 2000.0, 0.0), true),  // Tot (10 m -> raus)
+            (4, Vec3::new(9000.0, 2000.0, 0.0), false), // Zu weit weg (80 m -> raus)
+        ];
+        let got = coop_reward_recipients(1, death, players, 5_000.0);
+        assert_eq!(got, vec![(1, true), (2, false)]);
     }
 }

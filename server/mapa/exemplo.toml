@@ -143,19 +143,41 @@ color = [255, 220, 150, 255]   # RGBA
 id = "praca_para_hogsmeade"
 name = "Nach Hogsmeade"                          # aparece para o jogador ao ser levado
 position = [357102.0, -456700.0, -78069.0]       # origem: centro da área de entrada
-radius = 150.0                                   # alcance: 1,5 m em volta da origem (esfera)
+radius = 150.0                                   # alcance: 1,5 m (inkl. 90 cm Spieler-Kapselhöhe)
 destination = [385297.0, -521400.0, -81896.0]    # destino: onde o jogador aparece (4 m do de volta)
 destination_yaw = 180.0                          # e para onde fica virado
 cooldown_secs = 5
+archetype = "BP_Brazier_Incendio_Dragon_C"       # sichtbares Drachen-Feuerbecken (ohne Kollision)
+
+[[object]]
+id = "portal_label_hogsmeade"
+type = "label"
+name = "Portal-Schild Nach Hogsmeade"
+position = [357102.0, -456700.0, -77849.0]
+collision = false
+[object.label]
+text = "[Portal] Nach Hogsmeade"
+color = [110, 225, 255, 255]
 
 [[teleport]]
 id = "hogsmeade_para_praca"
 name = "Zum Treffplatz"
-position = [385800.0, -522500.0, -81996.0]       # origem: centro da área de entrada, em Hogsmeade
-radius = 150.0                                   # alcance: 1,5 m em volta da origem (esfera)
+position = [385800.0, -522500.0, -81952.0]       # exakt auf gemessenem Boden (-81952.5)
+radius = 150.0                                   # alcance: 1,5 m (inkl. 90 cm Spieler-Kapselhöhe)
 destination = [357102.0, -456200.0, -78069.0]    # destino: na praça, 5 m do teleporte de ida
 destination_yaw = 90.0                           # e virado para o centro da praça (+Y)
 cooldown_secs = 5
+archetype = "BP_Brazier_Incendio_Dragon_C"       # sichtbares Drachen-Feuerbecken (ohne Kollision)
+
+[[object]]
+id = "portal_label_treffplatz"
+type = "label"
+name = "Portal-Schild Zum Treffplatz"
+position = [385800.0, -522500.0, -81740.0]
+collision = false
+[object.label]
+text = "[Portal] Zum Treffplatz"
+color = [110, 225, 255, 255]
 
 # ---------------------------------------------------------------------------------------------
 # Pontos de viagem rápida: descobertos chegando perto (ou com unlocked = true)

@@ -174,8 +174,49 @@ pub trait GameBridge {
         None
     }
 
+    /// Liest die aktuell sichtbare Kleidung (inkl. Transmog & Kapuze) des lokalen Spielers.
+    fn read_local_outfit(&mut self) -> Option<arcantia_protocol::CharacterOutfit> {
+        None
+    }
+
+    /// Wendet eine geänderte Kleidung / Transmog eines Mitspielers auf sein Remote-Puppet an.
+    fn on_player_outfit(
+        &mut self,
+        _player_id: PlayerId,
+        _outfit: &arcantia_protocol::CharacterOutfit,
+    ) {
+    }
+
     /// Öffnet das Handbuch-/Einstellungsmenü direkt über die Engine (F9-Fallback).
     fn open_pause_menu(&mut self) {}
+
+    /// Zeigt eine Benachrichtigung über das native Hogwarts-Legacy-UI (`AddTextTickerNotification`).
+    /// Gibt `true` zurück, wenn das Spiel die Anzeige übernommen hat (dann kein 2D-Toast nötig).
+    fn show_native_notification(&mut self, _text: &str) -> bool {
+        false
+    }
+
+    /// Öffnet einen NPC-Dialog (mit oder ohne Shop) über das native Hogwarts-Legacy-Popup (`ShowOkPopup`).
+    /// Gibt `true` zurück, wenn das native Popup geöffnet wurde.
+    fn show_native_popup(&mut self, _title: &str, _body: &str) -> bool {
+        false
+    }
+
+    /// `true`, solange das zuletzt geöffnete native Hogwarts-Legacy-Popup noch sichtbar ist.
+    fn is_native_popup_open(&mut self) -> bool {
+        false
+    }
+
+    /// Aktualisiert den Beschreibungstext des offenen nativen Popups (z. B. neuer Goldstand/Vorrat).
+    fn update_native_popup(&mut self, _body: &str) -> bool {
+        false
+    }
+
+    /// Schließt das aktuell offene native Hogwarts-Legacy-Popup (falls noch offen).
+    fn close_native_popup(&mut self) {}
+
+    /// Fängt gezielt nur die Ziffern 1–9 ab (Shop-Kauf im nativen Popup ohne Zauber auszulösen).
+    fn set_digit_capture(&mut self, _capture: bool) {}
 
     /// Feitiços lançados pelo jogador local desde a última chamada (#19).
     fn poll_local_casts(&mut self) -> Vec<LocalCast> {

@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use arcantia_protocol::{EntityAction, MovementMode, PlayerState, Vec3};
+use arcantia_protocol::{EntityAction, MovementMode, PlayerState, Vec3, state_flags};
 
 /// Valores de `EMovementMode` (Engine, conferidos no dump: `Enum Engine.EMovementMode`).
 pub mod movement_mode {
@@ -28,10 +28,11 @@ pub enum Clip {
     Fall,
     Swim,
     Cast,
+    BroomFly,
 }
 
 impl Clip {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Idle,
         Self::Walk,
         Self::Jog,
@@ -39,20 +40,41 @@ impl Clip {
         Self::Fall,
         Self::Swim,
         Self::Cast,
+        Self::BroomFly,
     ];
 
-    /// Nome do asset (conferido no jogo: estas animações do personagem do jogador ficam sempre
-    /// carregadas).
-    pub fn asset(self) -> &'static str {
+    /// Bevorzugte Asset-Kandidaten (Reihenfolge = Priorität).
+    ///
+    /// Für `Clip::Idle` bevorzugen wir die entspannte Steh-Schleife (`Hu_BM_Idle_Casual_Loop_anm`
+    /// bzw. die Schüler-Steh-Loops) statt `Hu_BM_RF_Idle_anm` (vorgestellter Fuß / „will gleich
+    /// losgehen“-Bereitschaftshaltung). `Hu_BM_RF_Idle_anm` bleibt letzter Fallback.
+    pub fn assets(self) -> &'static [&'static str] {
         match self {
-            Self::Idle => "Hu_BM_RF_Idle_anm",
-            Self::Walk => "Hu_BM_Walk_Loop_Fwd_anm",
-            Self::Jog => "Hu_BM_Jog_Loop_Fwd_anm",
-            Self::Sprint => "Hu_BM_Sprint_Loop_Fwd_anm",
-            Self::Fall => "Hu_BM_Jump_Fall_anm",
-            Self::Swim => "Hu_Swim_Idle_anm",
-            Self::Cast => "Hu_Cmbt_Atk_Cast_Fwd_Lht_03_anm",
+            Self::Idle => &[
+                "Hu_BM_Idle_Casual_Loop_anm",
+                "StuM_BM_Idle_Loop_Stand_v02_anm",
+                "StuF_BM_Idle_Loop_Stand_anm",
+                "Hu_HUD_Idle_Casual_Loop_anm",
+                "Hu_BM_RF_Idle_anm",
+            ],
+            Self::Walk => &["Hu_BM_Walk_Loop_Fwd_anm"],
+            Self::Jog => &["Hu_BM_Jog_Loop_Fwd_anm"],
+            Self::Sprint => &["Hu_BM_Sprint_Loop_Fwd_anm"],
+            Self::Fall => &["Hu_BM_Jump_Fall_anm"],
+            Self::Swim => &["Hu_Swim_Idle_anm"],
+            Self::Cast => &["Hu_Cmbt_Atk_Cast_Fwd_Lht_03_anm"],
+            Self::BroomFly => &[
+                "Hu_Broom_Fly_Loop_anm",
+                "Hu_HoverBroom_Fly_Loop_anm",
+                "Hu_Broom_Idle_Loop_anm",
+                "Hu_BM_Jump_Fall_anm",
+            ],
         }
+    }
+
+    /// Bevorzugter Asset-Name (erster Kandidat).
+    pub fn asset(self) -> &'static str {
+        self.assets()[0]
     }
 }
 
@@ -83,7 +105,7 @@ fn rate_for(speed: f32, nominal: f32) -> f32 {
     if speed < 1.0 {
         1.0
     } else {
-        (speed / nominal).clamp(0.6, 1.6)
+        (speed / nominal).clamp(0.5, 1.45)
     }
 }
 
@@ -133,18 +155,27 @@ pub fn player_motion(state: &PlayerState, speeds: &NominalSpeeds) -> PuppetMotio
         let yaw = state.rotation.yaw.to_radians();
         velocity = Vec3::new(yaw.cos() * nominal, yaw.sin() * nominal, 0.0);
     }
+    let flying = state.movement == MovementMode::Fly || (state.flags & state_flags::FLYING) != 0;
     let speed = velocity.x.hypot(velocity.y);
-    let (clip, nominal) = match state.movement {
-        MovementMode::Walk => (Clip::Walk, speeds.walk),
-        MovementMode::Jog => (Clip::Jog, speeds.jog),
-        MovementMode::Sprint => (Clip::Sprint, speeds.sprint),
-        MovementMode::Jump | MovementMode::Fall => (Clip::Fall, speed),
-        MovementMode::Swim => (Clip::Swim, speed),
-        MovementMode::Idle | MovementMode::Fly | MovementMode::Mounted => (Clip::Idle, speed),
+    let (clip, nominal) = if flying {
+        (Clip::BroomFly, speed.max(400.0))
+    } else {
+        match state.movement {
+            MovementMode::Walk => (Clip::Walk, speeds.walk),
+            MovementMode::Jog => (Clip::Jog, speeds.jog),
+            MovementMode::Sprint => (Clip::Sprint, speeds.sprint),
+            MovementMode::Jump | MovementMode::Fall => (Clip::Fall, speed),
+            MovementMode::Swim => (Clip::Swim, speed),
+            MovementMode::Idle | MovementMode::Fly | MovementMode::Mounted => (Clip::Idle, speed),
+        }
     };
     PuppetMotion {
         velocity,
-        movement_mode: mode_for(state.movement),
+        movement_mode: if flying {
+            movement_mode::FLYING
+        } else {
+            mode_for(state.movement)
+        },
         clip,
         rate: rate_for(speed, nominal),
     }
@@ -269,12 +300,12 @@ mod tests {
         );
         let broom = PlayerState {
             movement: MovementMode::Fly,
+            flags: state_flags::FLYING | state_flags::ON_MOUNT,
             ..Default::default()
         };
-        assert_eq!(
-            player_motion(&broom, &NominalSpeeds::default()).movement_mode,
-            movement_mode::FLYING
-        );
+        let broom_motion = player_motion(&broom, &NominalSpeeds::default());
+        assert_eq!(broom_motion.movement_mode, movement_mode::FLYING);
+        assert_eq!(broom_motion.clip, Clip::BroomFly);
     }
 
     #[test]
@@ -341,12 +372,15 @@ mod tests {
         let jog = player_motion(&state(MovementMode::Jog, speeds.jog), &speeds);
         assert_eq!((jog.clip, jog.rate), (Clip::Jog, 1.0));
         let slow = player_motion(&state(MovementMode::Walk, 10.0), &speeds);
-        assert_eq!((slow.clip, slow.rate), (Clip::Walk, 0.6));
+        assert_eq!((slow.clip, slow.rate), (Clip::Walk, 0.5));
         let idle = player_motion(&state(MovementMode::Idle, 300.0), &speeds);
         assert_eq!((idle.clip, idle.rate), (Clip::Idle, 1.0));
 
         let chase = entity_motion(EntityAction::Move, Vec3::new(400.0, 0.0, 0.0));
         assert_eq!(chase.clip, Clip::Jog);
         assert_eq!(entity_motion(EntityAction::Dead, Vec3::ZERO).rate, 0.0);
+
+        assert_eq!(Clip::Idle.asset(), "Hu_BM_Idle_Casual_Loop_anm");
+        assert!(Clip::Idle.assets().contains(&"Hu_BM_RF_Idle_anm"));
     }
 }

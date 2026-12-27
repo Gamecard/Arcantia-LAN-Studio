@@ -83,6 +83,17 @@ impl RemotePlayers {
         self.players.get(&player_id)
     }
 
+    /// Aktualisiert die sichtbare Kleidung eines verbundenen Mitspielers.
+    pub fn set_outfit(
+        &mut self,
+        player_id: PlayerId,
+        outfit: arcantia_protocol::CharacterOutfit,
+    ) {
+        if let Some(p) = self.players.get_mut(&player_id) {
+            p.info.outfit = Some(outfit);
+        }
+    }
+
     pub fn ids(&self) -> Vec<PlayerId> {
         self.players.keys().copied().collect()
     }
@@ -200,6 +211,7 @@ mod tests {
             nickname: name.into(),
             appearance: Appearance::default(),
             look: None,
+            outfit: None,
         }
     }
 

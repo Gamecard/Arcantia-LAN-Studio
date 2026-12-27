@@ -18,14 +18,15 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use arcantia_protocol::{
-    EntityId, EntityInfo, EntityState, PlayerId, PlayerInfo, PlayerState, Vec3,
+    CharacterOutfit, EntityId, EntityInfo, EntityState, PlayerId, PlayerInfo, PlayerState, Vec3,
 };
 use tracing::{debug, info, warn};
 
 use super::calls::{self, CachedClip, ClipKey, Clips, Dress, LookSpec};
 use crate::game::game_gender;
 use crate::sync::anim::{
-    Clip, NominalSpeeds, PuppetMotion, VelocityEstimator, entity_motion, player_motion,
+    Clip, NominalSpeeds, PuppetMotion, VelocityEstimator, entity_motion, movement_mode,
+    player_motion,
 };
 use crate::sync::clips;
 use crate::sync::puppets::{PuppetRegistry, SpawnBudget};
@@ -51,9 +52,13 @@ const CLIP_SCANS: [Duration; 3] = [
 ];
 /// Criações seguidas permitidas antes de o ritmo por segundo valer.
 const SPAWN_BURST: u32 = 2;
-/// Wartezeit nach Spawn/ReloadCharacter, bevor PlayAnimation auf dem USkeletalMeshComponent
-/// aufgerufen wird (verhindert korrupte LinkedInstances beim UE4-GC).
-const ANIM_SETTLE: Duration = Duration::from_millis(1500);
+/// Kurzer Sicherheits-Puffer direkt nach Spawn/ReloadCharacter; das eigentliche Warten
+/// übernimmt das echte `UCustomizableCharacterComponent::IsLoading()`-Gate (+ `Feedback::Skipped`).
+const ANIM_SETTLE: Duration = Duration::from_millis(400);
+/// Vertikaler Versatz (cm) des visuellen Besen-Props unter dem fliegenden Remote-Spieler.
+const BROOM_Z_OFFSET: f32 = -28.0;
+/// Bevorzugte Besen-Blueprint-Klassen für die visuelle Darstellung fliegender Mitspieler.
+const BROOM_CLASSES: [&str; 2] = ["BP_FlyingBroomProp_C", "BP_FlyingBroomCapsule_C"];
 
 /// Quem o boneco representa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -127,6 +132,11 @@ enum Op {
         actor: ObjectPtr,
         dress: Dress,
     },
+    Outfit {
+        key: PuppetKey,
+        actor: ObjectPtr,
+        outfit: CharacterOutfit,
+    },
     Spawn {
         key: PuppetKey,
         class: ClassRef,
@@ -135,12 +145,21 @@ enum Op {
         dress: Dress,
         collision: bool,
     },
+    SpawnBroom {
+        key: PuppetKey,
+        class: ClassRef,
+        pose: Pose,
+    },
     Move {
         key: PuppetKey,
         actor: ObjectPtr,
+        broom: Option<ObjectPtr>,
         archetype: Option<String>,
         pose: Pose,
         animate: bool,
+    },
+    LoadHumanIdle {
+        paths: Vec<String>,
     },
     Fx(FxOp),
 }
@@ -150,8 +169,8 @@ impl Op {
     fn priority(&self) -> u8 {
         match self {
             Op::Destroy { .. } | Op::Kill { .. } => 0,
-            Op::Look { .. } | Op::Health { .. } => 1,
-            Op::Spawn { .. } => 2,
+            Op::Look { .. } | Op::Outfit { .. } | Op::Health { .. } | Op::LoadHumanIdle { .. } => 1,
+            Op::Spawn { .. } | Op::SpawnBroom { .. } => 2,
             Op::Fx(_) => 3,
             Op::Move { .. } => 4,
         }
@@ -165,12 +184,23 @@ enum Feedback {
         key: PuppetKey,
         actor: Option<ObjectPtr>,
     },
+    BroomSpawned {
+        key: PuppetKey,
+        broom: Option<ObjectPtr>,
+    },
+    BroomLost {
+        key: PuppetKey,
+    },
     Lost {
         key: PuppetKey,
     },
     /// O movimento não coube no orçamento do tick.
     Skipped {
         key: PuppetKey,
+    },
+    /// Entspannte Steh-Animation (`Hu_BM_Idle_Casual_Loop_anm` o. ä.) auf der Game-Thread geladen.
+    HumanIdleLoaded {
+        ptr: ObjectPtr,
     },
 }
 
@@ -188,6 +218,10 @@ struct Body {
 struct ClipScan {
     tries: usize,
     next: Instant,
+    /// Anzahl beim letzten Scan gefundener Clips (verhindert endlose 200-ms-Wiederholungen).
+    last_count: usize,
+    /// Scan abgeschlossen, weil trotz vorhandenem Clip keine neuen Assets dazukamen.
+    stalled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +249,16 @@ pub(super) struct Puppets {
     /// Einmalige Nach-Anwendung des Remote-Aussehens kurz nach Spawn (falls BP_Student_C::BeginPlay
     /// noch einen asynchronen Standard-Schüler drübergeladen hat).
     reapply_look_at: HashMap<PuppetKey, Instant>,
+    /// Zuletzt gemeldete Kleidung / Transmog pro Remote-Spieler (v8).
+    player_outfits: HashMap<PlayerId, CharacterOutfit>,
+    /// Visuelle Besen-Props für fliegende Remote-Spieler (`MovementMode::Fly`).
+    player_brooms: HashMap<PuppetKey, ObjectPtr>,
+    /// Laufende Besen-Spawns (verhindert doppelte Besen-Spawns pro Spieler).
+    broom_spawning: HashSet<PuppetKey>,
+    /// Letzter GObjects-Scan nach einer echten Besen-Flug-`AnimSequence`.
+    broom_clip_scanned: Option<Instant>,
+    /// Wurde bereits eine echte Besen-Flug-Animation (nicht nur Fall-Fallback) gefunden?
+    broom_clip_found: bool,
     /// Rodízio de quem se move primeiro, para o orçamento não deixar sempre os mesmos de fora.
     turn: usize,
     ops: Vec<Op>,
@@ -227,6 +271,8 @@ pub(super) struct Puppets {
     human_clips: bool,
     /// Nächster erlaubter Versuch, die menschlichen Clips zu suchen (nach Weltwechsel gedrosselt).
     human_clips_retry: Option<Instant>,
+    /// Wurde das Nachladen einer entspannten Steh-Animation bereits angefordert?
+    idle_load_requested: bool,
     clip_scans: HashMap<String, ClipScan>,
     /// Golpes em andamento: até quando.
     attacks: HashMap<PuppetKey, Instant>,
@@ -254,6 +300,11 @@ impl Puppets {
             sent: HashMap::new(),
             spawned_at: HashMap::new(),
             reapply_look_at: HashMap::new(),
+            player_outfits: HashMap::new(),
+            player_brooms: HashMap::new(),
+            broom_spawning: HashSet::new(),
+            broom_clip_scanned: None,
+            broom_clip_found: false,
             turn: 0,
             ops: Vec::new(),
             feedback_tx,
@@ -264,6 +315,7 @@ impl Puppets {
             clips: Arc::default(),
             human_clips: false,
             human_clips_retry: None,
+            idle_load_requested: false,
             clip_scans: HashMap::new(),
             attacks: HashMap::new(),
             bodies: Vec::new(),
@@ -279,7 +331,9 @@ impl Puppets {
 
     /// O ator é um boneco do mod (vivo ou corpo esperando a retirada).
     pub fn owns(&self, actor: ObjectPtr) -> bool {
-        self.key_of(actor).is_some() || self.bodies.iter().any(|b| b.actor == actor)
+        self.key_of(actor).is_some()
+            || self.bodies.iter().any(|b| b.actor == actor)
+            || self.player_brooms.values().any(|&b| b == actor)
     }
 
     pub fn actor(&self, key: PuppetKey) -> Option<ObjectPtr> {
@@ -293,11 +347,16 @@ impl Puppets {
     // ----- jogadores -----
 
     pub fn player_joined(&mut self, info: &PlayerInfo) {
+        if let Some(ref outfit) = info.outfit {
+            self.player_outfits.insert(info.player_id, outfit.clone());
+        }
+        let outfit = self.player_outfits.get(&info.player_id).cloned();
         let gender = game_gender(info.appearance.gender);
         let dress = match (&info.look, gender) {
             (Some(look), Some(gender)) => Dress::Look(LookSpec {
                 gender,
                 look: look.clone(),
+                outfit,
             }),
             // Sem visual salvo (jogador simulado): um corpo pronto do jogo, para não ficar invisível.
             _ => Dress::Character(calls::default_body(gender).to_owned()),
@@ -306,7 +365,24 @@ impl Puppets {
             .want(PuppetKey::Player(info.player_id), Desired::Player { dress });
     }
 
+    pub fn player_outfit(&mut self, player_id: PlayerId, outfit: CharacterOutfit) {
+        if self.player_outfits.get(&player_id) == Some(&outfit) {
+            return;
+        }
+        self.player_outfits.insert(player_id, outfit.clone());
+        let key = PuppetKey::Player(player_id);
+        if let Some(actor) = self.registry.actor(key).map(|a| a as ObjectPtr) {
+            self.sent.remove(&key);
+            self.ops.push(Op::Outfit {
+                key,
+                actor,
+                outfit,
+            });
+        }
+    }
+
     pub fn player_left(&mut self, player_id: PlayerId) {
+        self.player_outfits.remove(&player_id);
         self.forget(PuppetKey::Player(player_id));
     }
 
@@ -415,10 +491,108 @@ impl Puppets {
             });
         }
         self.sent.remove(&key);
+        self.despawn_broom(key);
         self.registry.actor_lost(key);
     }
 
     // ----- ciclo de vida -----
+
+    fn despawn_broom(&mut self, key: PuppetKey) {
+        self.broom_spawning.remove(&key);
+        if let Some(broom) = self.player_brooms.remove(&key) {
+            self.ops.push(Op::Destroy { actor: broom });
+        }
+    }
+
+    /// Stellt sicher, dass für einen fliegenden Remote-Spieler ein visueller Besen gespawnt ist
+    /// und (gedrosselt) nach einer echten Besen-Flug-Animation im GObjects gesucht wird.
+    fn ensure_broom_for(&mut self, key: PuppetKey, actor: ObjectPtr, pose: Pose, now: Instant) {
+        if !self.broom_clip_found
+            && self
+                .broom_clip_scanned
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+        {
+            self.broom_clip_scanned = Some(now);
+            self.scan_broom_clip(actor);
+        }
+        if self.player_brooms.contains_key(&key)
+            || self.broom_spawning.contains(&key)
+            || calls::in_fast_travel_window()
+        {
+            return;
+        }
+        let class = BROOM_CLASSES
+            .iter()
+            .find_map(|name| self.resolve_class(name, now));
+        if let Some(class) = class {
+            self.broom_spawning.insert(key);
+            self.ops.push(Op::SpawnBroom { key, class, pose });
+        }
+    }
+
+    /// Sucht außerhalb der Game-Thread nach geladenen `AnimSequence`-Assets mit `"Broom"` im Namen,
+    /// die exakt zum Skelett des Spielers passen (z. B. sobald Besen-Animationen gestreamt wurden).
+    fn scan_broom_clip(&mut self, actor: ObjectPtr) {
+        let Some(skeleton) = calls::skeleton_of(actor) else {
+            return;
+        };
+        let Some(anim_class) = self.engine.find_class(arcantia_sdk::engine::anim_sequence::FULL_NAME)
+        else {
+            return;
+        };
+        let mut best: Option<(u8, ObjectPtr, String)> = None;
+        for obj in self.engine.instances_of(anim_class) {
+            if calls::clip_skeleton(obj) != Some(skeleton) {
+                continue;
+            }
+            // SAFETY: `obj` ist ein lebendes UObject aus GObjects.
+            let Some(name) = (unsafe { self.engine.name_of(obj) }) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if !lower.contains("broom") {
+                continue;
+            }
+            if lower.contains("dismount")
+                || lower.contains("mount")
+                || lower.contains("hit")
+                || lower.contains("death")
+                || lower.contains("barrel")
+                || lower.contains("hitch")
+            {
+                continue;
+            }
+            let score = if lower.contains("fly") && lower.contains("loop") {
+                4
+            } else if lower.contains("fly") || lower.contains("hover") {
+                3
+            } else if lower.contains("idle") {
+                2
+            } else {
+                1
+            };
+            if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                best = Some((score, obj, name));
+            }
+        }
+        if let Some((_, ptr, clip_name)) = best
+            && let Some(obj_name) = calls::object_name(ptr)
+        {
+            info!(
+                clip = %clip_name,
+                "echte Besen-Flug-Animation im Spiel gefunden"
+            );
+            Arc::make_mut(&mut self.clips).insert(
+                (ClipKey::Skeleton(skeleton), Clip::BroomFly),
+                CachedClip {
+                    ptr,
+                    name: obj_name,
+                },
+            );
+            self.broom_clip_found = true;
+            self.sent.clear();
+        }
+    }
 
     fn forget(&mut self, key: PuppetKey) {
         self.poses.remove(&key);
@@ -428,6 +602,7 @@ impl Puppets {
         self.spawned_at.remove(&key);
         self.reapply_look_at.remove(&key);
         self.attacks.remove(&key);
+        self.despawn_broom(key);
         if let Some(actor) = self.registry.forget(key) {
             self.ops.push(Op::Destroy {
                 actor: actor as ObjectPtr,
@@ -442,6 +617,8 @@ impl Puppets {
         self.sent.clear();
         self.spawned_at.clear();
         self.reapply_look_at.clear();
+        self.player_brooms.clear();
+        self.broom_spawning.clear();
         self.on_fast_travel();
         self.bodies.clear();
     }
@@ -453,6 +630,9 @@ impl Puppets {
         self.clips = Arc::default();
         self.human_clips = false;
         self.human_clips_retry = None;
+        self.idle_load_requested = false;
+        self.broom_clip_scanned = None;
+        self.broom_clip_found = false;
         self.clip_scans.clear();
         for name in self.classes.keys() {
             self.engine.evict_cached(name);
@@ -470,6 +650,12 @@ impl Puppets {
                 actor: actor as ObjectPtr,
             });
         }
+        for (_, broom) in self.player_brooms.drain() {
+            self.ops.push(Op::Destroy { actor: broom });
+        }
+        self.broom_spawning.clear();
+        self.broom_clip_scanned = None;
+        self.broom_clip_found = false;
         self.poses.clear();
         self.estimators.clear();
         self.health.clear();
@@ -477,6 +663,7 @@ impl Puppets {
         self.sent.clear();
         self.spawned_at.clear();
         self.reapply_look_at.clear();
+        self.player_outfits.clear();
         self.attacks.clear();
         self.remove_bodies(|_| true);
         self.flush(world_context);
@@ -510,13 +697,18 @@ impl Puppets {
                 self.reapply_look_at.remove(&key);
             }
             if (self.registry.take_dirty(key) || delayed_look)
-                && let Desired::Player { ref dress } = desired
+                && let Desired::Player { mut dress } = desired.clone()
             {
+                if let (PuppetKey::Player(pid), Dress::Look(spec)) = (key, &mut dress)
+                    && let Some(outfit) = self.player_outfits.get(&pid)
+                {
+                    spec.outfit = Some(outfit.clone());
+                }
                 self.spawned_at.insert(key, now);
                 self.ops.push(Op::Look {
                     key,
                     actor,
-                    dress: dress.clone(),
+                    dress,
                 });
             }
             let entity_arch = match &desired {
@@ -532,6 +724,18 @@ impl Puppets {
             {
                 self.scan_creature_clips(key, arch, actor, now);
             }
+            let is_flying_player = matches!(key, PuppetKey::Player(_))
+                && pose.motion.movement_mode == movement_mode::FLYING;
+            if is_flying_player {
+                self.ensure_broom_for(key, actor, pose, now);
+            } else if matches!(key, PuppetKey::Player(_)) {
+                self.despawn_broom(key);
+            }
+            let broom = if is_flying_player {
+                self.player_brooms.get(&key).copied()
+            } else {
+                None
+            };
             let settled = self.sent.get(&key).is_some_and(|(last, at)| {
                 last.same_as(&pose) && now.saturating_duration_since(*at) < REFRESH
             });
@@ -544,6 +748,7 @@ impl Puppets {
                 self.ops.push(Op::Move {
                     key,
                     actor,
+                    broom,
                     archetype: entity_arch,
                     pose,
                     animate,
@@ -559,7 +764,14 @@ impl Puppets {
         }
         self.resolve_clips();
         let (class_name, scale, dress) = match desired {
-            Desired::Player { dress } => (self.puppet_class.clone(), 1.0, dress),
+            Desired::Player { mut dress } => {
+                if let (PuppetKey::Player(pid), Dress::Look(spec)) = (key, &mut dress)
+                    && let Some(outfit) = self.player_outfits.get(&pid)
+                {
+                    spec.outfit = Some(outfit.clone());
+                }
+                (self.puppet_class.clone(), 1.0, dress)
+            }
             Desired::Entity { archetype, scale } => {
                 let (class, character) = split_archetype(&archetype);
                 let dress = character.map_or(Dress::AsIs, |c| Dress::Character(c.to_owned()));
@@ -597,33 +809,79 @@ impl Puppets {
             return;
         }
         self.human_clips_retry = Some(now + Duration::from_secs(5));
+        let mut casual_idle_found = false;
+        let mut missing: Vec<&'static str> = Vec::new();
         let found: Clips = Clip::ALL
             .into_iter()
             .filter_map(|clip| {
-                let asset = clip.asset();
-                let name = format!("AnimSequence {asset}.{asset}");
-                let found = self.engine.find_object(&name);
-                if found.is_none() {
-                    warn!(asset, "animação não encontrada no jogo");
+                let mut picked = None;
+                for &asset in clip.assets() {
+                    let name = format!("AnimSequence {asset}.{asset}");
+                    if let Some(ptr) = self.engine.find_object(&name) {
+                        picked = Some((asset, ptr));
+                        break;
+                    }
                 }
-                found.and_then(|a| {
-                    let cached = CachedClip {
-                        ptr: a,
-                        name: calls::object_name(a)?,
-                    };
-                    Some(((ClipKey::Skeleton(calls::clip_skeleton(a)?), clip), cached))
-                })
+                let Some((asset, a)) = picked else {
+                    missing.push(clip.asset());
+                    return None;
+                };
+                if clip == Clip::Idle {
+                    casual_idle_found = asset != "Hu_BM_RF_Idle_anm";
+                    info!(
+                        clip = asset,
+                        entspannt = casual_idle_found,
+                        "Steh-Animation für Menschen gewählt"
+                    );
+                }
+                let cached = CachedClip {
+                    ptr: a,
+                    name: calls::object_name(a)?,
+                };
+                Some(((ClipKey::Skeleton(calls::clip_skeleton(a)?), clip), cached))
             })
             .collect();
-        info!(encontradas = found.len(), "animações dos bonecos");
+        if found.is_empty() {
+            // Während Welt-Unload oder Menü-Übergang sind noch keine AnimSequences geladen –
+            // kein 7-facher WARN-Spam.
+            debug!(
+                fehlend = missing.len(),
+                "noch keine menschlichen Animationen im Speicher (Welt lädt/entlädt)"
+            );
+        } else {
+            for asset in missing {
+                warn!(asset, "animação não encontrada no jogo");
+            }
+            info!(encontradas = found.len(), "animações dos bonecos");
+        }
         self.human_clips = !found.is_empty();
         Arc::make_mut(&mut self.clips).extend(found);
+
+        // Falls im Speicher nur der angespannte Fallback `Hu_BM_RF_Idle_anm` lag, laden wir die
+        // entspannte Steh-Schleife einmalig gezielt über die Asset-Registry nach.
+        if self.human_clips && !casual_idle_found && !self.idle_load_requested {
+            let paths: Vec<String> = Clip::Idle
+                .assets()
+                .iter()
+                .copied()
+                .filter(|a| *a != "Hu_BM_RF_Idle_anm")
+                .filter_map(|a| self.engine.names.asset_path(a))
+                .collect();
+            if !paths.is_empty() {
+                self.idle_load_requested = true;
+                info!(kandidaten = ?paths, "entspannte Steh-Animation wird nachgeladen");
+                self.ops.push(Op::LoadHumanIdle { paths });
+            }
+        }
     }
 
     /// Procura, entre as animações carregadas, as que servem no modelo da criatura. Uma vez por
     /// arquétipo (z. B. `BP_Troll_Forest_C`, `BP_Spider_Venomous_C`), damit auch Monster mit
     /// geteiltem `Biped_Skeleton` ihre eigenen Animationen (`Trl_*`) bekommen statt `Hu_BM_*`.
     fn scan_creature_clips(&mut self, key: PuppetKey, archetype: &str, actor: ObjectPtr, now: Instant) {
+        if !self.engine.is_live(actor) {
+            return;
+        }
         let arch_key = ClipKey::Archetype(archetype.to_owned());
         let skeleton_opt = calls::skeleton_of(actor).filter(|sk| self.engine.is_live(*sk));
         let complete = [Clip::Idle, Clip::Walk, Clip::Cast].iter().all(|c| {
@@ -642,20 +900,24 @@ impl Puppets {
                     .get(&key)
                     .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(3))
             {
-                let first = LOGGED_NO_SKEL
-                    .lock()
-                    .map(|mut v| {
-                        if v.contains(&id) {
-                            false
-                        } else {
-                            v.push(id);
-                            true
-                        }
-                    })
-                    .unwrap_or(false);
-                if first {
-                    let (m, sm, sk) = calls::skeleton_debug(actor);
-                    info!(?key, archetype, actor, mesh = m, skel_mesh = sm, skel = sk, "Monster hat kein Skeleton auf ACharacter.Mesh");
+                let (m, sm, sk) = calls::skeleton_debug(actor);
+                // Nur loggen, wenn wirklich kein Skeleton gesetzt ist (beim Welt-Unload ist `sk`
+                // noch gesetzt, aber `is_live(sk)` bereits false -> kein Fehl-Alarm).
+                if sk == 0 {
+                    let first = LOGGED_NO_SKEL
+                        .lock()
+                        .map(|mut v| {
+                            if v.contains(&id) {
+                                false
+                            } else {
+                                v.push(id);
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if first {
+                        info!(?key, archetype, actor, mesh = m, skel_mesh = sm, skel = sk, "Monster hat kein Skeleton auf ACharacter.Mesh");
+                    }
                 }
             }
             return; // modelo ainda carregando
@@ -666,6 +928,8 @@ impl Puppets {
             .or_insert(ClipScan {
                 tries: 0,
                 next: now + CLIP_SCANS[0],
+                last_count: 0,
+                stalled: false,
             });
         if now < scan.next {
             return;
@@ -675,15 +939,16 @@ impl Puppets {
                 .get(&(arch_key.clone(), *c))
                 .is_some_and(|cc| calls::is_valid_clip(&self.engine, *cc, Some(skeleton)))
         });
-        if any_found && scan.tries >= CLIP_SCANS.len() {
+        if any_found && (scan.stalled || scan.tries >= CLIP_SCANS.len()) {
             return;
         }
+        let prev_count = scan.last_count;
         scan.tries = scan.tries.saturating_add(1);
         scan.next = now
             + CLIP_SCANS
                 .get(scan.tries)
                 .copied()
-                .unwrap_or(Duration::from_secs(10));
+                .unwrap_or(Duration::from_secs(15));
         let Some(class) = self
             .engine
             .find_class(arcantia_sdk::engine::anim_sequence::FULL_NAME)
@@ -762,6 +1027,14 @@ impl Puppets {
         let (assets, names): (Vec<ObjectPtr>, Vec<String>) = filtered.into_iter().unzip();
         let chosen = clips::choose(&names);
         let sk_name = unsafe { self.engine.name_of(skeleton) }.unwrap_or_default();
+        if let Some(s) = self.clip_scans.get_mut(archetype) {
+            if !chosen.is_empty() && names.len() == prev_count {
+                // Keine neuen Clips dazugekommen -> nicht wiederholt 200 ms scannen.
+                s.stalled = true;
+            }
+            s.last_count = names.len();
+        }
+        let has_idle = chosen.iter().any(|(c, _)| *c == Clip::Idle);
         info!(
             archetype,
             skeleton = %sk_name,
@@ -770,16 +1043,39 @@ impl Puppets {
             demora_ms = now.elapsed().as_millis() as u64,
             "animações da criatura"
         );
-        if chosen.is_empty() && !names.is_empty() {
-            let sample: Vec<&str> = names.iter().take(20).map(String::as_str).collect();
-            info!(archetype, skeleton = %sk_name, sample = ?sample, "Monster-Animationen gefunden aber nicht gematcht");
+        if (chosen.is_empty() || !has_idle) && !names.is_empty() && prev_count == 0 {
+            let sample: Vec<&str> = names
+                .iter()
+                .filter(|n| {
+                    let l = n.to_ascii_lowercase();
+                    !l.contains("walk") && !l.contains("run") && !l.contains("gallop")
+                })
+                .take(20)
+                .map(String::as_str)
+                .collect();
+            info!(
+                archetype,
+                skeleton = %sk_name,
+                has_idle,
+                sample = ?sample,
+                "Monster-Animationen (Diagnose-Sample)"
+            );
         }
-        Arc::make_mut(&mut self.clips).extend(chosen.into_iter().filter_map(|(c, i)| {
+        let clips_map = Arc::make_mut(&mut self.clips);
+        let mut added = 0usize;
+        for (c, i) in chosen {
             let ptr = assets[i];
-            let name = calls::object_name(ptr)?;
-            Some(((arch_key.clone(), c), CachedClip { ptr, name }))
-        }));
-        self.sent.clear();
+            let Some(name) = calls::object_name(ptr) else {
+                continue;
+            };
+            let entry = CachedClip { ptr, name };
+            if clips_map.insert((arch_key.clone(), c), entry) != Some(entry) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.sent.clear();
+        }
     }
 
     /// Classe pelo nome completo do dump (`BlueprintGeneratedClass P.C`) ou curto
@@ -857,15 +1153,59 @@ impl Puppets {
                         self.ops.push(Op::Health { actor, fraction });
                     }
                 }
+                Feedback::BroomSpawned { key, broom } => {
+                    self.broom_spawning.remove(&key);
+                    let still_flying = self
+                        .poses
+                        .get(&key)
+                        .is_some_and(|p| p.motion.movement_mode == movement_mode::FLYING)
+                        && self.registry.actor(key).is_some()
+                        && !self.defeated.contains(&key);
+                    match (broom, still_flying) {
+                        (Some(b), true) => {
+                            if let Some(old) = self.player_brooms.insert(key, b)
+                                && old != b
+                            {
+                                self.ops.push(Op::Destroy { actor: old });
+                            }
+                            self.sent.remove(&key);
+                            info!(?key, "visueller Remote-Besen gespawnt");
+                        }
+                        (Some(b), false) => {
+                            self.ops.push(Op::Destroy { actor: b });
+                        }
+                        (None, _) => {}
+                    }
+                }
+                Feedback::BroomLost { key } => {
+                    self.player_brooms.remove(&key);
+                    self.broom_spawning.remove(&key);
+                }
                 Feedback::Lost { key } => {
                     debug!(?key, "boneco destruído pelo jogo; será recriado");
                     self.sent.remove(&key);
                     self.spawned_at.remove(&key);
                     self.reapply_look_at.remove(&key);
+                    self.despawn_broom(key);
                     self.registry.actor_lost(key);
                 }
                 Feedback::Skipped { key } => {
                     self.sent.remove(&key);
+                }
+                Feedback::HumanIdleLoaded { ptr } => {
+                    if self.engine.is_live(ptr)
+                        && let Some(skel) = calls::clip_skeleton(ptr)
+                        && let Some(name) = calls::object_name(ptr)
+                    {
+                        let clip_name = unsafe { self.engine.name_of(ptr) }.unwrap_or_default();
+                        info!(
+                            clip = %clip_name,
+                            "entspannte Steh-Animation aktiv für alle menschlichen NPCs"
+                        );
+                        Arc::make_mut(&mut self.clips)
+                            .insert((ClipKey::Skeleton(skel), Clip::Idle), CachedClip { ptr, name });
+                        self.sent.clear();
+                    }
                 }
             }
         }
@@ -961,6 +1301,13 @@ fn execute(
                     warn!(?key, "visual do boneco: {e:#}");
                 }
             }
+            Op::Outfit { key, actor, outfit } => {
+                if !engine.is_live(actor) {
+                    let _ = tx.send(Feedback::Lost { key });
+                } else if let Err(e) = calls::apply_outfit_now(engine, actor, &outfit) {
+                    debug!(?key, "Remote-Outfit noch nicht angewendet: {e:#}");
+                }
+            }
             Op::Spawn {
                 key,
                 class,
@@ -1008,6 +1355,25 @@ fn execute(
                 };
                 let _ = tx.send(Feedback::Spawned { key, actor });
             }
+            Op::LoadHumanIdle { paths } => {
+                if calls::is_fast_traveling_now(engine) {
+                    continue;
+                }
+                for path in paths {
+                    match calls::load_asset_now(engine, &path) {
+                        Ok(ptr) if engine.is_live(ptr) && calls::clip_skeleton(ptr).is_some() => {
+                            let _ = tx.send(Feedback::HumanIdleLoaded { ptr });
+                            break;
+                        }
+                        Ok(_) => {
+                            debug!(path, "geladenes Idle-Asset hat kein Skelett");
+                        }
+                        Err(e) => {
+                            debug!(path, "Idle-Asset nicht geladen: {e:#}");
+                        }
+                    }
+                }
+            }
             Op::Fx(fx) => {
                 if !engine.is_live(fx.caster) {
                     continue;
@@ -1026,9 +1392,41 @@ fn execute(
                     }
                 }
             }
+            Op::SpawnBroom { key, class, pose } => {
+                if calls::in_fast_travel_window() {
+                    let _ = tx.send(Feedback::BroomSpawned { key, broom: None });
+                    continue;
+                }
+                let class = match class {
+                    ClassRef::Loaded(c, saved_name) => Some(c)
+                        .filter(|c| engine.is_live(*c) && calls::object_name(*c) == Some(saved_name)),
+                    ClassRef::Path(path) => calls::load_class_now(engine, &path)
+                        .inspect_err(|e| debug!(?key, path, "Besen-Klasse nicht geladen: {e:#}"))
+                        .ok(),
+                };
+                let broom_pos = Vec3::new(
+                    pose.position.x,
+                    pose.position.y,
+                    pose.position.z + BROOM_Z_OFFSET,
+                );
+                let broom = match (context, class) {
+                    (Some(ctx), Some(cls)) => {
+                        match calls::spawn_broom_prop_now(engine, ctx, cls, broom_pos, pose.yaw) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                debug!(?key, "Remote-Besen-Spawn fehlgeschlagen: {e:#}");
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let _ = tx.send(Feedback::BroomSpawned { key, broom });
+            }
             Op::Move {
                 key,
                 actor,
+                broom,
                 archetype,
                 pose,
                 animate,
@@ -1050,8 +1448,31 @@ fn execute(
                 if let Err(e) = calls::set_pose_now(engine, actor, position, pose.yaw, false) {
                     debug!(?key, "mover boneco: {e:#}");
                 }
-                if animate {
-                    calls::apply_motion_now(engine, actor, archetype.as_deref(), pose.motion, clips);
+                if let Some(broom_actor) = broom {
+                    if engine.is_live(broom_actor) {
+                        let broom_pos = Vec3::new(
+                            position.x,
+                            position.y,
+                            position.z + BROOM_Z_OFFSET,
+                        );
+                        let _ =
+                            calls::set_pose_now(engine, broom_actor, broom_pos, pose.yaw, false);
+                    } else {
+                        let _ = tx.send(Feedback::BroomLost { key });
+                    }
+                }
+                if animate
+                    && !calls::apply_motion_now(
+                        engine,
+                        actor,
+                        archetype.as_deref(),
+                        pose.motion,
+                        clips,
+                    )
+                {
+                    // `IsLoading()` ist noch `true` — im nächsten Tick sofort erneut versuchen,
+                    // damit nach dem Mesh-Laden 0 T-Poses stehen bleiben.
+                    let _ = tx.send(Feedback::Skipped { key });
                 }
             }
         }

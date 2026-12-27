@@ -188,6 +188,38 @@ impl Names {
         found
     }
 
+    /// Vollständiger Asset-Pfad (`/Game/.../Asset.Asset`) für ein beliebiges Asset (z. B.
+    /// `UAnimSequence` wie `Hu_BM_Idle_Casual_Loop_anm`) aus dem FName-Pool des Spiels.
+    pub fn asset_path(&self, asset: &str) -> Option<String> {
+        let full_ending = format!("/{asset}.{asset}");
+        let pkg_ending = format!("/{asset}");
+        let mut full_hit = None;
+        let mut pkg_hit = None;
+        self.for_each(|name| {
+            if !name.starts_with("/Game/") {
+                return true;
+            }
+            if name.len() >= full_ending.len()
+                && name
+                    .get(name.len() - full_ending.len()..)
+                    .is_some_and(|end| end.eq_ignore_ascii_case(&full_ending))
+            {
+                full_hit = Some(name.to_owned());
+                return false;
+            }
+            if pkg_hit.is_none()
+                && name.len() >= pkg_ending.len()
+                && name
+                    .get(name.len() - pkg_ending.len()..)
+                    .is_some_and(|end| end.eq_ignore_ascii_case(&pkg_ending))
+            {
+                pkg_hit = Some(format!("{name}.{asset}"));
+            }
+            true
+        });
+        full_hit.or(pkg_hit)
+    }
+
     /// Como [`Names::resolve`], conferindo cada leitura: vale para um `FName` lido de memória
     /// nativa sem reflexão (layout que pode ter mudado com uma atualização do jogo).
     pub fn resolve_checked(&self, name: FName) -> Option<String> {
@@ -301,6 +333,9 @@ pub struct Engine {
     /// de `AActor` não existe.
     actor_process_event: OnceLock<Option<usize>>,
     cache: Mutex<HashMap<String, ObjectPtr>>,
+    /// Gecachte Singleton-/Manager-Instanzen (`class_full -> (ptr, FName-Identität)`),
+    /// verhindert wiederholte 180-ms-GObjects-Vollscans auf der Game-Thread.
+    first_instances: Mutex<HashMap<String, (ObjectPtr, (u32, u32))>>,
     /// Quadros de chamada já montados (a reflexão é lida uma vez por função).
     frames: Mutex<HashMap<&'static str, call::CallFrame>>,
 }
@@ -341,6 +376,7 @@ impl Engine {
             process_event_index: config.process_event_vtable_index,
             actor_process_event: OnceLock::new(),
             cache: Mutex::new(HashMap::new()),
+            first_instances: Mutex::new(HashMap::new()),
             frames: Mutex::new(HashMap::new()),
         };
         let first = engine.validate()?;
@@ -636,6 +672,36 @@ impl Engine {
             cache.remove(name);
             cache.remove(&format!("#class:{name}"));
         }
+        if let Ok(mut inst) = self.first_instances.lock() {
+            inst.remove(name);
+        }
+    }
+
+    /// Erste lebende Nicht-CDO-/Nicht-Archetyp-Instanz von `class` (mit sofortigem Abbruch
+    /// beim ersten Treffer statt vollständigem GObjects-Durchlauf).
+    pub fn find_first_instance_of(&self, class: ObjectPtr) -> Option<ObjectPtr> {
+        for i in 0..self.objects.len() {
+            // SAFETY: Objekte kommen aus GObjects; Flags/Header werden geprüft gelesen.
+            unsafe {
+                let Some(item) = self.objects.item(i) else {
+                    continue;
+                };
+                let obj = item.object as usize;
+                if obj == 0 || item.flags & (INTERNAL_PENDING_KILL | INTERNAL_UNREACHABLE) != 0 {
+                    continue;
+                }
+                let Some(header) = self.header(obj) else {
+                    continue;
+                };
+                if header.object_flags & (RF_CLASS_DEFAULT_OBJECT | RF_ARCHETYPE_OBJECT) != 0 {
+                    continue;
+                }
+                if self.is_a(obj, class) {
+                    return Some(obj);
+                }
+            }
+        }
+        None
     }
 
     /// Instâncias reais (não CDO) de `class` e subclasses.

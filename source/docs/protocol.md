@@ -1,6 +1,6 @@
-# Protocolo de rede (versão 6)
+# Protocolo de rede (versão 8)
 
-Fonte da verdade: `crates/arcantia-protocol` (`PROTOCOL_VERSION = 6`). Este documento acompanha o código.
+Fonte da verdade: `crates/arcantia-protocol` (`PROTOCOL_VERSION = 8`). Este documento acompanha o código.
 
 ## Dois canais, dois transportes
 
@@ -301,3 +301,5 @@ O servidor é um **mundo único** (até 1000 jogadores por padrão, configuráve
 | 4 | histórico do chat (`ChatHistory`), rates e limite de níveis em `ServerRules` (sai `pvp_kill_xp`), `ExperienceGained.amount` em 64 bits |
 | 5 | `SubmitLook`/`LookSaved` levam o corpo (`Gender`) escolhido no criador do jogo, que substitui o marcado no launcher; `Welcome.game_unlocks`: travas do jogo que o servidor libera (menus, feitiços de uso geral, viagens) |
 | 6 | mapa do servidor: `InteractObject`, `TravelTo`, `MapExport` (cliente); `MapObjectsSpawned`/`Despawned`, `MapObjectChanged`, `NativeRules`, `Waypoints`, `Teleported`, `ZoneChanged`, `MapExportRequest` (servidor); tipos em `world_map` |
+| 7 | Host-NPC-Sync (LAN): `HostNpcsSpawned`/`HostNpcsDespawned` (cliente), `ClientDatagram::HostNpcStates` |
+| 8 | Live-Kleidungs-/Transmog-Sync: `CharacterOutfit` / `OutfitPiece`, `PlayerInfo.outfit`, `ClientMessage::UpdateOutfit`, `ServerMessage::PlayerOutfit` |

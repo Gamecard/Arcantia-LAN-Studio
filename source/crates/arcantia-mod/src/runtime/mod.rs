@@ -34,7 +34,7 @@ use crate::handoff::config::ModConfig;
 use crate::handoff::status::{FileReporter, Reporter};
 use crate::hud::{
     ConnectionState, Hud, HudCommand, InteractAction, InteractHint, Nameplate, NoticeKind,
-    PlateKind,
+    PartnerStatus, PlateKind,
 };
 use crate::sync::RemotePlayers;
 use crate::sync::clock::{self, WorldClock};
@@ -294,6 +294,10 @@ struct Client<'a> {
     slots_ready_at: Option<Instant>,
     /// Letzte Abfrage der Zauber-Slots im Spiel.
     last_slots_poll: Option<Instant>,
+    /// Zuletzt gesendete Kleidung / Transmog (v8), um redundante Netzwerkpakete zu vermeiden.
+    last_outfit: Option<arcantia_protocol::CharacterOutfit>,
+    /// Letzte Abfrage der getragenen Kleidung im Spiel.
+    last_outfit_poll: Option<Instant>,
     /// Bekannte Zaubernamen aus dem Spiel-LockManager (`Spell_<Name>`).
     known_game_spells: std::collections::HashSet<String>,
     /// O próximo pacote vem de um nível novo: deixar o jogo avisar.
@@ -301,6 +305,8 @@ struct Client<'a> {
     /// Carregar os feitiços dispara os mesmos eventos de um lançamento: ignorar até aqui.
     ignore_casts_until: Option<Instant>,
     pvp: bool,
+    /// Freundschaftliches 1v1-Zauberduell aktiv (ermöglicht `Target::Player` trotz `NoPvp`).
+    duel_active: bool,
     /// Vida do jogador local segundo o servidor.
     vitals: Option<Vitals>,
     /// Vida dos outros jogadores (barra sobre a cabeça).
@@ -310,6 +316,11 @@ struct Client<'a> {
     level: u32,
     last_local: Option<PlayerState>,
     capture: bool,
+    /// Gezieltes Abfangen der Ziffern 1–9 während eines offenen nativen Händler-Popups.
+    digit_capture: bool,
+    /// Aktuell im echten Hogwarts-Legacy-Popup (`ShowOkPopup`) angezeigter NPC-Dialog
+    /// (einheitlich für reine Dialoge UND Händler mit 1–9-Kaufoptionen).
+    native_dialogue: Option<arcantia_protocol::Dialogue>,
     connected_once: bool,
     calibration: Option<Calibration>,
     save_protected: bool,
@@ -353,10 +364,13 @@ impl<'a> Client<'a> {
             saved_slots: Vec::new(),
             slots_ready_at: None,
             last_slots_poll: None,
+            last_outfit: None,
+            last_outfit_poll: None,
             known_game_spells: std::collections::HashSet::new(),
             announce: false,
             ignore_casts_until: None,
             pvp: false,
+            duel_active: false,
             vitals: None,
             player_vitals: std::collections::HashMap::new(),
             local_id: None,
@@ -364,6 +378,8 @@ impl<'a> Client<'a> {
             level: 0,
             last_local: None,
             capture: false,
+            digit_capture: false,
+            native_dialogue: None,
             connected_once: false,
             calibration: config.calibration_log.then(Calibration::default),
             save_protected: false,
@@ -504,8 +520,13 @@ impl<'a> Client<'a> {
         }
         self.slots_ready_at = None;
         self.last_slots_poll = None;
+        self.last_outfit = None;
+        self.last_outfit_poll = None;
         self.loadout_at = Some(now);
         self.pvp = welcome.rules.pvp.allows_player_damage();
+        self.duel_active = false;
+        self.hud.set_duel_active(false);
+        self.hud.clear_quest();
         self.vitals = Some(welcome.vitals);
         self.clock.update(welcome.world_time, now);
         self.last_clock_check = None;
@@ -545,6 +566,10 @@ impl<'a> Client<'a> {
             ServerMessage::PlayerUpdated(info) => {
                 self.bridge.on_player_joined(&info);
                 self.remotes.upsert(info);
+            }
+            ServerMessage::PlayerOutfit { player_id, outfit } => {
+                self.remotes.set_outfit(player_id, outfit.clone());
+                self.bridge.on_player_outfit(player_id, &outfit);
             }
             ServerMessage::Chat { from, text } => {
                 let name = self.player_name(from);
@@ -595,10 +620,39 @@ impl<'a> Client<'a> {
                 }
             }
             ServerMessage::Notice { text } => {
-                let text = crate::lang::translate_server_text(&text);
-                self.bridge.show_message(&text);
-                self.hud.system(&text, now);
-                self.hud.notify(text, NoticeKind::Warn, now);
+                if let Some(rest) = text.strip_prefix("[QUEST]") {
+                    let rest = rest.trim();
+                    if rest.is_empty() || rest.eq_ignore_ascii_case("CLEAR") {
+                        self.hud.clear_quest();
+                    } else if let Some((title, goal)) = rest.split_once("||") {
+                        self.hud.set_quest(title, goal);
+                    } else {
+                        self.hud.set_quest(rest, "");
+                    }
+                } else if let Some(rest) = text.strip_prefix("[DUELL:START]") {
+                    self.duel_active = true;
+                    self.hud.set_duel_active(true);
+                    let msg = crate::lang::translate_server_text(rest.trim());
+                    if !msg.is_empty() {
+                        self.bridge.show_message(&msg);
+                        self.hud.system(&msg, now);
+                        self.hud.notify(msg, NoticeKind::Good, now);
+                    }
+                } else if let Some(rest) = text.strip_prefix("[DUELL:END]") {
+                    self.duel_active = false;
+                    self.hud.set_duel_active(false);
+                    let msg = crate::lang::translate_server_text(rest.trim());
+                    if !msg.is_empty() {
+                        self.bridge.show_message(&msg);
+                        self.hud.system(&msg, now);
+                        self.hud.notify(msg, NoticeKind::Info, now);
+                    }
+                } else {
+                    let text = crate::lang::translate_server_text(&text);
+                    self.bridge.show_message(&text);
+                    self.hud.system(&text, now);
+                    self.hud.notify(text, NoticeKind::Warn, now);
+                }
             }
             ServerMessage::Kicked { reason } => {
                 let reason = crate::lang::translate_server_text(&reason);
@@ -766,7 +820,10 @@ impl<'a> Client<'a> {
                     }
                 }
             }
-            ServerMessage::Inventory(inventory) => self.hud.set_inventory(inventory),
+            ServerMessage::Inventory(inventory) => {
+                self.hud.set_inventory(inventory);
+                self.refresh_native_dialogue();
+            }
             ServerMessage::ItemsReceived {
                 items,
                 gold,
@@ -792,7 +849,19 @@ impl<'a> Client<'a> {
                     );
                 }
             }
-            ServerMessage::Dialogue(dialogue) => self.hud.open_dialogue(dialogue),
+            ServerMessage::Dialogue(dialogue) => {
+                // Einheitlich ALLE NPC-Dialoge (reine Gespräche UND Händler wie Meister-Alchemistin
+                // Ilda) über das echte Hogwarts-Legacy-Popup (`ShowOkPopup`) öffnen; das 2D-Overlay
+                // dient nur noch als Notfall-Fallback, falls das native Popup gerade blockiert ist.
+                let body = format_native_dialogue_body(&dialogue, self.hud.gold());
+                if self.bridge.show_native_popup(&dialogue.name, &body) {
+                    self.hud.close_dialogue();
+                    self.native_dialogue = Some(dialogue);
+                } else {
+                    self.native_dialogue = None;
+                    self.hud.open_dialogue(dialogue);
+                }
+            }
             ServerMessage::PurchaseCompleted {
                 item,
                 quantity,
@@ -805,6 +874,16 @@ impl<'a> Client<'a> {
                     format!("Gekauft: {quantity}× {name} für {total_price} Gold")
                 };
                 self.hud.notify(msg, NoticeKind::Good, now);
+                if let Some(dialogue) = self.native_dialogue.as_mut() {
+                    for offer in &mut dialogue.shop {
+                        if offer.item == item
+                            && let Some(stock) = offer.stock.as_mut()
+                        {
+                            *stock = stock.saturating_sub(quantity);
+                        }
+                    }
+                    self.refresh_native_dialogue();
+                }
             }
             ServerMessage::PurchaseRejected { reason } => {
                 let reason = crate::lang::translate_server_text(&reason);
@@ -969,7 +1048,7 @@ impl<'a> Client<'a> {
         }
     }
 
-    /// Überwacht alle 2 Sekunden die Zauber-Slots im Spiel und speichert Änderungen pro Charakter.
+    /// Überwacht alle 8 Sekunden die Zauber-Slots im Spiel und speichert Änderungen pro Charakter.
     fn poll_and_save_spell_slots(&mut self, now: Instant) {
         if self.loadout_at.is_some()
             || self.nickname.is_empty()
@@ -980,17 +1059,14 @@ impl<'a> Client<'a> {
         }
         if self
             .last_slots_poll
-            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(8))
         {
             return;
         }
         self.last_slots_poll = Some(now);
-        let Some(mut current) = self.bridge.read_spell_slots() else {
+        let Some(current) = self.bridge.read_spell_slots() else {
             return;
         };
-        if !self.known_game_spells.is_empty() {
-            current.retain(|s| self.known_game_spells.contains(&s.spell));
-        }
         if current.is_empty() || current == self.saved_slots {
             return;
         }
@@ -1018,11 +1094,12 @@ impl<'a> Client<'a> {
         else {
             return cast.target;
         };
+        let allow_player_target = self.pvp || self.duel_active;
         let players = self
             .remotes
             .ids()
             .into_iter()
-            .filter(|_| self.pvp)
+            .filter(|_| allow_player_target)
             .filter_map(|id| Some((CastTarget::Player(id), self.remotes.position(id)?)));
         let entities = self
             .entities
@@ -1075,9 +1152,9 @@ impl<'a> Client<'a> {
                 && self.level >= spell.level_required
             {
                 let mut resolved = self.cast_target(spell, &cast);
-                // Bei NoPvp würde Target::Player vom Server abgelehnt (kein Effekt sichtbar) ->
+                // Bei NoPvp (und ohne aktives Duell) würde Target::Player vom Server abgelehnt ->
                 // stattdessen als visuellen Zielpunkt an die Position des Mitspielers senden.
-                if !self.pvp
+                if !(self.pvp || self.duel_active)
                     && spell.kind == SpellKind::Damage
                     && let CastTarget::Player(pid) = resolved
                     && let Some(pos) = self.remotes.position(pid)
@@ -1151,6 +1228,37 @@ impl<'a> Client<'a> {
             );
             self.net.cast_spell(visual_id, target);
         }
+    }
+
+    /// Pollt periodisch die aktuell getragene Kleidung (inkl. Transmog & Kapuze) im Spiel
+    /// und sendet Änderungen an den Server (v8), damit Mitspieler sie live sehen.
+    fn sync_local_outfit(&mut self, now: Instant) {
+        // Allein auf dem Server reicht nach dem Erst-Auslesen ein 10-s-Takt; mit Mitspielern 4 s.
+        let poll_interval = if self.last_outfit.is_some() && self.remotes.ids().is_empty() {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(4)
+        };
+        if self
+            .last_outfit_poll
+            .is_some_and(|t| now.saturating_duration_since(t) < poll_interval)
+        {
+            return;
+        }
+        self.last_outfit_poll = Some(now);
+        let Some(outfit) = self.bridge.read_local_outfit() else {
+            return;
+        };
+        if self.last_outfit.as_ref() == Some(&outfit) {
+            return;
+        }
+        info!(
+            slots = outfit.pieces.len(),
+            active = outfit.pieces.iter().filter(|p| !p.piece.is_empty()).count(),
+            "lokale Kleidung/Transmog geändert — sende an Server"
+        );
+        self.last_outfit = Some(outfit.clone());
+        self.net.update_outfit(outfit);
     }
 
     /// Hora do dia e clima do servidor (#27).
@@ -1234,6 +1342,8 @@ impl<'a> Client<'a> {
                 self.applied_weather = None;
                 self.applied_frozen = None;
                 self.last_clock_check = None;
+                self.last_outfit = None;
+                self.last_outfit_poll = None;
                 // Voltar ao menu zera o jogo: a barra de feitiços precisa ser montada de novo.
                 self.equipped = 0;
             }
@@ -1299,12 +1409,14 @@ impl<'a> Client<'a> {
         }
         self.sync_loadout(now);
         self.poll_and_save_spell_slots(now);
+        self.sync_local_outfit(now);
         self.report_local_casts(now);
         self.sync_world_time(now);
         self.sync_map_objects();
 
-        // v7: Host-gespiegelter LAN-NPC-Sync (nur auf dem Host aktiv)
-        if self.config.host_npc_sync {
+        // v7: Host-gespiegelter LAN-NPC-Sync — nur scannen, wenn überhaupt ein Mitspieler online
+        // ist (sonst 0 Hintergrund-GObjects-Scans und 0 Game-Thread-Last für den Host!).
+        if self.config.host_npc_sync && !self.remotes.ids().is_empty() {
             let delta = self.bridge.poll_host_npcs();
             if !delta.despawned.is_empty() {
                 self.net.send_host_npcs_despawned(delta.despawned);
@@ -1373,30 +1485,65 @@ impl<'a> Client<'a> {
             }
         }
         self.hud.set_nameplates(plates);
+        let mut partners = Vec::new();
+        for info in self.remotes.infos() {
+            let pid = info.player_id;
+            let remote_pos = remote_states
+                .iter()
+                .find(|(id, _)| *id == pid)
+                .map(|(_, st)| st.position);
+            let (distance_m, relative_bearing_deg, height_diff_m) = match (self.last_local, remote_pos)
+            {
+                (Some(loc), Some(rp)) => (
+                    Some((rp.distance(loc.position) / 100.0).round().max(0.0) as u32),
+                    Some(crate::hud::relative_bearing_deg(
+                        loc.position,
+                        loc.rotation.yaw,
+                        rp,
+                    )),
+                    Some(((rp.z - loc.position.z) / 100.0).round() as i32),
+                ),
+                _ => (None, None, None),
+            };
+            let health = self.player_vitals.get(&pid).map(|v| vitals_fraction(*v));
+            partners.push(PartnerStatus {
+                name: info.nickname.clone(),
+                health,
+                distance_m,
+                relative_bearing_deg,
+                height_diff_m,
+            });
+        }
+        self.hud.set_partners(partners);
     }
 
     /// O que a tecla de interagir faz em `from`: o NPC ou o objeto do mapa mais perto.
     fn interact_hint(&self, from: Vec3) -> Option<InteractHint> {
         let max = self.config.interact_distance;
         let npc = self.entities.nearest_interactive(from, max).map(|e| {
-            let distance = self
-                .entities
-                .get(e.entity)
-                .map_or(max, |r| r.position().distance(from));
+            let pos = self.entities.get(e.entity).map(|r| r.position());
+            let distance = pos.map_or(max, |p| p.distance(from));
+            let world = pos.map(|p| Vec3::new(p.x, p.y, p.z + 45.0));
             (
                 distance,
                 InteractHint {
                     action: InteractAction::Npc(e.entity),
                     text: format!("{} {}", crate::lang::t("Sprechen mit", "Talk to"), e.name),
+                    world,
                 },
             )
         });
         let object = self.map.nearest_interactive(from, max).map(|m| {
-            let travel = self.map.get(m.object).is_some_and(|s| {
+            let entry = self.map.get(m.object);
+            let travel = entry.is_some_and(|s| {
                 matches!(
                     s.info.kind,
                     arcantia_protocol::MapObjectKind::Waypoint { .. }
                 )
+            });
+            let world = entry.map(|s| {
+                let p = s.info.transform.position;
+                Vec3::new(p.x, p.y, p.z + 75.0)
             });
             (
                 m.distance,
@@ -1406,6 +1553,7 @@ impl<'a> Client<'a> {
                         travel,
                     },
                     text: m.text,
+                    world,
                 },
             )
         });
@@ -1436,14 +1584,55 @@ impl<'a> Client<'a> {
         }
     }
 
+    /// Aktualisiert den Text eines noch offenen nativen Händler-Popups (z. B. nach Kauf/Goldänderung).
+    fn refresh_native_dialogue(&mut self) {
+        let Some(dialogue) = &self.native_dialogue else {
+            return;
+        };
+        if dialogue.shop.is_empty() {
+            return;
+        }
+        let body = format_native_dialogue_body(dialogue, self.hud.gold());
+        if !self.bridge.update_native_popup(&body) {
+            self.native_dialogue = None;
+        }
+    }
+
     fn update_hud(&mut self, now: Instant) {
         const VK_F9: crate::hud::keys::Key = crate::hud::keys::Key(0x78);
+        if self.native_dialogue.is_some() && !self.bridge.is_native_popup_open() {
+            self.native_dialogue = None;
+        }
         for event in self.bridge.poll_input() {
             if !self.hud.wants_capture()
                 && matches!(event, crate::hud::InputEvent::KeyDown(k) if k == VK_F9)
             {
                 self.bridge.open_pause_menu();
                 continue;
+            }
+            // Offenes natives Hogwarts-Legacy-Popup (alle NPC-Dialoge & Händler):
+            // 1–9 kauft beim Händler, F4 schließt sauber, Esc/OK schließt direkt im Spiel.
+            if !self.hud.wants_capture()
+                && let crate::hud::InputEvent::KeyDown(key) = event
+                && let Some(dialogue) = &self.native_dialogue
+            {
+                if key == crate::hud::keys::Key::ESCAPE {
+                    self.native_dialogue = None;
+                    continue;
+                }
+                if key == self.hud.bindings().interact {
+                    self.bridge.close_native_popup();
+                    self.native_dialogue = None;
+                    continue;
+                }
+                if !dialogue.shop.is_empty()
+                    && let Some(n) = key.digit()
+                {
+                    if let Some(offer) = dialogue.shop.get(n - 1) {
+                        self.net.buy(dialogue.entity, offer.item.clone(), 1);
+                    }
+                    continue;
+                }
             }
             let cmds = self.hud.on_input(event, now);
             self.on_hud_commands(cmds);
@@ -1453,7 +1642,21 @@ impl<'a> Client<'a> {
             self.capture = capture;
             self.bridge.set_text_capture(capture);
         }
+        let digit_capture = !capture
+            && self
+                .native_dialogue
+                .as_ref()
+                .is_some_and(|d| !d.shop.is_empty());
+        if digit_capture != self.digit_capture {
+            self.digit_capture = digit_capture;
+            self.bridge.set_digit_capture(digit_capture);
+        }
         self.hud.prune(now);
+        // Benachrichtigungen im laufenden Spiel direkt über den echten Hogwarts-Legacy-Ticker
+        // anzeigen statt über eigene 2D-Toast-Kästen.
+        let bridge = &mut *self.bridge;
+        self.hud
+            .forward_notifications(|text| bridge.show_native_notification(text));
         self.hud
             .set_players(self.remotes.infos().map(|p| p.nickname.clone()).collect());
         self.hud
@@ -1486,6 +1689,13 @@ impl<'a> Client<'a> {
         ));
         self.hud
             .set_connection(ConnectionState::Disconnected(reason_tr.clone()));
+        if self.native_dialogue.take().is_some() {
+            self.bridge.close_native_popup();
+        }
+        if self.digit_capture {
+            self.digit_capture = false;
+            self.bridge.set_digit_capture(false);
+        }
         if self.capture {
             self.capture = false;
             self.bridge.set_text_capture(false);
@@ -1601,11 +1811,104 @@ pub fn sync_loop(
     }
 }
 
+/// Formatiert den Inhalt eines NPC-Dialogs (mit oder ohne Laden) einheitlich für das native
+/// Hogwarts-Legacy-Popup (`UIManager.ShowOkPopup`).
+fn format_native_dialogue_body(dialogue: &arcantia_protocol::Dialogue, gold: u64) -> String {
+    let mut parts = Vec::new();
+    let speech = dialogue.lines.join("\n\n");
+    if !speech.is_empty() {
+        parts.push(speech);
+    }
+    let offers: Vec<_> = dialogue.shop.iter().take(9).collect();
+    if !offers.is_empty() {
+        let mut block = String::new();
+        if crate::lang::is_en() {
+            block.push_str(&format!("— Offers  (Your Gold: {gold}) —"));
+        } else {
+            block.push_str(&format!("— Angebote  (Dein Gold: {gold}) —"));
+        }
+        for (i, offer) in offers.iter().enumerate() {
+            let num = i + 1;
+            block.push_str(&format!("\n[{num}]  {}  ·  {} Gold", offer.name, offer.price));
+            if let Some(stock) = offer.stock {
+                if crate::lang::is_en() {
+                    block.push_str(&format!("  (Stock: {stock})"));
+                } else {
+                    block.push_str(&format!("  (Vorrat: {stock})"));
+                }
+            }
+        }
+        let hint = if offers.len() == 1 {
+            if crate::lang::is_en() {
+                "Press 1 to buy  ·  OK / Esc to close".to_owned()
+            } else {
+                "Taste 1 zum Kaufen  ·  OK / Esc zum Schließen".to_owned()
+            }
+        } else if crate::lang::is_en() {
+            format!("Press 1–{} to buy  ·  OK / Esc to close", offers.len())
+        } else {
+            format!("Taste 1–{} zum Kaufen  ·  OK / Esc zum Schließen", offers.len())
+        };
+        block.push_str("\n\n");
+        block.push_str(&hint);
+        parts.push(block);
+    }
+    parts.join("\n\n")
+}
+
 /// Vida de 0 a 1 (barras do HUD).
 fn vitals_fraction(v: Vitals) -> f32 {
     if v.is_dead() || v.max_health <= 0.0 {
         0.0
     } else {
         (v.health / v.max_health).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod native_dialogue_tests {
+    use super::*;
+    use arcantia_protocol::{Dialogue, ShopOffer};
+
+    #[test]
+    fn formats_plain_dialogue_without_shop_section() {
+        let d = Dialogue {
+            entity: 1,
+            name: "Brückenwächter".into(),
+            lines: vec!["Hallo Reisender.".into(), "Bleib wachsam.".into()],
+            shop: Vec::new(),
+        };
+        let body = format_native_dialogue_body(&d, 500);
+        assert_eq!(body, "Hallo Reisender.\n\nBleib wachsam.");
+    }
+
+    #[test]
+    fn formats_merchant_dialogue_with_offers_stock_and_gold() {
+        let d = Dialogue {
+            entity: 2,
+            name: "Meister-Alchemistin Ilda".into(),
+            lines: vec!["Willkommen!".into()],
+            shop: vec![
+                ShopOffer {
+                    item: "pocao_wiggenweld".into(),
+                    name: "Wiggenweld-Trank".into(),
+                    price: 120,
+                    stock: None,
+                },
+                ShopOffer {
+                    item: "pocao_edurus".into(),
+                    name: "Edurus-Trank".into(),
+                    price: 200,
+                    stock: Some(10),
+                },
+            ],
+        };
+        let body = format_native_dialogue_body(&d, 500);
+        assert!(body.contains("Willkommen!"), "{body}");
+        assert!(body.contains("500"), "{body}");
+        assert!(body.contains("[1]  Wiggenweld-Trank  ·  120 Gold"), "{body}");
+        assert!(body.contains("[2]  Edurus-Trank  ·  200 Gold"), "{body}");
+        assert!(body.contains("10"), "{body}");
+        assert!(body.contains("1–2"), "{body}");
     }
 }

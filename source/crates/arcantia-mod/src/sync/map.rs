@@ -1015,11 +1015,11 @@ mod tests {
         far_door.transform.position = Vec3::new(300.0, 0.0, 0.0);
         map.spawned(vec![chest, far_door, prop(3, "BP_Crate_C")]);
         let near = map.nearest_interactive(Vec3::ZERO, 400.0).unwrap();
-        assert_eq!((near.object, near.text.as_str()), (1, "Abrir baú"));
+        assert_eq!((near.object, near.text.as_str()), (1, "Truhe öffnen"));
         map.changed(1, MapObjectState::Chest { opened: true });
         let next = map.nearest_interactive(Vec3::ZERO, 400.0).unwrap();
         assert_eq!(next.object, 2, "baú saqueado não oferece interação");
-        assert_eq!(next.text, "Abrir porta: Torre");
+        assert_eq!(next.text, "Tür öffnen: Torre");
         assert!(map.nearest_interactive(Vec3::ZERO, 50.0).is_none());
     }
 

@@ -40,9 +40,9 @@ pub fn load(dir: &Path, server_name: &str, nickname: &str) -> Vec<SpellSlot> {
     }
     let key = profile_key(server_name, nickname);
     let mut slots = read_all(dir).remove(&key).unwrap_or_default();
-    slots.retain(|s| s.group < 4 && s.slot < 4 && !s.spell.trim().is_empty());
+    slots.retain(|s| s.group < 8 && s.slot < 4 && s.action < 4 && !s.spell.trim().is_empty());
     slots.sort();
-    slots.dedup_by(|a, b| a.group == b.group && a.slot == b.slot);
+    slots.dedup_by(|a, b| a.group == b.group && a.slot == b.slot && a.action == b.action);
     slots
 }
 
@@ -54,14 +54,14 @@ pub fn save(dir: &Path, server_name: &str, nickname: &str, slots: &[SpellSlot]) 
     let key = profile_key(server_name, nickname);
     let mut clean: Vec<SpellSlot> = slots
         .iter()
-        .filter(|s| s.group < 4 && s.slot < 4 && !s.spell.trim().is_empty())
+        .filter(|s| s.group < 8 && s.slot < 4 && s.action < 4 && !s.spell.trim().is_empty())
         .cloned()
         .collect();
     if clean.is_empty() {
         return;
     }
     clean.sort();
-    clean.dedup_by(|a, b| a.group == b.group && a.slot == b.slot);
+    clean.dedup_by(|a, b| a.group == b.group && a.slot == b.slot && a.action == b.action);
     all.insert(key, clean);
 
     let path = file_path(dir);
@@ -99,22 +99,26 @@ mod tests {
             SpellSlot {
                 group: 0,
                 slot: 0,
+                action: 0,
                 spell: "Confringo".into(),
             },
             SpellSlot {
                 group: 0,
                 slot: 2,
+                action: 0,
                 spell: "Lumos".into(),
             },
             SpellSlot {
                 group: 1,
                 slot: 1,
+                action: 2,
                 spell: "Accio".into(),
             },
         ];
         let bob = vec![SpellSlot {
             group: 0,
             slot: 0,
+            action: 0,
             spell: "Incendio".into(),
         }];
 

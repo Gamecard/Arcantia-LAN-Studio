@@ -253,6 +253,12 @@ pub struct UeBridge {
     time_frozen: Option<bool>,
     /// As funções do jogo já foram localizadas.
     caches_ready: bool,
+    /// Geschätzte Geschwindigkeit auf Besen / Reittier (`AFlyingBroom` hat keinen `CharacterMovementComponent`).
+    mount_velocity: crate::sync::anim::VelocityEstimator,
+    /// Aktuell geöffnetes natives Hogwarts-Legacy-Dialog-Popup (`UIManager.ShowOkPopup`).
+    native_popup: Option<calls::NativePopupHandle>,
+    /// Zeitpunkt der letzten Statusprüfung von `native_popup`.
+    last_popup_check: Option<Instant>,
 }
 
 impl std::fmt::Debug for UeBridge {
@@ -306,6 +312,9 @@ impl UeBridge {
             time_frozen: None,
             config,
             caches_ready: false,
+            mount_velocity: crate::sync::anim::VelocityEstimator::default(),
+            native_popup: None,
+            last_popup_check: None,
         }
     }
 
@@ -374,7 +383,13 @@ impl UeBridge {
         hooks::run_on_game_thread(move || {
             // Quem pediu já desistiu: rodar agora agiria sobre um estado que mudou.
             if !flag.load(Ordering::Acquire) {
-                let _ = tx.send(f(&engine));
+                let started = Instant::now();
+                let res = f(&engine);
+                let ms = started.elapsed().as_secs_f32() * 1000.0;
+                if ms >= 4.0 {
+                    warn!(what, ms = format_args!("{ms:.2}"), "langsamer Game-Thread-Aufruf");
+                }
+                let _ = tx.send(res);
             }
         });
         rx.recv_timeout(GAME_THREAD_TIMEOUT).map_err(|_| {
@@ -534,6 +549,11 @@ impl UeBridge {
             // Personagem novo = mapa novo: a fase precisa ser conferida de novo.
             self.phase = WorldPhase::NotReady;
             self.last_probe = None;
+            self.native_popup = None;
+            self.last_popup_check = None;
+            if self.installs.input {
+                input::set_digit_capture(false);
+            }
         }
         pawn
     }
@@ -814,7 +834,11 @@ impl GameBridge for UeBridge {
         } else {
             None
         };
-        let look = character.look.clone().map(|look| LookSpec { gender, look });
+        let look = character.look.clone().map(|look| LookSpec {
+            gender,
+            look,
+            outfit: None,
+        });
         let spawn = character.spawn;
         let ui_manager = self.engine.first_instance(phoenix::ui_manager::FULL_NAME);
         let name = character.name.clone();
@@ -863,23 +887,65 @@ impl GameBridge for UeBridge {
     }
 
     fn local_state(&mut self) -> Option<PlayerState> {
+        use arcantia_protocol::state_flags;
+
         // No mapa de abertura também existe um personagem; a posição dele não é do mundo.
         if self.phase != WorldPhase::InWorld {
             return None;
         }
         let actor = self.find_local_player()?;
+        let pawn = self.controlled_pawn().filter(|p| self.engine.is_live(*p));
+
+        // Wenn der Spieler auf einem Besen (`AFlyingBroom`) oder Reittier sitzt, steuert der
+        // PlayerController das Reittier/den Besen, während `ABiped_Player` nur angehängt ist
+        // (dessen `RelativeLocation` wäre sonst nur das lokale Offset zum Besen!).
+        if let Some(mount) = pawn.filter(|p| *p != actor) {
+            let position = actor_position(mount).or_else(|| actor_position(actor))?;
+            let root: usize = read_checked(mount + engine::actor::offsets::ROOT_COMPONENT)?;
+            let rotation: FRotator =
+                read_checked(root + engine::scene_component::offsets::RELATIVE_ROTATION)?;
+            let velocity = self.mount_velocity.update(Instant::now(), position);
+            let is_broom = calls::is_flying_broom(&self.engine, mount);
+            let (movement, flags) = if is_broom {
+                (
+                    arcantia_protocol::MovementMode::Fly,
+                    state_flags::FLYING | state_flags::ON_MOUNT,
+                )
+            } else {
+                (
+                    arcantia_protocol::MovementMode::Mounted,
+                    state_flags::ON_MOUNT,
+                )
+            };
+            return Some(PlayerState {
+                seq: 0,
+                position,
+                rotation: rot3(rotation),
+                velocity,
+                movement,
+                flags,
+            });
+        }
+
         let position = actor_position(actor)?;
         let root: usize = read_checked(actor + engine::actor::offsets::ROOT_COMPONENT)?;
         let rotation: FRotator =
             read_checked(root + engine::scene_component::offsets::RELATIVE_ROTATION)?;
         let (mode, velocity) = self.local_movement(actor);
+        let movement = classify_movement_with(EMovementMode(mode), velocity, &self.thresholds);
+        let mut flags = 0u16;
+        if movement == arcantia_protocol::MovementMode::Fly {
+            flags |= state_flags::FLYING;
+        } else if movement == arcantia_protocol::MovementMode::Swim {
+            flags |= state_flags::SWIMMING;
+        }
         Some(PlayerState {
             seq: 0,
             position,
             rotation: rot3(rotation),
             velocity,
-            movement: classify_movement_with(EMovementMode(mode), velocity, &self.thresholds),
-            flags: 0,
+            movement,
+            flags,
         })
     }
 
@@ -897,6 +963,30 @@ impl GameBridge for UeBridge {
 
     fn on_player_left(&mut self, player_id: PlayerId) {
         self.puppets.player_left(player_id);
+    }
+
+    fn read_local_outfit(&mut self) -> Option<arcantia_protocol::CharacterOutfit> {
+        if self.phase != WorldPhase::InWorld || calls::in_fast_travel_window() {
+            return None;
+        }
+        let actor = self.find_local_player()?;
+        match self.on_game_thread("read_outfit", move |engine| {
+            calls::read_outfit_now(engine, actor)
+        }) {
+            Ok(outfit) => outfit,
+            Err(e) => {
+                debug!("read_local_outfit fehlgeschlagen: {e:#}");
+                None
+            }
+        }
+    }
+
+    fn on_player_outfit(
+        &mut self,
+        player_id: PlayerId,
+        outfit: &arcantia_protocol::CharacterOutfit,
+    ) {
+        self.puppets.player_outfit(player_id, outfit.clone());
     }
 
     fn apply_remote(&mut self, player_id: PlayerId, state: &PlayerState) {
@@ -1033,6 +1123,9 @@ impl GameBridge for UeBridge {
     }
 
     fn apply_loadout(&mut self, loadout: &Loadout) -> Result<()> {
+        if calls::in_fast_travel_window() {
+            bail!("FastTravel aktiv — Zauber-Loadout zurückgestellt");
+        }
         let player = self
             .find_local_player()
             .context("personagem local não está no mundo")?;
@@ -1048,6 +1141,9 @@ impl GameBridge for UeBridge {
     }
 
     fn read_spell_slots(&mut self) -> Option<Vec<SpellSlot>> {
+        if calls::in_fast_travel_window() {
+            return None;
+        }
         self.find_local_player()?;
         match self.on_game_thread("read_spell_slots", calls::read_spell_slots_now) {
             Ok(slots) => Some(slots),
@@ -1059,6 +1155,9 @@ impl GameBridge for UeBridge {
     }
 
     fn open_pause_menu(&mut self) {
+        let Some(player) = self.local_player.filter(|ptr| self.engine.is_live(*ptr)) else {
+            return;
+        };
         let Some(ui_manager) = self
             .engine
             .first_instance(phoenix::ui_manager::FULL_NAME)
@@ -1067,9 +1166,137 @@ impl GameBridge for UeBridge {
             return;
         };
         if let Err(e) = self.on_game_thread("open_pause_menu", move |engine| {
-            calls::open_pause_menu_now(engine, ui_manager)
+            calls::open_pause_menu_now(engine, player, ui_manager)
         }) {
             warn!("open_pause_menu fehlgeschlagen: {e:#}");
+        }
+    }
+
+    fn show_native_notification(&mut self, text: &str) -> bool {
+        if self.phase != WorldPhase::InWorld
+            || !hooks::is_installed()
+            || calls::in_fast_travel_window()
+            || text.trim().is_empty()
+        {
+            return false;
+        }
+        // Vorab (gecacht, ohne Game-Thread-Wait) prüfen, ob die Native-Funktion existiert.
+        if self.engine.frame(&calls::UI_ADD_TICKER).is_err() {
+            return false;
+        }
+        let engine = Arc::clone(&self.engine);
+        let msg = text.to_owned();
+        hooks::run_on_game_thread(move || {
+            if let Err(e) = calls::show_native_ticker_now(&engine, &msg) {
+                debug!("AddTextTickerNotification fehlgeschlagen: {e:#}");
+            }
+        });
+        true
+    }
+
+    fn show_native_popup(&mut self, title: &str, body: &str) -> bool {
+        if self.phase != WorldPhase::InWorld
+            || !hooks::is_installed()
+            || calls::in_fast_travel_window()
+        {
+            return false;
+        }
+        let title = title.to_owned();
+        let body = body.to_owned();
+        match self.on_game_thread("native_popup", move |engine| {
+            calls::show_native_popup_now(engine, &title, &body)
+        }) {
+            Ok(Some(handle)) => {
+                self.native_popup = Some(handle);
+                self.last_popup_check = Some(Instant::now());
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                debug!("ShowOkPopup fehlgeschlagen (Fallback auf Overlay): {e:#}");
+                false
+            }
+        }
+    }
+
+    fn is_native_popup_open(&mut self) -> bool {
+        let Some(handle) = self.native_popup else {
+            return false;
+        };
+        if self.phase != WorldPhase::InWorld || !hooks::is_installed() {
+            self.native_popup = None;
+            self.last_popup_check = None;
+            return false;
+        }
+        // Drosseln (max. alle 80 ms), damit im Normalbetrieb kein unnötiger Game-Thread-Wait entsteht.
+        let now = Instant::now();
+        if self
+            .last_popup_check
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(80))
+        {
+            return true;
+        }
+        self.last_popup_check = Some(now);
+        let open = self
+            .on_game_thread("native_popup_open", move |engine| {
+                Ok(calls::is_native_popup_open_now(engine, handle))
+            })
+            .unwrap_or(false);
+        if !open {
+            self.native_popup = None;
+            self.last_popup_check = None;
+        }
+        open
+    }
+
+    fn update_native_popup(&mut self, body: &str) -> bool {
+        let Some(handle) = self.native_popup else {
+            return false;
+        };
+        if self.phase != WorldPhase::InWorld || !hooks::is_installed() {
+            self.native_popup = None;
+            self.last_popup_check = None;
+            return false;
+        }
+        let body = body.to_owned();
+        match self.on_game_thread("native_popup_update", move |engine| {
+            calls::update_native_popup_body_now(engine, handle, &body)
+        }) {
+            Ok(true) => {
+                self.last_popup_check = Some(Instant::now());
+                true
+            }
+            Ok(false) => {
+                self.native_popup = None;
+                self.last_popup_check = None;
+                false
+            }
+            Err(e) => {
+                debug!("SetPopupDescription fehlgeschlagen: {e:#}");
+                false
+            }
+        }
+    }
+
+    fn close_native_popup(&mut self) {
+        let Some(handle) = self.native_popup.take() else {
+            return;
+        };
+        self.last_popup_check = None;
+        if self.phase != WorldPhase::InWorld || !hooks::is_installed() {
+            return;
+        }
+        let engine = Arc::clone(&self.engine);
+        hooks::run_on_game_thread(move || {
+            if let Err(e) = calls::close_native_popup_now(&engine, handle) {
+                debug!("ClosePopup fehlgeschlagen: {e:#}");
+            }
+        });
+    }
+
+    fn set_digit_capture(&mut self, capture: bool) {
+        if self.installs.input {
+            input::set_digit_capture(capture);
         }
     }
 

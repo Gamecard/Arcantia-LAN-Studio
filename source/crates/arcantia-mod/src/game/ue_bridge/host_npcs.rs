@@ -26,12 +26,15 @@ use crate::ue::{Engine, ObjectPtr, RF_ARCHETYPE_OBJECT};
 
 /// Suchradius um den Host in cm (50 m).
 const MIRROR_RADIUS: f32 = 5_000.0;
-/// Intervall für die Hintergrund-Suche im GObjects.
-const SCAN_INTERVAL: Duration = Duration::from_millis(600);
+/// Hysterese-Radius (58 m): bereits getrackte NPCs werden erst jenseits davon abgemeldet
+/// (verhindert ständiges Spawn/Despawn-Flackern am 50-m-Rand).
+const MIRROR_KEEP_RADIUS: f32 = 5_800.0;
+/// Intervall für die Hintergrund-Suche im GObjects (2,5 s verhindert CPU-/Cache-Mikroruckler).
+const SCAN_INTERVAL: Duration = Duration::from_millis(2500);
 /// Intervall für Positions-/Bewegungs-Updates (~10 Hz).
 const STATE_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximal so viele neue NPCs pro Tick auf der Game-Thread nach ihrer CharacterID fragen.
-const RESOLVE_PER_TICK: usize = 4;
+const RESOLVE_PER_TICK: usize = 2;
 
 #[derive(Debug, Clone)]
 struct Candidate {
@@ -59,7 +62,10 @@ pub(super) struct HostNpcMirror {
     next_seq: u32,
     last_scan: Option<Instant>,
     last_state: Option<Instant>,
-    scan_rx: Option<mpsc::Receiver<Vec<Candidate>>>,
+    /// Ein einziger persistenter Worker-Thread (vermeidet wiederholte OS-Thread-Spawns).
+    worker_tx: Option<mpsc::SyncSender<Vec3>>,
+    worker_rx: Option<mpsc::Receiver<Vec<Candidate>>>,
+    scan_in_flight: bool,
     /// Bekannte, bereits an den Server gemeldete Host-NPCs (Actor-Pointer → TrackedNpc).
     tracked: HashMap<ObjectPtr, TrackedNpc>,
     /// Warteschlange für neu entdeckte NPCs, deren CharacterID noch auf der Game-Thread gelesen wird.
@@ -74,7 +80,9 @@ impl HostNpcMirror {
             next_seq: 1,
             last_scan: None,
             last_state: None,
-            scan_rx: None,
+            worker_tx: None,
+            worker_rx: None,
+            scan_in_flight: false,
             tracked: HashMap::new(),
             pending: Vec::new(),
         }
@@ -87,10 +95,33 @@ impl HostNpcMirror {
     /// Alle gespiegelten NPCs zurücksetzen (z. B. Map-Wechsel oder Session-Ende).
     /// Gibt die IDs zurück, die beim Server abgemeldet werden müssen.
     pub fn reset(&mut self) -> Vec<EntityId> {
-        self.scan_rx = None;
         self.pending.clear();
         self.last_scan = None;
         self.tracked.drain().map(|(_, t)| t.id).collect()
+    }
+
+    fn ensure_worker(&mut self) {
+        if self.worker_tx.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = mpsc::sync_channel::<Vec3>(1);
+        let (res_tx, res_rx) = mpsc::sync_channel::<Vec<Candidate>>(1);
+        let engine = Arc::clone(&self.engine);
+        if std::thread::Builder::new()
+            .name("arcantia-host-npcs".into())
+            .spawn(move || {
+                while let Ok(origin) = req_rx.recv() {
+                    let found = scan_nearby_characters(&engine, origin);
+                    if res_tx.send(found).is_err() {
+                        break;
+                    }
+                }
+            })
+            .is_ok()
+        {
+            self.worker_tx = Some(req_tx);
+            self.worker_rx = Some(res_rx);
+        }
     }
 
     /// Ein Tick der Host-NPC-Spiegelung.
@@ -111,36 +142,35 @@ impl HostNpcMirror {
         let now = Instant::now();
 
         // 1. Ergebnis einer abgeschlossenen Hintergrund-Suche verarbeiten
-        if let Some(rx) = &self.scan_rx {
+        if self.scan_in_flight
+            && let Some(rx) = &self.worker_rx
+        {
             match rx.try_recv() {
                 Ok(found) => {
-                    self.scan_rx = None;
-                    self.reconcile(found, &protect, &mut delta);
+                    self.scan_in_flight = false;
+                    self.reconcile(origin, found, &protect, &mut delta);
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.scan_rx = None;
+                    self.scan_in_flight = false;
+                    self.worker_tx = None;
+                    self.worker_rx = None;
                 }
             }
         }
 
-        // 2. Neue Hintergrund-Suche starten, falls fällig
-        if self.scan_rx.is_none()
+        // 2. Neue Hintergrund-Suche an den persistenten Worker schicken, falls fällig
+        if !self.scan_in_flight
             && self
                 .last_scan
                 .is_none_or(|t| now.saturating_duration_since(t) >= SCAN_INTERVAL)
         {
             self.last_scan = Some(now);
-            let engine = Arc::clone(&self.engine);
-            let (tx, rx) = mpsc::sync_channel(1);
-            if std::thread::Builder::new()
-                .name("arcantia-host-npcs".into())
-                .spawn(move || {
-                    let _ = tx.send(scan_nearby_characters(&engine, origin));
-                })
-                .is_ok()
+            self.ensure_worker();
+            if let Some(tx) = &self.worker_tx
+                && tx.try_send(origin).is_ok()
             {
-                self.scan_rx = Some(rx);
+                self.scan_in_flight = true;
             }
         }
 
@@ -256,6 +286,7 @@ impl HostNpcMirror {
 
     fn reconcile(
         &mut self,
+        origin: Vec3,
         found: Vec<Candidate>,
         protect: &impl Fn(ObjectPtr) -> bool,
         delta: &mut HostNpcDelta,
@@ -267,10 +298,16 @@ impl HostNpcMirror {
             .collect();
         let wanted: HashSet<ObjectPtr> = filtered.iter().map(|c| c.actor).collect();
 
-        // Verschwundene oder aus den Top-32 gefallene NPCs abmelden
+        // Verschwundene oder jenseits des Hysterese-Radius liegende NPCs abmelden
         let mut remove = Vec::new();
         for (&actor, t) in &self.tracked {
-            if !wanted.contains(&actor) || calls::object_name(actor) != Some(t.name) {
+            if wanted.contains(&actor) {
+                continue;
+            }
+            let still_near = self.engine.is_live(actor)
+                && calls::object_name(actor) == Some(t.name)
+                && actor_pose(actor).is_some_and(|(p, _)| p.distance(origin) <= MIRROR_KEEP_RADIUS);
+            if !still_near {
                 remove.push(actor);
             }
         }
@@ -300,17 +337,19 @@ pub(super) fn resolve_character_ids_now(
     let Some(ccc_class) = engine.find_class(ccc::FULL_NAME) else {
         return actors.iter().map(|&a| (a, None)).collect();
     };
+    let (Ok(mut get_comp), Ok(mut get_id)) = (
+        engine.frame(&engine::actor::functions::GET_COMPONENT_BY_CLASS),
+        engine.frame(&ccc::functions::GET_CHARACTER_ID),
+    ) else {
+        return actors.iter().map(|&a| (a, None)).collect();
+    };
     let mut out = Vec::with_capacity(actors.len());
     for &actor in actors {
         if !engine.is_live(actor) {
             out.push((actor, None));
             continue;
         }
-        let Ok(mut get_comp) = engine.frame(&engine::actor::functions::GET_COMPONENT_BY_CLASS)
-        else {
-            out.push((actor, None));
-            continue;
-        };
+        get_comp.reset();
         if get_comp.set("ComponentClass", ccc_class).is_err() {
             out.push((actor, None));
             continue;
@@ -322,10 +361,7 @@ pub(super) fn resolve_character_ids_now(
             out.push((actor, None));
             continue;
         }
-        let Ok(mut get_id) = engine.frame(&ccc::functions::GET_CHARACTER_ID) else {
-            out.push((actor, None));
-            continue;
-        };
+        get_id.reset();
         // SAFETY: Game-Thread, CustomizableCharacterComponent geprüft live.
         unsafe { engine.invoke(comp, &mut get_id) };
         let resolved = get_id
