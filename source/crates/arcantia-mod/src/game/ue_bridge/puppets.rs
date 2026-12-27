@@ -27,14 +27,14 @@ use super::spells::{VfxKind, VfxRef};
 use crate::game::game_gender;
 use crate::sync::anim::{
     Clip, NominalSpeeds, PuppetMotion, VelocityEstimator, entity_motion, movement_mode,
-    player_motion,
+    player_motion, yaw_towards,
 };
 use crate::sync::clips;
 use crate::sync::puppets::{PuppetRegistry, SpawnBudget};
 use crate::ue::{Engine, ObjectPtr, hooks};
 
-/// Tempo máximo do lote na game thread.
-const GAME_THREAD_BUDGET: Duration = Duration::from_micros(1000);
+/// Tempo máximo do lote na game thread (nur für Hintergrund-Monster; Spieler & Zauber haben Vorrang).
+const GAME_THREAD_BUDGET: Duration = Duration::from_micros(2500);
 /// Lotes ainda não executados a partir dos quais paramos de mandar movimentos.
 const MAX_IN_FLIGHT: usize = 2;
 /// Quanto esperar antes de procurar de novo uma classe que não estava carregada.
@@ -43,8 +43,12 @@ const CLASS_RETRY: Duration = Duration::from_secs(30);
 const REFRESH: Duration = Duration::from_secs(1);
 /// Quanto o corpo de quem caiu fica no chão (o jogo só retira o das criaturas).
 const BODY_TIME: Duration = Duration::from_secs(8);
-/// Duração do golpe na tela (passend zur ~500 ms Cast-Animation — kein Festfrieren danach).
-const ATTACK_TIME: Duration = Duration::from_millis(550);
+/// Dauer der Vollkörper-Zauber-Animation (`Hu_Cmbt_Atk_Cast_Fwd_Lht_01_anm`), damit der ganze
+/// Zauberstab-Schwung deutlich sichtbar ausgespielt wird, ohne danach festzufrieren.
+const ATTACK_TIME: Duration = Duration::from_millis(780);
+/// Maximale Lebensdauer gespawnter Muzzle-/Impact-/Shield-Effekte, damit Endlos-Loops (z. B.
+/// `ProtegoLoopFX2` oder `Lumos`) sauber ausblenden und niemals dauerhaft in der Welt stehenbleiben.
+const TEMP_FX_LIFETIME: Duration = Duration::from_millis(1600);
 /// Esperas entre as buscas das animações de uma espécie: o jogo as carrega aos poucos.
 const CLIP_SCANS: [Duration; 3] = [
     Duration::from_secs(2),
@@ -110,6 +114,7 @@ pub(super) struct FxOp {
     pub projectile: Option<VfxRef>,
     pub impact: Vec<VfxRef>,
     pub sfx: Vec<VfxRef>,
+    pub impact_sfx: Vec<VfxRef>,
     pub start: Vec3,
     pub end: Option<Vec3>,
     pub pitch: f32,
@@ -126,7 +131,24 @@ struct ActiveProjectile {
     started: Instant,
     duration: Duration,
     impact: Vec<VfxRef>,
+    impact_sfx: Vec<VfxRef>,
+    caster: ObjectPtr,
     yaw: f32,
+}
+
+/// Gespawnte temporäre VFX-Komponente (wird nach `TEMP_FX_LIFETIME` deaktiviert, falls sie ein Loop ist).
+#[derive(Debug, Clone, Copy)]
+struct TimedFx {
+    comp: ObjectPtr,
+    name: (u32, u32),
+    until: Instant,
+}
+
+/// Laufendes Zauber-/Angriffs-Animationsfenster inkl. fixierter Blickrichtung zum Zauber-Ziel.
+#[derive(Debug, Clone, Copy)]
+struct AttackWindow {
+    until: Instant,
+    yaw: Option<f32>,
 }
 
 /// Classe do boneco: já carregada (mit FName-Identität gegen GC-Recycling), ou um caminho (`/Game/...`).
@@ -200,16 +222,25 @@ enum Op {
     LoadHumanIdle {
         paths: Vec<String>,
     },
+    LoadHumanCast {
+        paths: Vec<String>,
+    },
     Fx(FxOp),
     MoveFx {
         comp: ObjectPtr,
         name: (u32, u32),
         location: Vec3,
     },
+    StopFx {
+        comp: ObjectPtr,
+        name: (u32, u32),
+    },
     FinishFx {
         fx_id: u64,
+        caster: ObjectPtr,
         comp: Option<(ObjectPtr, (u32, u32))>,
         impact: Vec<VfxRef>,
+        impact_sfx: Vec<VfxRef>,
         location: Vec3,
         yaw: f32,
     },
@@ -220,12 +251,16 @@ impl Op {
     fn priority(&self) -> u8 {
         match self {
             Op::Destroy { .. } | Op::Kill { .. } => 0,
-            Op::Look { .. } | Op::Outfit { .. } | Op::Health { .. } | Op::LoadHumanIdle { .. } => 1,
+            Op::Look { .. }
+            | Op::Outfit { .. }
+            | Op::Health { .. }
+            | Op::LoadHumanIdle { .. }
+            | Op::LoadHumanCast { .. } => 1,
             Op::Spawn { .. }
             | Op::SpawnBroom { .. }
             | Op::SpawnWand { .. }
             | Op::UpdateWand { .. } => 2,
-            Op::Fx(_) | Op::MoveFx { .. } | Op::FinishFx { .. } => 3,
+            Op::Fx(_) | Op::MoveFx { .. } | Op::StopFx { .. } | Op::FinishFx { .. } => 3,
             Op::Move { .. } => 4,
         }
     }
@@ -264,9 +299,18 @@ enum Feedback {
     HumanIdleLoaded {
         ptr: ObjectPtr,
     },
+    /// Vollkörper-Zauber-Animation (`Hu_Cmbt_Atk_Cast_Fwd_Lht_01_anm`) auf der Game-Thread geladen.
+    HumanCastLoaded {
+        ptr: ObjectPtr,
+    },
     /// Fliegendes Projektil-Niagara-Component wurde gespawnt.
     ProjectileSpawned {
         id: u64,
+        comp: ObjectPtr,
+        name: (u32, u32),
+    },
+    /// Temporäre Muzzle-/Impact-/Shield-VFX-Komponente wurde gespawnt (für Auto-Deactivate nach `TEMP_FX_LIFETIME`).
+    TempFxSpawned {
         comp: ObjectPtr,
         name: (u32, u32),
     },
@@ -349,13 +393,17 @@ pub(super) struct Puppets {
     human_clips_retry: Option<Instant>,
     /// Wurde das Nachladen einer entspannten Steh-Animation bereits angefordert?
     idle_load_requested: bool,
+    /// Wurde das Nachladen der primären Vollkörper-Zauber-Animation bereits angefordert?
+    cast_load_requested: bool,
     clip_scans: HashMap<String, ClipScan>,
-    /// Golpes em andamento: até quando.
-    attacks: HashMap<PuppetKey, Instant>,
+    /// Golpes em andamento: bis wann + optionale Blickrichtung zum Zauber-Ziel.
+    attacks: HashMap<PuppetKey, AttackWindow>,
     /// Cast-Animation muss beim nächsten Tick sicher ab Frame 0 neu starten (auch bei Combos).
     restart_anim: HashSet<PuppetKey>,
     /// Laufende fliegende Zauber-Projektile (werden pro Tick Richtung Ziel bewegt).
     projectiles: Vec<ActiveProjectile>,
+    /// Temporäre Muzzle-/Impact-/Shield-VFX, die nach `TEMP_FX_LIFETIME` deaktiviert werden.
+    timed_fx: Vec<TimedFx>,
     next_fx_id: u64,
     bodies: Vec<Body>,
     puppet_class: String,
@@ -401,10 +449,12 @@ impl Puppets {
             human_clips: false,
             human_clips_retry: None,
             idle_load_requested: false,
+            cast_load_requested: false,
             clip_scans: HashMap::new(),
             attacks: HashMap::new(),
             restart_anim: HashSet::new(),
             projectiles: Vec::new(),
+            timed_fx: Vec::new(),
             next_fx_id: 1,
             bodies: Vec::new(),
             puppet_class,
@@ -592,19 +642,65 @@ impl Puppets {
     /// O boneco atacou ou lançou um feitiço: startet die Cast-Animation sofort im selben Tick
     /// (auch wenn der Mitspieler komplett still steht und kein neues Bewegungs-Paket eintrifft).
     pub fn attack(&mut self, key: PuppetKey, now: Instant) {
+        if self.registry.get(key).is_none() {
+            return;
+        }
+        let prev_yaw = self.attacks.get(&key).and_then(|a| a.yaw);
+        self.attacks.insert(
+            key,
+            AttackWindow {
+                until: now + ATTACK_TIME,
+                yaw: prev_yaw,
+            },
+        );
+        self.restart_anim.insert(key);
+        self.sent.remove(&key);
+        self.emit_attack_move_now(key, now);
+    }
+
+    /// Dreht das zaubernde Puppet sofort zum Zauber-Zielpunkt und hält diese Blickrichtung während
+    /// der Cast-Animation aufrecht, damit Stab, Animation und Projektil exakt übereinstimmen.
+    pub fn face_towards(&mut self, key: PuppetKey, target: Option<Vec3>, now: Instant) {
+        let Some(mut pose) = self.poses.get(&key).copied() else {
+            return;
+        };
+        let Some(target_pos) = target else {
+            return;
+        };
+        let aimed_yaw = yaw_towards(pose.position, target_pos, pose.yaw);
+        pose.yaw = aimed_yaw;
+        self.poses.insert(key, pose);
+        if let Some(win) = self.attacks.get_mut(&key) {
+            win.yaw = Some(aimed_yaw);
+        } else {
+            self.attacks.insert(
+                key,
+                AttackWindow {
+                    until: now + ATTACK_TIME,
+                    yaw: Some(aimed_yaw),
+                },
+            );
+        }
+        self.restart_anim.insert(key);
+        self.sent.remove(&key);
+        self.emit_attack_move_now(key, now);
+    }
+
+    fn emit_attack_move_now(&mut self, key: PuppetKey, now: Instant) {
         let Some(slot) = self.registry.get(key) else {
             return;
         };
         let desired = slot.desired.clone();
         let actor = slot.actor.map(|a| a as ObjectPtr);
-        self.attacks.insert(key, now + ATTACK_TIME);
-        self.sent.remove(&key);
-
         if let (Some(actor), Some(mut pose)) = (actor, self.poses.get(&key).copied())
             && !self.defeated.contains(&key)
         {
+            if let Some(aimed_yaw) = self.attacks.get(&key).and_then(|w| w.yaw) {
+                pose.yaw = aimed_yaw;
+            }
             pose.motion.clip = Clip::Cast;
             pose.motion.rate = 1.0;
+            self.poses.insert(key, pose);
             let entity_arch = match &desired {
                 Desired::Entity { archetype, .. } => {
                     let (class, _) = split_archetype(archetype);
@@ -613,6 +709,7 @@ impl Puppets {
                 Desired::Player { .. } => None,
             };
             let broom = self.player_brooms.get(&key).copied();
+            self.restart_anim.remove(&key);
             self.sent.insert(key, (pose, now));
             self.ops.push(Op::Move {
                 key,
@@ -623,8 +720,6 @@ impl Puppets {
                 animate: true,
                 restart_anim: true,
             });
-        } else {
-            self.restart_anim.insert(key);
         }
     }
 
@@ -857,6 +952,7 @@ impl Puppets {
         self.wand_spawning.clear();
         self.wand_retry_at.clear();
         self.projectiles.clear();
+        self.timed_fx.clear();
         self.on_fast_travel();
         self.bodies.clear();
     }
@@ -869,6 +965,7 @@ impl Puppets {
         self.human_clips = false;
         self.human_clips_retry = None;
         self.idle_load_requested = false;
+        self.cast_load_requested = false;
         self.broom_clip_scanned = None;
         self.broom_clip_found = false;
         self.clip_scans.clear();
@@ -911,6 +1008,7 @@ impl Puppets {
         self.attacks.clear();
         self.restart_anim.clear();
         self.projectiles.clear();
+        self.timed_fx.clear();
         self.remove_bodies(|_| true);
         self.flush(world_context);
     }
@@ -928,7 +1026,7 @@ impl Puppets {
         if let Some(end) = fx.end {
             let dist = fx.start.distance(end);
             let secs = (dist / 3200.0).clamp(0.14, 0.55);
-            if self.projectiles.len() < 16 {
+            if self.projectiles.len() < 24 {
                 self.projectiles.push(ActiveProjectile {
                     id,
                     comp: None,
@@ -937,6 +1035,8 @@ impl Puppets {
                     started: now,
                     duration: Duration::from_secs_f32(secs),
                     impact: fx.impact.clone(),
+                    impact_sfx: fx.impact_sfx.clone(),
+                    caster: fx.caster,
                     yaw: (fx.yaw + 180.0) % 360.0,
                 });
             }
@@ -952,8 +1052,10 @@ impl Puppets {
                 let p = self.projectiles.swap_remove(idx);
                 self.ops.push(Op::FinishFx {
                     fx_id: p.id,
+                    caster: p.caster,
                     comp: p.comp,
                     impact: p.impact,
+                    impact_sfx: p.impact_sfx,
                     location: p.end,
                     yaw: p.yaw,
                 });
@@ -975,13 +1077,28 @@ impl Puppets {
                 idx += 1;
             }
         }
+        for expired in self.timed_fx.extract_if(.., |fx| now >= fx.until) {
+            self.ops.push(Op::StopFx {
+                comp: expired.comp,
+                name: expired.name,
+            });
+        }
     }
 
     /// Movimento/criação do boneco `key` com a pose nova.
     fn drive(&mut self, key: PuppetKey, mut pose: Pose, now: Instant) {
-        if self.attacks.get(&key).is_some_and(|until| now < *until) {
-            pose.motion.clip = Clip::Cast;
-            pose.motion.rate = 1.0;
+        if let Some(win) = self.attacks.get(&key).copied() {
+            if now < win.until {
+                pose.motion.clip = Clip::Cast;
+                pose.motion.rate = 1.0;
+                if let Some(aimed_yaw) = win.yaw
+                    && pose.motion.velocity.x.hypot(pose.motion.velocity.y) < 480.0
+                {
+                    pose.yaw = aimed_yaw;
+                }
+            } else {
+                self.attacks.remove(&key);
+            }
         }
         self.poses.insert(key, pose);
         if self.defeated.contains(&key) {
@@ -1268,6 +1385,22 @@ impl Puppets {
                 self.idle_load_requested = true;
                 info!(kandidaten = ?paths, "entspannte Steh-Animation wird nachgeladen");
                 self.ops.push(Op::LoadHumanIdle { paths });
+            }
+        }
+        // Falls die primäre Vollkörper-Zauber-Animation (`Hu_Cmbt_Atk_Cast_Fwd_Lht_01_anm`) auf
+        // diesem PC noch nicht im Speicher geladen war, einmalig deterministisch nachladen, damit
+        // BEIDE PCs garantiert exakt dieselbe Zauber-Animation abspielen!
+        if self.human_clips && !cast_found && !self.cast_load_requested {
+            let paths: Vec<String> = Clip::Cast
+                .assets()
+                .iter()
+                .copied()
+                .filter_map(|a| self.engine.names.asset_path(a))
+                .collect();
+            if !paths.is_empty() {
+                self.cast_load_requested = true;
+                info!(kandidaten = ?paths, "Vollkörper-Zauber-Animation wird nachgeladen");
+                self.ops.push(Op::LoadHumanCast { paths });
             }
         }
     }
@@ -1633,6 +1766,9 @@ impl Puppets {
                 }
                 Feedback::Skipped { key } => {
                     self.sent.remove(&key);
+                    if self.attacks.get(&key).is_some_and(|w| now < w.until) {
+                        self.restart_anim.insert(key);
+                    }
                 }
                 Feedback::HumanIdleLoaded { ptr } => {
                     if self.engine.is_live(ptr)
@@ -1649,9 +1785,34 @@ impl Puppets {
                         self.sent.clear();
                     }
                 }
+                Feedback::HumanCastLoaded { ptr } => {
+                    if self.engine.is_live(ptr)
+                        && calls::is_fullbody_anim(ptr, 8)
+                        && let Some(skel) = calls::clip_skeleton(ptr)
+                        && let Some(name) = calls::object_name(ptr)
+                    {
+                        let clip_name = unsafe { self.engine.name_of(ptr) }.unwrap_or_default();
+                        info!(
+                            clip = %clip_name,
+                            "nachgeladene Vollkörper-Zauber-Animation aktiv"
+                        );
+                        Arc::make_mut(&mut self.clips)
+                            .insert((ClipKey::Skeleton(skel), Clip::Cast), CachedClip { ptr, name });
+                        self.sent.clear();
+                    }
+                }
                 Feedback::ProjectileSpawned { id, comp, name } => {
                     if let Some(p) = self.projectiles.iter_mut().find(|p| p.id == id) {
                         p.comp = Some((comp, name));
+                    }
+                }
+                Feedback::TempFxSpawned { comp, name } => {
+                    if self.timed_fx.len() < 96 {
+                        self.timed_fx.push(TimedFx {
+                            comp,
+                            name,
+                            until: now + TEMP_FX_LIFETIME,
+                        });
                     }
                 }
             }
@@ -1671,7 +1832,37 @@ impl Puppets {
             }
             return;
         }
-        let mut ops = std::mem::take(&mut self.ops);
+        let mut raw_ops = std::mem::take(&mut self.ops);
+        // Doppelte `Op::Move` für dasselbe Puppet innerhalb eines Ticks (z. B. `attack()` gefolgt
+        // von `apply_player()`) zusammenführen, damit `restart_anim: true` niemals verloren geht
+        // oder durch `rotate_left` in die falsche Reihenfolge gerät!
+        let mut merged_moves: HashMap<PuppetKey, usize> = HashMap::new();
+        let mut ops: Vec<Op> = Vec::with_capacity(raw_ops.len());
+        for op in raw_ops.drain(..) {
+            if let Op::Move {
+                key,
+                restart_anim: new_restart,
+                ..
+            } = &op
+            {
+                let key = *key;
+                let new_restart = *new_restart;
+                if let Some(&idx) = merged_moves.get(&key) {
+                    let prev_restart = match &ops[idx] {
+                        Op::Move { restart_anim, .. } => *restart_anim,
+                        _ => false,
+                    };
+                    let mut replacement = op;
+                    if let Op::Move { restart_anim, .. } = &mut replacement {
+                        *restart_anim = new_restart || prev_restart;
+                    }
+                    ops[idx] = replacement;
+                    continue;
+                }
+                merged_moves.insert(key, ops.len());
+            }
+            ops.push(op);
+        }
         if self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
             // A game thread está parada (carregamento): descarta só o que se renova a cada
             // tick (movimentos e efeitos); criar/destruir/visual seguem na fila.
@@ -1821,6 +2012,29 @@ fn execute(
                     }
                 }
             }
+            Op::LoadHumanCast { paths } => {
+                if calls::is_fast_traveling_now(engine) {
+                    continue;
+                }
+                for path in paths {
+                    match calls::load_asset_now(engine, &path) {
+                        Ok(ptr)
+                            if engine.is_live(ptr)
+                                && calls::clip_skeleton(ptr).is_some()
+                                && calls::is_fullbody_anim(ptr, 8) =>
+                        {
+                            let _ = tx.send(Feedback::HumanCastLoaded { ptr });
+                            break;
+                        }
+                        Ok(_) => {
+                            debug!(path, "geladenes Cast-Asset ist additiv oder ohne Skelett");
+                        }
+                        Err(e) => {
+                            debug!(path, "Cast-Asset nicht geladen: {e:#}");
+                        }
+                    }
+                }
+            }
             Op::Fx(fx) => {
                 let world_ctx = context
                     .filter(|c| engine.is_live(*c))
@@ -1857,6 +2071,14 @@ fn execute(
                         }
                     }
                 };
+                let track_temp = |comp: ObjectPtr| {
+                    if comp != 0
+                        && engine.is_live(comp)
+                        && let Some(name) = calls::object_name(comp)
+                    {
+                        let _ = tx.send(Feedback::TempFxSpawned { comp, name });
+                    }
+                };
 
                 let start_loc = fx
                     .wand
@@ -1864,8 +2086,10 @@ fn execute(
                     .unwrap_or(fx.start);
                 let mut spawned_visual = 0usize;
                 for &v in &fx.muzzle {
-                    if spawn_one(v, start_loc, fx.pitch, fx.yaw, 1.2) != 0 {
+                    let comp = spawn_one(v, start_loc, fx.pitch, fx.yaw, 1.25);
+                    if comp != 0 {
                         spawned_visual += 1;
+                        track_temp(comp);
                     }
                 }
                 for &v in &fx.sfx {
@@ -1873,7 +2097,7 @@ fn execute(
                 }
                 if fx.end.is_some() {
                     if let Some(proj) = fx.projectile {
-                        let comp = spawn_one(proj, start_loc, fx.pitch, fx.yaw, 1.3);
+                        let comp = spawn_one(proj, start_loc, fx.pitch, fx.yaw, 1.35);
                         if comp != 0
                             && engine.is_live(comp)
                             && let Some(name) = calls::object_name(comp)
@@ -1888,9 +2112,14 @@ fn execute(
                     }
                 } else {
                     for &v in &fx.impact {
-                        if spawn_one(v, start_loc, 0.0, fx.yaw, 1.2) != 0 {
+                        let comp = spawn_one(v, start_loc, 0.0, fx.yaw, 1.25);
+                        if comp != 0 {
                             spawned_visual += 1;
+                            track_temp(comp);
                         }
+                    }
+                    for &v in &fx.impact_sfx {
+                        let _ = spawn_one(v, start_loc, 0.0, fx.yaw, 1.0);
                     }
                 }
                 info!(
@@ -1909,20 +2138,30 @@ fn execute(
                     let _ = calls::move_component_world_now(engine, comp, location);
                 }
             }
+            Op::StopFx { comp, name } => {
+                if engine.is_live(comp) && calls::object_name(comp) == Some(name) {
+                    let _ = calls::deactivate_component_now(engine, comp);
+                }
+            }
             Op::FinishFx {
                 fx_id,
+                caster,
                 comp,
                 impact,
+                impact_sfx,
                 location,
                 yaw,
             } => {
                 let mut impact_loc = location;
                 if let Some(world_ctx) = context.filter(|c| engine.is_live(*c)) {
-                    // Boden-Schutz: Einschlag-Effekt niemals unter schrägem Gelände spawnen lassen.
+                    // Boden-Snap: Wenn der Einschlagpunkt unter dem Gelände ODER bis zu ~190 cm
+                    // darüber schwebt (typischer horizontaler Schuss ohne Boden-Raycast), exakt
+                    // auf die Bodenoberfläche setzen, damit Boden-Effekte (`HitTerrainFX2`) immer
+                    // sichtbar auf dem Boden erscheinen!
                     if let Some(surface_z) = calls::surface_z_now(engine, world_ctx, location)
-                        && impact_loc.z < surface_z + 25.0
+                        && impact_loc.z < surface_z + 190.0
                     {
-                        impact_loc.z = surface_z + 25.0;
+                        impact_loc.z = surface_z + 20.0;
                     }
                     if let Some((c, name)) = comp
                         && engine.is_live(c)
@@ -1938,17 +2177,36 @@ fn execute(
                         }
                         let res = match v.kind {
                             VfxKind::Niagara => calls::spawn_niagara_at_now(
-                                engine, world_ctx, v.ptr, impact_loc, 0.0, yaw, 1.4,
+                                engine, world_ctx, v.ptr, impact_loc, 0.0, yaw, 1.45,
                             ),
                             VfxKind::Particle => calls::spawn_emitter_at_now(
-                                engine, world_ctx, v.ptr, impact_loc, 0.0, yaw, 1.4,
+                                engine, world_ctx, v.ptr, impact_loc, 0.0, yaw, 1.45,
                             ),
                             VfxKind::MultiFx2 => Ok(0),
                         };
                         match res {
-                            Ok(p) if p != 0 => spawned_impact += 1,
+                            Ok(p) if p != 0 => {
+                                spawned_impact += 1;
+                                if engine.is_live(p)
+                                    && let Some(name) = calls::object_name(p)
+                                {
+                                    let _ = tx.send(Feedback::TempFxSpawned { comp: p, name });
+                                }
+                            }
                             Ok(_) => {}
                             Err(e) => warn!("Einschlag-VFX fehlgeschlagen: {e:#}"),
+                        }
+                    }
+                    let sfx_target = if engine.is_live(caster) {
+                        caster
+                    } else {
+                        world_ctx
+                    };
+                    for &v in &impact_sfx {
+                        if engine.is_live(v.ptr) && calls::object_name(v.ptr) == Some(v.name) {
+                            let _ = calls::spawn_fx_now(
+                                engine, v.ptr, sfx_target, sfx_target, impact_loc, 0.0, yaw,
+                            );
                         }
                     }
                     info!(
@@ -2061,7 +2319,13 @@ fn execute(
                 animate,
                 restart_anim,
             } => {
-                if start.elapsed() > GAME_THREAD_BUDGET {
+                // Spieler-Puppets und aktive Zauber-Animationen (`Clip::Cast` / `restart_anim`)
+                // dürfen NIEMALS vom Game-Thread-Budget übersprungen werden (sonst würde der
+                // Zauber-VFX-Spawn im selben Tick die Cast-Animation verdrängen!).
+                let high_priority = matches!(key, PuppetKey::Player(_))
+                    || restart_anim
+                    || pose.motion.clip == Clip::Cast;
+                if !high_priority && start.elapsed() > GAME_THREAD_BUDGET {
                     skipped += 1;
                     let _ = tx.send(Feedback::Skipped { key });
                     continue;

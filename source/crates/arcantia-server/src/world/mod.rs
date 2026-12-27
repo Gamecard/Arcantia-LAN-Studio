@@ -2691,7 +2691,7 @@ impl World {
                 return Err(CastError::OutOfRange);
             }
             if let Some(caster) = self.players.get_mut(&player_id) {
-                caster.cooldowns.start("__fx_visual", now, 0.25);
+                caster.cooldowns.start("__fx_visual", now, 0.12);
             }
             let to = self.player_watchers(player_id, &[], Some(player_id));
             debug!(

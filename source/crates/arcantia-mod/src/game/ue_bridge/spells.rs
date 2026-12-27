@@ -7,11 +7,12 @@
 //!   und aus geladenen Zauber-Niagara-Systemen im GObjects), damit `UFXFilter_IsPlayer` und
 //!   fehlende Zauberstab-Bones auf Remote-Puppets die Effekte niemals verschlucken!
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use arcantia_protocol::{Rot3, Vec3};
 use arcantia_sdk::phoenix::spell_tool;
+use arcantia_sdk::ue::UObjectBase;
 use tracing::{debug, info};
 
 use super::calls;
@@ -38,19 +39,56 @@ const MULTI_FX2_VFX_CLASS: &str = "Phoenix.MultiFX2_Vfx";
 const MULTI_FX2_SFX_CLASS: &str = "Phoenix.MultiFX2_Sfx";
 const NIAGARA_SYSTEM_CLASS: &str = "Niagara.NiagaraSystem";
 const PARTICLE_SYSTEM_CLASS: &str = "Engine.ParticleSystem";
+const NIAGARA_COMPONENT_CLASS: &str = "Niagara.NiagaraComponent";
+const PARTICLE_COMPONENT_CLASS: &str = "Engine.ParticleSystemComponent";
+const BLUEPRINT_GENERATED_CLASS: &str = "Engine.BlueprintGeneratedClass";
+const CORE_CLASS: &str = "CoreUObject.Class";
+const MUNITION_BASE_CLASS: &str = "Munitions.MunitionType_Base";
 const MUNITION_SUBSONIC_CLASS: &str = "Munitions.MunitionType_Subsonic";
+const MUNITION_SUBSONIC_SPELL_CLASS: &str = "Phoenix.MunitionType_SubsonicSpell";
 const INCENDIO_SPELL_CLASS: &str = "Phoenix.IncendioSpellTool";
 const CHANNELING_SPELL_CLASS: &str = "Phoenix.ChannelingSpellTool";
+const PROTEGO_SPELL_CLASS: &str = "Phoenix.ProtegoSpellTool";
+const REVELIO_SPELL_CLASS: &str = "Phoenix.RevelioSpellTool";
+const DESCENDO_SPELL_CLASS: &str = "Phoenix.DescendoSpellTool";
+const GLACIUS_SPELL_CLASS: &str = "Phoenix.GlaciusSpellTool";
+const LEVIOSO_SPELL_CLASS: &str = "Phoenix.LeviosoSpellTool";
+const ARRESTO_SPELL_CLASS: &str = "Phoenix.ArrestoMomentumSpellTool";
 
-// Offsets aus `sdk/headers/Phoenix_classes.h`, `NiagaraHelpers_classes.h` & `Munitions_classes.h`
-// (werden zur Laufzeit zusätzlich immer über `engine.is_live` + `engine.is_a` verifiziert!).
+// Offsets aus `sdk/headers/Phoenix_classes.h`, `Phoenix_struct.h`, `Engine_classes.h`,
+// `Niagara_classes.h` & `Munitions_classes.h` (werden zur Laufzeit zusätzlich immer über
+// `engine.is_live` + `engine.is_a` verifiziert!).
 const OFF_NIAGARA_VFX_SYSTEM: usize = 0x80; // UMultiFX2_NiagraVfx::NiagaraVFX
 const OFF_NIAGARA_WITH_VARS_PTR: usize = 0x80; // UMultiFX2_NiagraVfxWithVars::NiagaraVfxWithVars
 const OFF_WITH_VARS_SYSTEM: usize = 0x38; // UNiagaraSystemWithVars::NiagaraSystem
 const OFF_VFX_PARTICLE: usize = 0x68; // UMultiFX2_Vfx::VFX
+const OFF_SPELL_IMPACT_LEVEL_ARRAY: usize = 0x3b8; // ASpellTool::ImpactLevelDataArray (TArray<FImpactLevelData>)
+const IMPACT_LEVEL_STRIDE: usize = 0x90; // sizeof(FImpactLevelData)
+const IMPACT_OFF_MUNITION_ACTOR: usize = 0x08; // FImpactLevelData::MunitionActor
+const IMPACT_OFF_HIT_ACTOR_FX2: usize = 0x10; // FImpactLevelData::HitActorFX2
+const IMPACT_OFF_HIT_TERRAIN_FX2: usize = 0x20; // FImpactLevelData::HitTerrainFX2
+const IMPACT_OFF_AFFECT_TARGET_FX2: usize = 0x80; // FImpactLevelData::AffectTargetFX2
+const OFF_BPGC_COMPONENT_TEMPLATES: usize = 0x248; // UBlueprintGeneratedClass::ComponentTemplates
+const OFF_BPGC_SCS: usize = 0x278; // UBlueprintGeneratedClass::SimpleConstructionScript
+const OFF_SCS_ALL_NODES: usize = 0x38; // USimpleConstructionScript::AllNodes
+const OFF_SCS_NODE_TEMPLATE: usize = 0x30; // USCS_Node::ComponentTemplate
+const OFF_FX_COMPONENT_ASSET: usize = 0x480; // UNiagaraComponent::Asset / UParticleSystemComponent::Template
 const OFF_INCENDIO_FLAME_FX2: usize = 0x868; // AIncendioSpellTool::FlameFX2
 const OFF_CHANNEL_TAP_FX2: usize = 0x800; // AChannelingSpellTool::TapActivateFX2
 const OFF_CHANNEL_BEAM_FX2: usize = 0x890; // AChannelingSpellTool::BeamFX2
+const OFF_PROTEGO_ACTIVATE_FX2: usize = 0x990; // AProtegoSpellTool::ProtegoActivateFX2
+const OFF_PROTEGO_LOOP_FX2: usize = 0x9c0; // AProtegoSpellTool::ProtegoLoopFX2
+const OFF_PROTEGO_DEACTIVATE_FX2: usize = 0xa80; // AProtegoSpellTool::ProtegoDeactivateFX2
+const OFF_REVELIO_GLOBAL_FX2: usize = 0x840; // ARevelioSpellTool::GlobalFX2
+const OFF_REVELIO_INTERACTIVE_FX2: usize = 0x850; // ARevelioSpellTool::InteractiveFX2
+const OFF_DESCENDO_SLAM_FX2: usize = 0x870; // ADescendoSpellTool::GroundSlamFX2
+const OFF_DESCENDO_PUSH_FX2: usize = 0x880; // ADescendoSpellTool::GroundPushFX2
+const OFF_GLACIUS_FROZEN_FX2: usize = 0x868; // AGlaciusSpellTool::FrozenFX2
+const OFF_GLACIUS_BREAKOUT_FX2: usize = 0x888; // AGlaciusSpellTool::BreakoutFrozenFX2
+const OFF_LEVIOSO_FX2: usize = 0x868; // ALeviosoSpellTool::LeviosoFX2
+const OFF_ARRESTO_FX2: usize = 0x888; // AArrestoMomentumSpellTool::ArrestoMomentumFX2
+const OFF_SUBSONIC_AOE: usize = 0x378; // AMunitionType_Subsonic::m_AOE
+const OFF_SUBSONIC_SPELL_AOE: usize = 0x3b8; // AMunitionType_SubsonicSpell::m_AOE
 const OFF_MUNITION_HIT_ACTOR_PS: usize = 0x380; // AMunitionType_Subsonic::m_hitActorFX
 const OFF_MUNITION_HIT_TERRAIN_PS: usize = 0x388; // AMunitionType_Subsonic::m_hitTerrainFX
 const OFF_MUNITION_HIT_ACTOR_NS: usize = 0x3a0; // AMunitionType_Subsonic::m_hitActorNiagaraFX
@@ -76,6 +114,7 @@ pub(super) struct ResolvedSpellVfx {
     pub projectile: Option<VfxRef>,
     pub impact: Vec<VfxRef>,
     pub sfx: Vec<VfxRef>,
+    pub impact_sfx: Vec<VfxRef>,
     pub fallback: bool,
 }
 
@@ -85,6 +124,7 @@ impl ResolvedSpellVfx {
             && self.projectile.is_none()
             && self.impact.is_empty()
             && self.sfx.is_empty()
+            && self.impact_sfx.is_empty()
     }
 
     pub fn visual_count(&self) -> usize {
@@ -127,6 +167,7 @@ fn all_valid(engine: &Engine, r: &ResolvedSpellVfx) -> bool {
         && r.projectile.is_none_or(|v| is_valid_ref(engine, v))
         && r.impact.iter().all(|&v| is_valid_ref(engine, v))
         && r.sfx.iter().all(|&v| is_valid_ref(engine, v))
+        && r.impact_sfx.iter().all(|&v| is_valid_ref(engine, v))
 }
 
 fn make_ref(engine: &Engine, ptr: ObjectPtr, kind: VfxKind) -> Option<VfxRef> {
@@ -164,14 +205,75 @@ pub(crate) fn spell_core_name(effect: &str) -> String {
     s
 }
 
+fn spell_search_terms(core: &str) -> Vec<&str> {
+    match core {
+        "stupefy" | "stupify" | "wandcast" | "basiccast" | "pewpew" => {
+            vec!["stupefy", "stupify", "wandcast", "basiccast", "pewpew"]
+        }
+        "imperius" | "imperio" => vec!["imperius", "imperio"],
+        "avadakedavra" | "avada" => vec!["avadakedavra", "avada"],
+        "arrestomomentum" | "arresto" => vec!["arrestomomentum", "arresto"],
+        _ => vec![core],
+    }
+}
+
+fn is_tiny_wand_spark_name(lower_name: &str) -> bool {
+    lower_name.contains("wandtip") || lower_name.contains("prepmuzzle")
+}
+
 /// Efeitos visuais por `SpellInfo.effect`.
 #[derive(Debug, Default)]
 pub(super) struct SpellFx {
     cache: HashMap<String, CachedFx>,
     index: GlobalSpellVfxIndex,
+    /// Bereits einmal versuchte `SpellTool`-Blueprint-Nachladungen auf der aktuellen Karte.
+    tried_blueprints: HashSet<String>,
 }
 
 impl SpellFx {
+    /// Liefert die Asset-Pfade (`/Game/...`) fehlender `BP_<Spell>Spell_C`-Blueprints, falls das
+    /// `SpellTool`-CDO auf diesem PC noch nicht in `GObjects` geladen ist (z. B. weil der lokale
+    /// Spieler diesen Zauber selbst noch nicht ausgerüstet hat).
+    pub fn blueprint_paths_to_load(&mut self, engine: &Engine, effect: &str) -> Vec<String> {
+        if self.tried_blueprints.contains(effect) {
+            return Vec::new();
+        }
+        if let Some(spell_tool_class) = engine.find_class(spell_tool::FULL_NAME) {
+            for candidate in effect_class_candidates(effect) {
+                if let Some(cdo_name) = blueprint_cdo_name(&candidate)
+                    && let Some(cdo) = engine.find_object(&cdo_name)
+                    // SAFETY: `cdo` und Klasse aus GObjects.
+                    && unsafe { engine.is_a(cdo, spell_tool_class) }
+                {
+                    return Vec::new();
+                }
+            }
+        }
+        self.tried_blueprints.insert(effect.to_owned());
+        let mut paths = Vec::new();
+        for candidate in effect_class_candidates(effect) {
+            let short = candidate
+                .rsplit_once('.')
+                .map(|(_, cls)| cls)
+                .unwrap_or(&candidate);
+            if let Some(path) = engine.names.blueprint_path(short)
+                && !paths.contains(&path)
+            {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+
+    /// Nach dem Laden eines `SpellTool`-Blueprints auf der Game-Thread den VFX-Index neu aufbauen,
+    /// damit das frisch geladene CDO samt Munition & Niagara-Systemen sofort aufgelöst wird.
+    pub fn on_blueprints_loaded(&mut self, effect: &str) {
+        self.cache.remove(effect);
+        self.index.scanned = false;
+        self.index.vfx.clear();
+        self.index.munitions.clear();
+    }
+
     /// Ermittelt alle direkten `UNiagaraSystem*` / `UParticleSystem*` (Muzzle, Projektil,
     /// Einschlag) sowie Audio-`MultiFX2` für `effect`.
     pub fn resolve_vfx(
@@ -207,6 +309,9 @@ impl SpellFx {
                     resolved.impact = fb.impact;
                     if resolved.sfx.is_empty() {
                         resolved.sfx = fb.sfx;
+                    }
+                    if resolved.impact_sfx.is_empty() {
+                        resolved.impact_sfx = fb.impact_sfx;
                     }
                     resolved.fallback = true;
                     break;
@@ -245,6 +350,7 @@ impl SpellFx {
                 projectile = ?proj_name,
                 impact = ?describe(&resolved.impact),
                 sfx = resolved.sfx.len(),
+                impact_sfx = resolved.impact_sfx.len(),
                 "Zauber-VFX aufgelöst (direktes Niagara/Particle)"
             );
         }
@@ -263,6 +369,7 @@ impl SpellFx {
     pub fn clear(&mut self) {
         self.cache.clear();
         self.index = GlobalSpellVfxIndex::default();
+        self.tried_blueprints.clear();
     }
 
     fn ensure_index(&mut self, engine: &Engine) {
@@ -275,8 +382,10 @@ impl SpellFx {
             "incendio",
             "diffindo",
             "stupefy",
+            "stupify",
             "basiccast",
             "wandcast",
+            "pewpew",
             "accio",
             "levioso",
             "glacius",
@@ -289,12 +398,14 @@ impl SpellFx {
             "avada",
             "crucio",
             "imperio",
+            "imperius",
             "lumos",
             "protego",
             "reparo",
             "revelio",
             "oppugno",
             "petrificus",
+            "disillusion",
             "spell_",
         ];
         const EXCLUDE_KEYWORDS: &[&str] = &[
@@ -432,6 +543,182 @@ fn read_fx_array(engine: &Engine, obj: ObjectPtr, offset: usize) -> Vec<VfxRef> 
     out
 }
 
+/// Extrahiert das `UNiagaraSystem*` oder `UParticleSystem*` aus einer `UActorComponent`-Vorlage
+/// (z. B. `UNiagaraComponent::Asset` oder `UParticleSystemComponent::Template`, beide an `+0x480`).
+fn vfx_from_component_template(engine: &Engine, comp: ObjectPtr) -> Option<VfxRef> {
+    if comp == 0 || !engine.is_live(comp) {
+        return None;
+    }
+    if let Some(nc) = engine.find_class(NIAGARA_COMPONENT_CLASS)
+        // SAFETY: `comp` lebendig, `nc` aus GObjects.
+        && unsafe { engine.is_a(comp, nc) }
+        && let Some(asset) = read_checked::<ObjectPtr>(comp + OFF_FX_COMPONENT_ASSET)
+        && let Some(v) = make_ref(engine, asset, VfxKind::Niagara)
+    {
+        return Some(v);
+    }
+    if let Some(pc) = engine.find_class(PARTICLE_COMPONENT_CLASS)
+        // SAFETY: `comp` lebendig, `pc` aus GObjects.
+        && unsafe { engine.is_a(comp, pc) }
+        && let Some(tmpl) = read_checked::<ObjectPtr>(comp + OFF_FX_COMPONENT_ASSET)
+        && let Some(v) = make_ref(engine, tmpl, VfxKind::Particle)
+    {
+        return Some(v);
+    }
+    None
+}
+
+/// Extrahiert Projektil- und Treffer-VFX direkt aus einem `MunitionActor` (`UClass*` oder CDO
+/// einer `AMunitionType_Base` / `AMunitionType_SubsonicSpell` / `AMunitionType_Subsonic`).
+fn extract_from_munition(
+    engine: &Engine,
+    munition_ptr: ObjectPtr,
+    out: &mut ResolvedSpellVfx,
+    depth: u8,
+) {
+    if munition_ptr == 0 || !engine.is_live(munition_ptr) || depth > 1 {
+        return;
+    }
+    let class_cls = engine.find_class(CORE_CLASS);
+    let mun_base_cls = engine.find_class(MUNITION_BASE_CLASS);
+
+    // `FImpactLevelData::MunitionActor` ist in UE4 ein `TSubclassOf<AMunitionType_Base>` (`UClass*`),
+    // im Dump als `AMunitionType_Base*` typisiert -> wir behandeln sowohl `UClass*` als auch CDO!
+    let (mun_class, mun_cdo) = if class_cls.is_some_and(|cc| unsafe { engine.is_a(munition_ptr, cc) })
+    {
+        let cdo = unsafe { engine.name_of(munition_ptr) }
+            .and_then(|short| {
+                let pkg = short.strip_suffix("_C").unwrap_or(&short);
+                engine.find_object(&format!("{short} {pkg}.Default__{short}"))
+            });
+        (Some(munition_ptr), cdo)
+    } else if mun_base_cls.is_some_and(|mc| unsafe { engine.is_a(munition_ptr, mc) }) {
+        let cls = read_checked::<UObjectBase>(munition_ptr)
+            .map(|h| h.class_private as ObjectPtr)
+            .filter(|&c| c != 0 && engine.is_live(c));
+        (cls, Some(munition_ptr))
+    } else {
+        return;
+    };
+
+    // 1) Blueprint-Komponenten des Projektil-Actors (`ComponentTemplates` & `SimpleConstructionScript`):
+    // Dort liegt das echte fliegende `UNiagaraComponent` des Zauberstrahls/-bolzens!
+    if let (Some(cls), Some(bpgc)) = (mun_class, engine.find_class(BLUEPRINT_GENERATED_CLASS))
+        // SAFETY: `cls` lebendig, `bpgc` aus GObjects.
+        && unsafe { engine.is_a(cls, bpgc) }
+    {
+        if let Some(arr) = read_checked::<RawArray>(cls + OFF_BPGC_COMPONENT_TEMPLATES)
+            && arr.data != 0
+            && arr.num > 0
+            && arr.num <= 32
+        {
+            for i in 0..(arr.num as usize) {
+                if let Some(comp) = read_checked::<ObjectPtr>(arr.data + i * 8)
+                    && let Some(v) = vfx_from_component_template(engine, comp)
+                {
+                    if depth == 0 && out.projectile.is_none() {
+                        out.projectile = Some(v);
+                    } else if depth > 0 {
+                        push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                    }
+                }
+            }
+        }
+        if let Some(scs) = read_checked::<ObjectPtr>(cls + OFF_BPGC_SCS)
+            && scs != 0
+            && engine.is_live(scs)
+            && let Some(nodes) = read_checked::<RawArray>(scs + OFF_SCS_ALL_NODES)
+            && nodes.data != 0
+            && nodes.num > 0
+            && nodes.num <= 32
+        {
+            for i in 0..(nodes.num as usize) {
+                if let Some(node) = read_checked::<ObjectPtr>(nodes.data + i * 8)
+                    && node != 0
+                    && engine.is_live(node)
+                    && let Some(comp) = read_checked::<ObjectPtr>(node + OFF_SCS_NODE_TEMPLATE)
+                    && let Some(v) = vfx_from_component_template(engine, comp)
+                {
+                    if depth == 0 && out.projectile.is_none() {
+                        out.projectile = Some(v);
+                    } else if depth > 0 {
+                        push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Direktfelder auf dem Munitions-CDO (`AMunitionType_Subsonic` & `m_AOE`-Folge-Explosion).
+    if let Some(cdo) = mun_cdo.filter(|&c| c != 0 && engine.is_live(c)) {
+        if let Some(sub_cls) = engine.find_class(MUNITION_SUBSONIC_CLASS)
+            // SAFETY: `cdo` lebendig, `sub_cls` aus GObjects.
+            && unsafe { engine.is_a(cdo, sub_cls) }
+        {
+            for off in [OFF_MUNITION_HIT_TERRAIN_NS, OFF_MUNITION_HIT_ACTOR_NS] {
+                if let Some(ns) = read_checked::<ObjectPtr>(cdo + off)
+                    && let Some(v) = make_ref(engine, ns, VfxKind::Niagara)
+                {
+                    push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                }
+            }
+            for off in [OFF_MUNITION_HIT_TERRAIN_PS, OFF_MUNITION_HIT_ACTOR_PS] {
+                if let Some(ps) = read_checked::<ObjectPtr>(cdo + off)
+                    && let Some(v) = make_ref(engine, ps, VfxKind::Particle)
+                {
+                    push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                }
+            }
+            if let Some(aoe) = read_checked::<ObjectPtr>(cdo + OFF_SUBSONIC_AOE) {
+                extract_from_munition(engine, aoe, out, depth + 1);
+            }
+        }
+        if let Some(sub_spell_cls) = engine.find_class(MUNITION_SUBSONIC_SPELL_CLASS)
+            // SAFETY: `cdo` lebendig, `sub_spell_cls` aus GObjects.
+            && unsafe { engine.is_a(cdo, sub_spell_cls) }
+            && let Some(aoe) = read_checked::<ObjectPtr>(cdo + OFF_SUBSONIC_SPELL_AOE)
+        {
+            extract_from_munition(engine, aoe, out, depth + 1);
+        }
+    }
+}
+
+/// Liest `ASpellTool::ImpactLevelDataArray` (`+0x3b8`, `TArray<FImpactLevelData>`, Stride `0x90`):
+/// Dort liegen in Hogwarts Legacy die echten Boden-Einschlags-Effekte (`HitTerrainFX2`),
+/// Treffer-Effekte (`HitActorFX2`, `AffectTargetFX2`) und das Projektil (`MunitionActor`)!
+fn extract_impact_level_data(engine: &Engine, cdo: ObjectPtr, out: &mut ResolvedSpellVfx) {
+    let Some(arr) = read_checked::<RawArray>(cdo + OFF_SPELL_IMPACT_LEVEL_ARRAY) else {
+        return;
+    };
+    if arr.data == 0 || arr.num <= 0 || arr.num > 16 {
+        return;
+    }
+    let levels = (arr.num as usize).min(2);
+    for lvl in 0..levels {
+        let elem = arr.data + lvl * IMPACT_LEVEL_STRIDE;
+        if let Some(munition) = read_checked::<ObjectPtr>(elem + IMPACT_OFF_MUNITION_ACTOR) {
+            extract_from_munition(engine, munition, out, 0);
+        }
+        // Zuerst `HitTerrainFX2` (echter Boden-Einschlag!), danach `HitActorFX2` und `AffectTargetFX2`.
+        for off in [
+            IMPACT_OFF_HIT_TERRAIN_FX2,
+            IMPACT_OFF_HIT_ACTOR_FX2,
+            IMPACT_OFF_AFFECT_TARGET_FX2,
+        ] {
+            for v in read_fx_array(engine, elem, off) {
+                match v.kind {
+                    VfxKind::MultiFx2 => {
+                        push_unique(&mut out.impact_sfx, v, MAX_FX_PER_BUCKET);
+                    }
+                    VfxKind::Niagara | VfxKind::Particle => {
+                        push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn resolve_for_spell(
     engine: &Engine,
     index: &GlobalSpellVfxIndex,
@@ -439,7 +726,8 @@ fn resolve_for_spell(
 ) -> ResolvedSpellVfx {
     let mut out = ResolvedSpellVfx::default();
 
-    // 1) Direkt aus dem SpellTool-CDO: MultiFX2 -> echte UNiagaraSystem* / UParticleSystem* auspacken!
+    // 1) Direkt aus dem SpellTool-CDO: MuzzleFX2 + ImpactLevelDataArray (HitTerrainFX2 / MunitionActor)
+    //    + zauberspezifische Subklassen-FX2 -> 100 % Original-Assets des Spiels!
     if let Some(spell_tool_class) = engine.find_class(spell_tool::FULL_NAME) {
         for candidate in effect_class_candidates(effect) {
             let Some(cdo_name) = blueprint_cdo_name(&candidate) else {
@@ -475,6 +763,7 @@ fn resolve_for_spell(
                     }
                 }
             }
+            extract_impact_level_data(engine, cdo, &mut out);
             for v in read_fx_array(engine, cdo, spell_tool::offsets::STATE_EFFECT_FX2) {
                 if v.kind != VfxKind::MultiFx2 {
                     push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
@@ -485,9 +774,12 @@ fn resolve_for_spell(
                 && unsafe { engine.is_a(cdo, inc_cls) }
             {
                 for v in read_fx_array(engine, cdo, OFF_INCENDIO_FLAME_FX2) {
-                    if v.kind != VfxKind::MultiFx2 {
-                        push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
-                        push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                    match v.kind {
+                        VfxKind::MultiFx2 => push_unique(&mut out.sfx, v, MAX_FX_PER_BUCKET),
+                        VfxKind::Niagara | VfxKind::Particle => {
+                            push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
+                            push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                        }
                     }
                 }
             }
@@ -499,15 +791,77 @@ fn resolve_for_spell(
                     .into_iter()
                     .chain(read_fx_array(engine, cdo, OFF_CHANNEL_BEAM_FX2))
                 {
-                    if v.kind != VfxKind::MultiFx2 {
-                        if out.projectile.is_none() {
-                            out.projectile = Some(v);
+                    match v.kind {
+                        VfxKind::MultiFx2 => push_unique(&mut out.sfx, v, MAX_FX_PER_BUCKET),
+                        VfxKind::Niagara | VfxKind::Particle => {
+                            if out.projectile.is_none() {
+                                out.projectile = Some(v);
+                            }
+                            push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
                         }
-                        push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
                     }
                 }
             }
-            if out.visual_count() > 0 {
+            if let Some(pr_cls) = engine.find_class(PROTEGO_SPELL_CLASS)
+                // SAFETY: `cdo` und Klasse aus GObjects.
+                && unsafe { engine.is_a(cdo, pr_cls) }
+            {
+                for v in read_fx_array(engine, cdo, OFF_PROTEGO_ACTIVATE_FX2)
+                    .into_iter()
+                    .chain(read_fx_array(engine, cdo, OFF_PROTEGO_LOOP_FX2))
+                    .chain(read_fx_array(engine, cdo, OFF_PROTEGO_DEACTIVATE_FX2))
+                {
+                    match v.kind {
+                        VfxKind::MultiFx2 => push_unique(&mut out.sfx, v, MAX_FX_PER_BUCKET),
+                        VfxKind::Niagara | VfxKind::Particle => {
+                            push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                            push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
+                        }
+                    }
+                }
+            }
+            if let Some(rev_cls) = engine.find_class(REVELIO_SPELL_CLASS)
+                // SAFETY: `cdo` und Klasse aus GObjects.
+                && unsafe { engine.is_a(cdo, rev_cls) }
+            {
+                for v in read_fx_array(engine, cdo, OFF_REVELIO_GLOBAL_FX2)
+                    .into_iter()
+                    .chain(read_fx_array(engine, cdo, OFF_REVELIO_INTERACTIVE_FX2))
+                {
+                    match v.kind {
+                        VfxKind::MultiFx2 => push_unique(&mut out.sfx, v, MAX_FX_PER_BUCKET),
+                        VfxKind::Niagara | VfxKind::Particle => {
+                            push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                            push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
+                        }
+                    }
+                }
+            }
+            for (sub_cls_name, offsets) in [
+                (DESCENDO_SPELL_CLASS, &[OFF_DESCENDO_SLAM_FX2, OFF_DESCENDO_PUSH_FX2][..]),
+                (GLACIUS_SPELL_CLASS, &[OFF_GLACIUS_FROZEN_FX2, OFF_GLACIUS_BREAKOUT_FX2][..]),
+                (LEVIOSO_SPELL_CLASS, &[OFF_LEVIOSO_FX2][..]),
+                (ARRESTO_SPELL_CLASS, &[OFF_ARRESTO_FX2][..]),
+            ] {
+                if let Some(sub_cls) = engine.find_class(sub_cls_name)
+                    // SAFETY: `cdo` und Klasse aus GObjects.
+                    && unsafe { engine.is_a(cdo, sub_cls) }
+                {
+                    for &off in offsets {
+                        for v in read_fx_array(engine, cdo, off) {
+                            match v.kind {
+                                VfxKind::MultiFx2 => {
+                                    push_unique(&mut out.impact_sfx, v, MAX_FX_PER_BUCKET);
+                                }
+                                VfxKind::Niagara | VfxKind::Particle => {
+                                    push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if out.projectile.is_some() && !out.impact.is_empty() && !out.muzzle.is_empty() {
                 break;
             }
         }
@@ -515,19 +869,22 @@ fn resolve_for_spell(
 
     let core = spell_core_name(effect);
     if core.len() >= 3 {
+        let terms = spell_search_terms(&core);
+        let matches_spell = |name: &str| terms.iter().any(|t| name.contains(t));
+
         // 2) Echte Treffer-/Explosions-Niagara-Systeme aus AMunitionType_Subsonic-CDOs!
         for (mun_name, mun_cdo) in &index.munitions {
-            if !mun_name.contains(&core) || !engine.is_live(*mun_cdo) {
+            if !matches_spell(mun_name) || !engine.is_live(*mun_cdo) {
                 continue;
             }
-            for off in [OFF_MUNITION_HIT_ACTOR_NS, OFF_MUNITION_HIT_TERRAIN_NS] {
+            for off in [OFF_MUNITION_HIT_TERRAIN_NS, OFF_MUNITION_HIT_ACTOR_NS] {
                 if let Some(ns) = read_checked::<ObjectPtr>(*mun_cdo + off)
                     && let Some(v) = make_ref(engine, ns, VfxKind::Niagara)
                 {
                     push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
                 }
             }
-            for off in [OFF_MUNITION_HIT_ACTOR_PS, OFF_MUNITION_HIT_TERRAIN_PS] {
+            for off in [OFF_MUNITION_HIT_TERRAIN_PS, OFF_MUNITION_HIT_ACTOR_PS] {
                 if let Some(ps) = read_checked::<ObjectPtr>(*mun_cdo + off)
                     && let Some(v) = make_ref(engine, ps, VfxKind::Particle)
                 {
@@ -536,29 +893,44 @@ fn resolve_for_spell(
             }
         }
 
-        // 3) Geladene Niagara-/Particle-Assets aus dem GObjects-Index nach Priorität bewerten!
+        // 3) Geladene Niagara-/Particle-Assets aus dem GObjects-Index nach Priorität bewerten
+        //    (inkl. Avalanche-Schreibweise `Stupify` / `WandCast` für Basiszauber!).
         let mut impact_candidates: Vec<(u8, VfxRef)> = Vec::new();
         let mut proj_candidates: Vec<(u8, VfxRef)> = Vec::new();
         let mut muzzle_candidates: Vec<(u8, VfxRef)> = Vec::new();
 
         for (vfx_name, v) in &index.vfx {
-            if !vfx_name.contains(&core) || !is_valid_ref(engine, *v) {
+            if !matches_spell(vfx_name) || !is_valid_ref(engine, *v) {
                 continue;
             }
+            let npc_small = vfx_name.contains("_sm") || vfx_name.contains("thief");
             if vfx_name.contains("terrainimpact") || vfx_name.contains("impact_terrain") {
-                let score = if vfx_name.contains("skill_") { 80 } else { 100 };
+                let score = if npc_small {
+                    70
+                } else if vfx_name.contains("skill_") {
+                    85
+                } else {
+                    100
+                };
                 impact_candidates.push((score, *v));
             } else if vfx_name.contains("impact") {
-                let score = if vfx_name.contains("skill_") { 55 } else { 90 };
+                let score = if npc_small {
+                    60
+                } else if vfx_name.contains("skill_") {
+                    72
+                } else {
+                    92
+                };
                 impact_candidates.push((score, *v));
             } else if vfx_name.contains("explo")
                 || vfx_name.contains("blast")
                 || vfx_name.contains("burst")
                 || vfx_name.contains("taphit")
                 || vfx_name.contains("aoe")
+                || vfx_name.contains("shield")
                 || vfx_name.contains("hit")
             {
-                impact_candidates.push((75, *v));
+                impact_candidates.push((80, *v));
             } else if vfx_name.contains("proj")
                 || vfx_name.contains("bolt")
                 || vfx_name.contains("beam")
@@ -567,6 +939,7 @@ fn resolve_for_spell(
                 || vfx_name.contains("orb")
                 || vfx_name.contains("missile")
                 || vfx_name.contains("ribbon")
+                || vfx_name.contains("subsonic")
             {
                 proj_candidates.push((100, *v));
             } else if vfx_name.contains("muzzle")
@@ -586,7 +959,13 @@ fn resolve_for_spell(
         for (_, v) in impact_candidates {
             push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
         }
-        if out.projectile.is_none()
+        // Falls bisher nur ein winziger Stabspitzen-Funken (`*WandTip*`) als Projektil stand,
+        // durch ein echtes Projektil-/Strahl-Niagara-System ersetzen!
+        let proj_is_tiny_spark = out.projectile.is_some_and(|p| {
+            unsafe { engine.name_of(p.ptr) }
+                .is_some_and(|n| is_tiny_wand_spark_name(&n.to_ascii_lowercase()))
+        });
+        if (out.projectile.is_none() || proj_is_tiny_spark)
             && let Some((_, v)) = proj_candidates.first()
         {
             out.projectile = Some(*v);
@@ -594,11 +973,45 @@ fn resolve_for_spell(
         for (_, v) in muzzle_candidates {
             push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
         }
+
+        // Wenn bei Basiszaubern (`Stupefy` / `StupefyHeavy`) noch immer kein echtes fliegendes
+        // Projektil (sondern nur `WandTip`) gefunden wurde, nehmen wir ein geladenes rotes
+        // Projektil-/Impact-System (`wandcast`/`confringo`/`expelliarmus`) hinzu, damit der
+        // fliegende Strahl und der Boden-Einschlag auf beiden Bildschirmen kräftig sichtbar sind.
+        let still_tiny_proj = out.projectile.is_none_or(|p| {
+            unsafe { engine.name_of(p.ptr) }
+                .is_some_and(|n| is_tiny_wand_spark_name(&n.to_ascii_lowercase()))
+        });
+        if still_tiny_proj && terms.contains(&"stupefy") {
+            for (vfx_name, v) in &index.vfx {
+                if !is_valid_ref(engine, *v) {
+                    continue;
+                }
+                if (vfx_name.contains("wandcast")
+                    || vfx_name.contains("confringo")
+                    || vfx_name.contains("expelliarmus"))
+                    && (vfx_name.contains("proj")
+                        || vfx_name.contains("bolt")
+                        || vfx_name.contains("trail")
+                        || vfx_name.contains("beam")
+                        || vfx_name.contains("muzzle"))
+                    && !is_tiny_wand_spark_name(vfx_name)
+                {
+                    out.projectile = Some(*v);
+                    break;
+                }
+            }
+        }
     }
 
-    // 4) Lücken auffüllen, damit jeder Zauber Muzzle, Projektil UND Einschlag hat.
+    // 4) Lücken auffüllen, damit jeder Zauber Muzzle, Projektil UND Einschlag hat
+    //    (bevorzugt echte Impact-/Projektil-Systeme statt winziger `WandTip`-Funken).
     if out.projectile.is_none() {
-        out.projectile = out.muzzle.first().copied().or_else(|| out.impact.first().copied());
+        out.projectile = out
+            .impact
+            .first()
+            .copied()
+            .or_else(|| out.muzzle.first().copied());
     }
     if out.muzzle.is_empty()
         && let Some(p) = out.projectile.or_else(|| out.impact.first().copied())
@@ -606,7 +1019,13 @@ fn resolve_for_spell(
         out.muzzle.push(p);
     }
     if out.impact.is_empty()
-        && let Some(p) = out.projectile.or_else(|| out.muzzle.first().copied())
+        && let Some(p) = out
+            .projectile
+            .filter(|p| {
+                !unsafe { engine.name_of(p.ptr) }
+                    .is_some_and(|n| is_tiny_wand_spark_name(&n.to_ascii_lowercase()))
+            })
+            .or_else(|| out.muzzle.first().copied())
     {
         out.impact.push(p);
     }

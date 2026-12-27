@@ -74,8 +74,8 @@ const GAME_THREAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Intervalo entre tentativas de instalar os observadores (HUD, teclado, feitiços).
 const INSTALL_RETRY: Duration = Duration::from_secs(5);
 /// Efeitos de feitiço remotos: rajada e ritmo máximo por segundo.
-const FX_BURST: u32 = 4;
-const FX_PER_SECOND: f32 = 6.0;
+const FX_BURST: u32 = 8;
+const FX_PER_SECOND: f32 = 12.0;
 
 /// Funções do jogo usadas pelo mod. O autoteste confere que todas existem.
 pub const REQUIRED_FUNCTIONS: &[&FunctionRef] = &[
@@ -268,6 +268,10 @@ pub struct UeBridge {
     last_popup_check: Option<Instant>,
     /// Vom Server empfangener zlib-komprimierter Vollspielstand (v9), wartend auf `start_world`.
     pending_game_state: Option<Vec<u8>>,
+    /// Vom Server gemeldetes Charakter-Geschlecht (`0 = Male`, `1 = Female`) für `start_world`.
+    pending_gender: Option<u8>,
+    /// Letzte Prüfung auf hängengebliebenes `AController::IgnoreMoveInput` nach Cutscene/Login.
+    last_move_unlock_check: Option<Instant>,
 }
 
 impl std::fmt::Debug for UeBridge {
@@ -325,6 +329,8 @@ impl UeBridge {
             native_popup: None,
             last_popup_check: None,
             pending_game_state: None,
+            pending_gender: None,
+            last_move_unlock_check: None,
         }
     }
 
@@ -668,6 +674,19 @@ impl UeBridge {
         {
             debug!("cutscene não encerrada: {e:#}");
         }
+        if !calls::in_fast_travel_window()
+            && self.controlled_pawn() == Some(player)
+            && self
+                .last_move_unlock_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.last_move_unlock_check = Some(Instant::now());
+            if let Err(e) = self.on_game_thread("reset_move_input_lock", move |engine| {
+                entry::reset_move_input_lock_now(engine, player)
+            }) {
+                debug!("Prüfung auf Move-Input-Sperre fehlgeschlagen: {e:#}");
+            }
+        }
     }
 
     /// `CharacterMovementComponent` do personagem local: (modo cru, velocidade).
@@ -827,8 +846,17 @@ impl GameBridge for UeBridge {
                 }
             }
         });
+        let pending_gender = self.pending_gender;
         self.on_game_thread("start_world", move |engine| {
-            entry::start_world_now(engine, instance, root_level, title_seen, created, raw_game_db)
+            entry::start_world_now(
+                engine,
+                instance,
+                root_level,
+                title_seen,
+                created,
+                raw_game_db,
+                pending_gender,
+            )
         })
     }
 
@@ -1034,6 +1062,10 @@ impl GameBridge for UeBridge {
         self.pending_game_state = compressed;
     }
 
+    fn set_pending_gender(&mut self, gender: Option<u8>) {
+        self.pending_gender = gender;
+    }
+
     fn capture_game_state(&mut self) -> Option<Vec<u8>> {
         use std::io::Write as _;
 
@@ -1167,6 +1199,23 @@ impl GameBridge for UeBridge {
         if mine.is_empty() {
             return Vec::new();
         }
+        let mut distinct_classes = Vec::with_capacity(mine.len());
+        for r in &mine {
+            if !distinct_classes.contains(&r.tool_class) {
+                distinct_classes.push(r.tool_class);
+            }
+        }
+        // Beim Welteintritt / `LoadAllSlottedSpells` aktiviert `WandTool` alle ausgerüsteten
+        // `SpellTool`s in derselben Mikrosekunde (typisch 8–10 verschiedene Klassen in 1 Tick).
+        // Ein echter Spieler kann niemals >= 4 verschiedene Zauber im selben 33ms-Tick auslösen.
+        if distinct_classes.len() >= 4 {
+            debug!(
+                count = mine.len(),
+                distinct = distinct_classes.len(),
+                "WandTool-Equip-Burst beim Loadout ignoriert"
+            );
+            return Vec::new();
+        }
         let aim = self
             .player_controller()
             .and_then(|c| {
@@ -1192,7 +1241,7 @@ impl GameBridge for UeBridge {
                             start,
                             rot.pitch,
                             rot.yaw,
-                            3000.0,
+                            5500.0,
                         )
                     }
                     _ => None,
@@ -1445,6 +1494,9 @@ impl GameBridge for UeBridge {
     fn play_spell_effect(&mut self, visual: &SpellVisual) {
         let now = Instant::now();
         let key = Self::puppet_key(visual.caster);
+        // Puppet sofort zum Zielpunkt drehen & Cast-Animation sicherstellen (selbst wenn das VFX-Budget
+        // drosselt oder das Asset erst geladen wird!).
+        self.puppets.face_towards(key, visual.target_position, now);
         let (Some(caster), Some(pose)) = (self.puppets.actor(key), self.puppets.pose(key)) else {
             info!(
                 caster = ?visual.caster,
@@ -1455,6 +1507,33 @@ impl GameBridge for UeBridge {
         };
         if !self.fx_budget.take(now) {
             return;
+        }
+        // Falls das `BP_<Spell>Spell_C`-Blueprint auf diesem PC noch gar nicht im Speicher geladen
+        // war (weil der lokale Spieler diesen Zauber selbst noch nicht ausgerüstet hat), laden wir
+        // es einmalig auf der Game-Thread nach -> beide PCs erhalten 1:1 dieselben Original-Assets!
+        if !calls::in_fast_travel_window() {
+            let paths = self
+                .spell_fx
+                .blueprint_paths_to_load(&self.engine, &visual.effect);
+            if !paths.is_empty() {
+                let loaded_any = self
+                    .on_game_thread("load_spell_bp", move |engine| {
+                        if calls::is_fast_traveling_now(engine) {
+                            return Ok(false);
+                        }
+                        let mut any = false;
+                        for path in paths {
+                            if calls::load_class_now(engine, &path).is_ok() {
+                                any = true;
+                            }
+                        }
+                        Ok(any)
+                    })
+                    .unwrap_or(false);
+                if loaded_any {
+                    self.spell_fx.on_blueprints_loaded(&visual.effect);
+                }
+            }
         }
         let resolved = self.spell_fx.resolve_vfx(&self.engine, &visual.effect, now);
         if resolved.is_empty() {
@@ -1486,9 +1565,9 @@ impl GameBridge for UeBridge {
             .target_position
             .filter(|t| {
                 let d = t.distance(pose.position);
-                d > 40.0 && d < 5000.0
+                d > 40.0 && d < 6500.0
             })
-            .map(|t| Vec3::new(t.x, t.y, t.z + 25.0));
+            .map(|t| Vec3::new(t.x, t.y, t.z + 20.0));
         info!(
             caster = ?visual.caster,
             effect = %visual.effect,
@@ -1496,6 +1575,7 @@ impl GameBridge for UeBridge {
             has_proj = resolved.projectile.is_some(),
             impact = resolved.impact.len(),
             sfx = resolved.sfx.len(),
+            impact_sfx = resolved.impact_sfx.len(),
             fallback = resolved.fallback,
             has_flight = impact_loc.is_some(),
             "Fremdzauber-VFX geplant (Niagara/Particle + Flugbahn)"
@@ -1509,6 +1589,7 @@ impl GameBridge for UeBridge {
                 projectile: resolved.projectile,
                 impact: resolved.impact,
                 sfx: resolved.sfx,
+                impact_sfx: resolved.impact_sfx,
                 start: wand_loc,
                 end: impact_loc,
                 pitch,

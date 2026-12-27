@@ -201,6 +201,10 @@ pub trait GameBridge {
     /// (v9), der beim nächsten `start_world()` über `GameDBLoad` in den RAM geladen wird.
     fn set_pending_game_state(&mut self, _compressed: Option<Vec<u8>>) {}
 
+    /// Übergibt das Server-Geschlecht (`0 = Male`, `1 = Female`), damit `GenderRig` bereits im
+    /// `RootLevel` direkt vor `PhoenixOpenLevel("Overland")` gesetzt wird.
+    fn set_pending_gender(&mut self, _gender: Option<u8>) {}
+
     /// Exportiert den aktuellen In-Memory-Spielstand (`GameDBSave`, komprimiert mit zlib) für
     /// die Speicherung in der Server-Datenbank (v9).
     fn capture_game_state(&mut self) -> Option<Vec<u8>> {

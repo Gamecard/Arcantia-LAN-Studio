@@ -692,6 +692,8 @@ impl<'a> Client<'a> {
         self.last_clock_check = None;
         self.applied_weather = None;
         self.applied_frozen = None;
+        self.bridge
+            .set_pending_gender(crate::game::game_gender(welcome.character.appearance.gender));
         self.boot.on_welcome(welcome.character);
         if welcome.has_game_state && !reconnect {
             self.boot.wait_for_game_state(now);
@@ -1350,6 +1352,11 @@ impl<'a> Client<'a> {
                 continue;
             }
             // 1) Bekannter Server-Zauber (mit Schaden/Heilung), sofern Stufe ausreicht.
+            // Falls der Server-Schadens-Cooldown noch läuft (z. B. Schuss 2 & 3 der schnellen
+            // Linksklick-Combo bei 3 s Stupefy-Cooldown) oder ein reiner Boden-/Umgebungs-Punkt
+            // außerhalb von `spell.range` anvisiert wurde (würde sonst mit `OutOfRange` verworfen),
+            // fällt der Schuss nahtlos in Pfad 2) (`fx_*`) durch, damit Mitspieler JEDEN Schwung
+            // und JEDEN Einschlag sehen.
             if let Some(spell) = self.spells.resolve(&cast.game_spell)
                 && self.level >= spell.level_required
             {
@@ -1372,21 +1379,25 @@ impl<'a> Client<'a> {
                     let yaw = cast.aim.map_or(local.rotation.yaw, |a| a.yaw);
                     resolved = CastTarget::Point(forward_point(local.position, yaw, pitch, reach));
                 }
-                let Some(target) = protocol_target(spell, resolved) else {
-                    debug!(spell = %spell.id, "feitiço de dano sem alvo: não relatado");
-                    continue;
+                let point_out_of_range = match (resolved, self.last_local) {
+                    (CastTarget::Point(p), Some(local)) => {
+                        local.position.distance(p) > spell.range * 0.90
+                    }
+                    _ => false,
                 };
-                if !self.gate.allow(spell, now) {
+                if !point_out_of_range
+                    && let Some(target) = protocol_target(spell, resolved)
+                    && self.gate.allow(spell, now)
+                {
+                    info!(
+                        spell = %spell.id,
+                        game_spell = %cast.game_spell,
+                        ?target,
+                        "lokalen Zauber an Server gesendet"
+                    );
+                    self.net.cast_spell(spell.id.clone(), target);
                     continue;
                 }
-                info!(
-                    spell = %spell.id,
-                    game_spell = %cast.game_spell,
-                    ?target,
-                    "lokalen Zauber an Server gesendet"
-                );
-                self.net.cast_spell(spell.id.clone(), target);
-                continue;
             }
 
             // 2) Alle übrigen Spielzauber (BasicCast/StupefyHeavy, Accio, Levioso, Lumos,

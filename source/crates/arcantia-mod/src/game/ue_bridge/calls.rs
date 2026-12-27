@@ -90,8 +90,31 @@ pub(super) fn apply_look_now(engine: &Engine, actor: ObjectPtr, spec: &LookSpec)
     let mut id = engine.frame(&ccc::functions::GET_CHARACTER_ID)?;
     // SAFETY: game thread; o componente pertence ao ator vivo.
     unsafe { engine.invoke(component, &mut id) };
+    let registry_id = id.get::<FName>("OutCharacterID")?;
+
+    // Selbstvalidierender Gender-Fix auf `UCustomizableCharacterComponent` VOR `ReloadCharacter()`:
+    // In Build 1.0.2206568 liegt `CharacterName` bei +0xd0, `Type` ("Player") bei +0xd8 und
+    // `Gender` (`EGenderEnum`: 0 = Male, 1 = Female) bei +0xe0. Wir prüfen zuerst beide FNames,
+    // damit niemals ein unverifiziertes Offset beschrieben wird, und rufen KEIN synchrones
+    // `LoadFullBodyPreset(..., bForceSync=true)` dahinter auf.
+    let mut ccc_gender_fixed = false;
+    if let (Some(char_fname), Some(type_fname), Some(cur_gender)) = (
+        read_checked::<FName>(component + 0xd0),
+        read_checked::<FName>(component + 0xd8),
+        read_checked::<u8>(component + 0xe0),
+    ) && char_fname.comparison_index == registry_id.comparison_index
+        && cur_gender <= 2
+        // SAFETY: FName aus verifiziertem UCustomizableCharacterComponent.
+        && (unsafe { engine.names.resolve(type_fname) }).as_deref() == Some("Player")
+        && cur_gender != spec.gender
+    {
+        // SAFETY: game thread; Layout durch `CharacterName` + `Type == "Player"` bewiesen.
+        unsafe { write::<u8>(component + 0xe0, spec.gender) };
+        ccc_gender_fixed = true;
+    }
+
     let mut save = engine.frame(&functions::SAVE_AVATAR_LOOK)?;
-    save.set("RegistryId", id.get::<FName>("OutCharacterID")?)?;
+    save.set("RegistryId", registry_id)?;
     save.set_raw("AvatarPresetDefinitions", &definitions.as_tmap())?;
     let mut reload = engine.frame(&ccc::functions::RELOAD_CHARACTER)?;
     // SAFETY: game thread; `definitions` vive até o fim da chamada e o jogo só o lê
@@ -106,6 +129,7 @@ pub(super) fn apply_look_now(engine: &Engine, actor: ObjectPtr, spec: &LookSpec)
     info!(
         wanted = spec.gender,
         rig_ok,
+        ccc_gender_fixed,
         ok = save.get_bool("ReturnValue").unwrap_or(false),
         presets = ?spec.look.presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         "lokales Charakter-Aussehen & Geschlecht angewendet"
@@ -2084,7 +2108,9 @@ fn play_clip_now(
         // SAFETY: game thread; malha viva do boneco.
         unsafe { engine.invoke(mesh, &mut play) };
 
-        // Prüfen, ob PLAY_ANIMATION wirklich läuft; sonst explizit SingleNode + Override + Play erzwingen.
+        // Prüfen, ob PLAY_ANIMATION wirklich läuft; und bei `Clip::Cast` IMMER explizit Position
+        // auf Frame 0.0 zurückspulen + Play(false) erzwingen, damit auch schnelle Zauber-Combos
+        // (gleicher Cast-Clip mehrfach hintereinander!) jedes Mal sichtbar ab Frame 0 schwingen.
         let playing_after = engine
             .frame(&functions::IS_PLAYING)
             .ok()
@@ -2104,8 +2130,9 @@ fn play_clip_now(
             })
             .unwrap_or(0);
 
-        if !playing_after || mode_after != SINGLE_NODE {
-            if let Ok(mut sm) = engine.frame(&functions::SET_ANIMATION_MODE)
+        if kind == Clip::Cast || !playing_after || mode_after != SINGLE_NODE {
+            if mode_after != SINGLE_NODE
+                && let Ok(mut sm) = engine.frame(&functions::SET_ANIMATION_MODE)
                 && sm.set::<u8>("InAnimationMode", SINGLE_NODE).is_ok()
             {
                 // SAFETY: game thread; mesh vivo.

@@ -74,12 +74,25 @@ pub fn effect_class_candidates(effect: &str) -> Vec<String> {
     };
     if effect.starts_with("BP_") && effect.ends_with("_C") {
         push(effect.to_owned());
+        if effect.to_ascii_lowercase().contains("stupefy") {
+            push("BP_StupefySpell_C".to_owned());
+            push("BP_StupefyHeavySpell_C".to_owned());
+            push("BP_WandCastSpell_C".to_owned());
+            push("BP_WandCast_C".to_owned());
+        }
     } else {
         // O conteúdo do servidor usa a classe nativa (`ConfringoSpellTool`); o blueprint
         // instanciado pelo jogo é `BP_ConfringoSpell_C` (ambos no dump).
         let base = without_spell_suffix(effect);
         push(format!("BP_{base}Spell_C"));
         push(format!("BP_{base}_C"));
+        if base.eq_ignore_ascii_case("Stupefy") || base.eq_ignore_ascii_case("StupefyHeavy") {
+            push("BP_StupefySpell_C".to_owned());
+            push("BP_StupefyHeavySpell_C".to_owned());
+            push("BP_StupefyHeavy_C".to_owned());
+            push("BP_WandCastSpell_C".to_owned());
+            push("BP_WandCast_C".to_owned());
+        }
     }
     out
 }
@@ -334,7 +347,7 @@ impl CastGate {
     }
 
     pub fn allow_visual(&mut self, id: &str, now: Instant) -> bool {
-        self.allow_id(id, Duration::from_millis(300), now)
+        self.allow_id(id, Duration::from_millis(180), now)
     }
 
     fn allow_id(&mut self, id: &str, cooldown: Duration, now: Instant) -> bool {

@@ -20,11 +20,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
-use arcantia_sdk::{persistentdata, phoenix, rootlevel};
+use arcantia_sdk::{engine, persistentdata, phoenix, rootlevel};
 use tracing::{debug, info, warn};
 
 use super::calls::{block_saves_now, cdo, in_fast_travel_window, is_character_loading_now, is_fast_traveling_now};
 use crate::ue::call::UeString;
+use crate::ue::memory::read_checked;
 use crate::ue::{Engine, ObjectPtr, hooks};
 
 /// Temporärer Slot-Name für `UPersistentData::GameDBSave` / `GameDBLoad` (wird nach jeder
@@ -62,14 +63,15 @@ pub(super) const PERSISTENT_DATA_GAME_DB_LOAD: arcantia_sdk::FunctionRef =
         flags: "Final|Exec|Native|Public",
     };
 
-fn save_games_root() -> Option<PathBuf> {
-    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
-    Some(
-        PathBuf::from(local_app_data)
-            .join("Hogwarts Legacy")
-            .join("Saved")
-            .join("SaveGames"),
-    )
+fn save_games_roots() -> Vec<PathBuf> {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let base = PathBuf::from(local_app_data);
+    vec![
+        base.join("Hogwarts Legacy").join("Saved").join("SaveGames"),
+        base.join("Phoenix").join("Saved").join("SaveGames"),
+    ]
 }
 
 fn find_sav_in_save_games(file_name: &str) -> Option<PathBuf> {
@@ -81,21 +83,24 @@ fn find_sav_in_save_games(file_name: &str) -> Option<PathBuf> {
             return Some(direct);
         }
     }
-    let root = save_games_root()?;
-    let direct = root.join(file_name);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let entries = std::fs::read_dir(&root).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            let candidate = p.join(file_name);
-            if candidate.is_file() {
-                if let Ok(mut guard) = GAME_SAVE_DIR.lock() {
-                    *guard = Some(p);
+    for root in save_games_roots() {
+        let direct = root.join(file_name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let candidate = p.join(file_name);
+                if candidate.is_file() {
+                    if let Ok(mut guard) = GAME_SAVE_DIR.lock() {
+                        *guard = Some(p);
+                    }
+                    return Some(candidate);
                 }
-                return Some(candidate);
             }
         }
     }
@@ -290,6 +295,7 @@ pub(super) fn start_world_now(
     title_seen: bool,
     created: bool,
     saved_game_db: Option<Vec<u8>>,
+    pending_gender: Option<u8>,
 ) -> Result<()> {
     use phoenix::phoenix_game_instance::functions;
 
@@ -312,6 +318,23 @@ pub(super) fn start_world_now(
             && let Err(e) = import_game_db_raw_now(engine, &raw_db)
         {
             warn!("Server-Vollspielstand konnte nicht geladen werden (starte mit Basis-Zustand): {e:#}");
+        }
+        // Geschlecht & Körper-Rig bereits VOR `PhoenixOpenLevel("Overland")` setzen, damit
+        // `ABiped_Player` beim Spawnen in Overland direkt mit dem weiblichen/männlichen Rig
+        // konstruiert wird (auch auf PCs ohne lokalen weiblichen Singleplayer-Charakter).
+        if let Some(gender) = pending_gender {
+            if let Ok(mgr) = cdo(engine, phoenix::avatar_presets_manager::FULL_NAME)
+                && let Ok(mut rig) =
+                    engine.frame(&phoenix::avatar_presets_manager::functions::SET_PLAYER_GENDER_RIG)
+                && rig.set::<u8>("NewGenderRig", gender).is_ok()
+            {
+                // SAFETY: game thread; statische Methode auf CDO.
+                unsafe { engine.invoke(mgr, &mut rig) };
+                let ok = rig.get_bool("ReturnValue").unwrap_or(false);
+                info!(gender, ok, "SetPlayerGenderRig vor Overland-Laden angewendet");
+            }
+            let ui = engine.first_instance(phoenix::ui_manager::FULL_NAME);
+            set_gender_and_voice_now(engine, ui, gender);
         }
     }
     let mut playing = engine.frame(&functions::SET_PLAYING_FROM_FRONTEND)?;
@@ -355,6 +378,159 @@ pub(super) fn open_creator_now(engine: &Engine, root_level: ObjectPtr) -> Result
     Ok(())
 }
 
+const CONTROLLER_IS_MOVE_INPUT_IGNORED: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Engine.Controller.IsMoveInputIgnored",
+    owner: "Engine.Controller",
+    name: "IsMoveInputIgnored",
+    signature: "bool IsMoveInputIgnored()",
+    flags: "Native|Public|BlueprintCallable|BlueprintPure|Const",
+};
+
+const CONTROLLER_RESET_IGNORE_INPUT_FLAGS: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Engine.Controller.ResetIgnoreInputFlags",
+    owner: "Engine.Controller",
+    name: "ResetIgnoreInputFlags",
+    signature: "void ResetIgnoreInputFlags()",
+    flags: "Native|Public|BlueprintCallable",
+};
+
+const GAMELOGIC_COMPONENT_CLASS: &str = "GameLogicRuntime.GameLogicComponent";
+
+const GAMELOGIC_GET_INT32_ON_ACTOR: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function GameLogicRuntime.GameLogicComponent.GetInt32Variable_OnActor",
+    owner: GAMELOGIC_COMPONENT_CLASS,
+    name: "GetInt32Variable_OnActor",
+    signature: "int32_t GetInt32Variable_OnActor(struct AActor* InActor, struct FName_GameLogicVarInt32 Int32VarName)",
+    flags: "Final|Native|Static|Public|BlueprintCallable",
+};
+
+const GAMELOGIC_SET_INT32_ON_ACTOR: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function GameLogicRuntime.GameLogicComponent.SetInt32Variable_OnActor",
+    owner: GAMELOGIC_COMPONENT_CLASS,
+    name: "SetInt32Variable_OnActor",
+    signature: "void SetInt32Variable_OnActor(struct AActor* InActor, struct FName_GameLogicVarInt32 Int32VarName, int32_t Value)",
+    flags: "Final|Native|Static|Public|BlueprintCallable",
+};
+
+const BIPED_POP_DISABLE_STACK: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.Biped_Player.PopDisableStack",
+    owner: "Phoenix.Biped_Player",
+    name: "PopDisableStack",
+    signature: "void PopDisableStack(struct FName_GameLogicVarInt32 StackName)",
+    flags: "Native|Event|Public|BlueprintCallable|BlueprintEvent",
+};
+
+/// Bewegungs-DisableStacks in `UContextFilterComponent -> UGameLogicObject`, die durch
+/// abgebrochene Story-Szenen (`WEK_01` / `M_WEK_01_WakeUp`) > 0 hängen bleiben können
+/// (im Live-RAM nachgewiesen: `MovingDisabledStack = 1`, `JumpingDisabledStack = 2`,
+/// `DodgingDisabledStack = 2` → `Move = 0`, `Jump = 0`, während Zaubern funktioniert).
+const MOVEMENT_DISABLE_STACKS: &[&str] = &[
+    "MovingDisabledStack",
+    "JumpingDisabledStack",
+    "DodgingDisabledStack",
+    "SprintingDisabledStack",
+    "DisableAllStack",
+    "ContextualInputDisabledStack",
+];
+
+/// Hebt hängengebliebene Bewegungssperren nach abgebrochenen Story-Cutscenes (`WEK_01`) sowohl
+/// auf `AController::IgnoreMoveInput` als auch auf den `GameLogic`-DisableStacks
+/// (`MovingDisabledStack`, `JumpingDisabledStack`, `DodgingDisabledStack` usw.) sauber über
+/// native Engine-Funktionen auf.
+pub(super) fn reset_move_input_lock_now(engine: &Engine, player: ObjectPtr) -> Result<bool> {
+    if !engine.is_live(player) {
+        return Ok(false);
+    }
+    let mut unlocked_any = false;
+
+    if let Some(ctrl) = read_checked::<usize>(player + engine::pawn::offsets::CONTROLLER)
+        .filter(|p| *p != 0 && engine.is_live(*p))
+        && let Ok(mut check) = engine.frame(&CONTROLLER_IS_MOVE_INPUT_IGNORED)
+    {
+        // SAFETY: game thread; ctrl ist der lebende APlayerController des Spielers.
+        unsafe { engine.invoke(ctrl, &mut check) };
+        if check.get_bool("ReturnValue").unwrap_or(false)
+            && let Ok(mut reset) = engine.frame(&CONTROLLER_RESET_IGNORE_INPUT_FLAGS)
+        {
+            // SAFETY: game thread; ctrl lebt.
+            unsafe { engine.invoke(ctrl, &mut reset) };
+            info!(
+                controller = format_args!("0x{ctrl:x}"),
+                "Bewegungssperre (Controller.IgnoreMoveInput) nach Cutscene/Welteintritt aufgehoben"
+            );
+            unlocked_any = true;
+        }
+    }
+
+    // GameLogic-DisableStacks nur zurücksetzen, wenn der Spieler nicht aktiv in einer Cutscene ist.
+    let in_cinematic =
+        read_checked::<u8>(player + phoenix::biped_player::offsets::IN_CINEMATIC).unwrap_or(0) != 0;
+    if !in_cinematic
+        && let Ok(gl_cdo) = cdo(engine, GAMELOGIC_COMPONENT_CLASS)
+    {
+        for &stack_name in MOVEMENT_DISABLE_STACKS {
+            // SAFETY: game thread (contrato do módulo).
+            let Ok(fname) = (unsafe { engine.make_name(stack_name) }) else {
+                continue;
+            };
+            let Ok(mut get_f) = engine.frame(&GAMELOGIC_GET_INT32_ON_ACTOR) else {
+                continue;
+            };
+            if get_f.set("InActor", player).is_err()
+                || get_f.set("Int32VarName", fname).is_err()
+            {
+                continue;
+            }
+            // SAFETY: game thread; statische Methode auf CDO; player lebt.
+            unsafe { engine.invoke(gl_cdo, &mut get_f) };
+            let before = get_f.get::<i32>("ReturnValue").unwrap_or(0);
+            if before <= 0 {
+                continue;
+            }
+
+            // Erst sauber per `Biped_Player.PopDisableStack` abbauen.
+            for _ in 0..before.min(8) {
+                if let Ok(mut pop_f) = engine.frame(&BIPED_POP_DISABLE_STACK)
+                    && pop_f.set("StackName", fname).is_ok()
+                {
+                    // SAFETY: game thread; player ist lebender ABiped_Player.
+                    unsafe { engine.invoke(player, &mut pop_f) };
+                }
+            }
+
+            // Prüfen & ggf. hart per `SetInt32Variable_OnActor(..., 0)` auf 0 setzen.
+            let mut after = before;
+            if let Ok(mut verify_f) = engine.frame(&GAMELOGIC_GET_INT32_ON_ACTOR)
+                && verify_f.set("InActor", player).is_ok()
+                && verify_f.set("Int32VarName", fname).is_ok()
+            {
+                // SAFETY: game thread; statische Methode auf CDO.
+                unsafe { engine.invoke(gl_cdo, &mut verify_f) };
+                after = verify_f.get::<i32>("ReturnValue").unwrap_or(0);
+            }
+            if after != 0
+                && let Ok(mut set_f) = engine.frame(&GAMELOGIC_SET_INT32_ON_ACTOR)
+                && set_f.set("InActor", player).is_ok()
+                && set_f.set("Int32VarName", fname).is_ok()
+                && set_f.set::<i32>("Value", 0).is_ok()
+            {
+                // SAFETY: game thread; statische Methode auf CDO.
+                unsafe { engine.invoke(gl_cdo, &mut set_f) };
+                after = 0;
+            }
+            info!(
+                stack = stack_name,
+                before,
+                after,
+                "Bewegungs-DisableStack auf lokalem Spieler aufgehoben"
+            );
+            unlocked_any = true;
+        }
+    }
+
+    Ok(unlocked_any)
+}
+
 /// Devolve o controle ao jogador: sem a história, o jogo às vezes deixa o personagem preso em
 /// modo de cutscene logo depois de um jogo novo.
 pub(super) fn leave_cinematic_now(engine: &Engine, player: ObjectPtr) -> Result<()> {
@@ -365,6 +541,7 @@ pub(super) fn leave_cinematic_now(engine: &Engine, player: ObjectPtr) -> Result<
     // SAFETY: game thread; o chamador conferiu que o personagem está vivo.
     unsafe { engine.invoke(player, &mut frame) };
     debug!("personagem tirado do modo de cutscene");
+    let _ = reset_move_input_lock_now(engine, player);
     Ok(())
 }
 
