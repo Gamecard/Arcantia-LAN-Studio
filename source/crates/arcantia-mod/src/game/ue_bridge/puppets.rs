@@ -23,6 +23,7 @@ use arcantia_protocol::{
 use tracing::{debug, info, warn};
 
 use super::calls::{self, CachedClip, ClipKey, Clips, Dress, LookSpec};
+use super::spells::{VfxKind, VfxRef};
 use crate::game::game_gender;
 use crate::sync::anim::{
     Clip, NominalSpeeds, PuppetMotion, VelocityEstimator, entity_motion, movement_mode,
@@ -59,6 +60,10 @@ const ANIM_SETTLE: Duration = Duration::from_millis(400);
 const BROOM_Z_OFFSET: f32 = -28.0;
 /// Bevorzugte Besen-Blueprint-Klassen für die visuelle Darstellung fliegender Mitspieler.
 const BROOM_CLASSES: [&str; 2] = ["BP_FlyingBroomProp_C", "BP_FlyingBroomCapsule_C"];
+/// Bevorzugte Zauberstab-Blueprint-Klassen für die sichtbare Darstellung in der Hand von Mitspielern.
+const WAND_CLASSES: [&str; 2] = ["BP_CustomizableWand_C", "BP_PlayerWand_SR_C"];
+/// Wartezeit nach einem fehlgeschlagenen/verschobenen Zauberstab-Spawn-Versuch (z. B. Mesh lädt noch).
+const WAND_RETRY: Duration = Duration::from_millis(500);
 
 /// Quem o boneco representa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -95,14 +100,33 @@ impl Pose {
     }
 }
 
-/// Efeito visual de feitiço a disparar.
+/// Efeito visual de feitiço a disparar (direktes Niagara/Particle + fliegendes Projektil + Einschlag).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct FxOp {
-    pub assets: Vec<ObjectPtr>,
+    pub id: u64,
     pub caster: ObjectPtr,
-    pub location: Vec3,
+    pub wand: Option<ObjectPtr>,
+    pub muzzle: Vec<VfxRef>,
+    pub projectile: Option<VfxRef>,
+    pub impact: Vec<VfxRef>,
+    pub sfx: Vec<VfxRef>,
+    pub start: Vec3,
+    pub end: Option<Vec3>,
     pub pitch: f32,
     pub yaw: f32,
+}
+
+/// Aktives fliegendes Projektil-Niagara-Component (wird pro Tick von `start` nach `end` bewegt).
+#[derive(Debug, Clone)]
+struct ActiveProjectile {
+    id: u64,
+    comp: Option<(ObjectPtr, (u32, u32))>,
+    start: Vec3,
+    end: Vec3,
+    started: Instant,
+    duration: Duration,
+    impact: Vec<VfxRef>,
+    yaw: f32,
 }
 
 /// Classe do boneco: já carregada (mit FName-Identität gegen GC-Recycling), ou um caminho (`/Game/...`).
@@ -150,6 +174,20 @@ enum Op {
         class: ClassRef,
         pose: Pose,
     },
+    SpawnWand {
+        key: PuppetKey,
+        actor: ObjectPtr,
+        class: ClassRef,
+        style: String,
+    },
+    UpdateWand {
+        key: PuppetKey,
+        actor: ObjectPtr,
+        wand: ObjectPtr,
+        style: Option<String>,
+        hidden: Option<bool>,
+        reattach: bool,
+    },
     Move {
         key: PuppetKey,
         actor: ObjectPtr,
@@ -162,6 +200,17 @@ enum Op {
         paths: Vec<String>,
     },
     Fx(FxOp),
+    MoveFx {
+        comp: ObjectPtr,
+        name: (u32, u32),
+        location: Vec3,
+    },
+    FinishFx {
+        comp: Option<(ObjectPtr, (u32, u32))>,
+        impact: Vec<VfxRef>,
+        location: Vec3,
+        yaw: f32,
+    },
 }
 
 impl Op {
@@ -170,15 +219,18 @@ impl Op {
         match self {
             Op::Destroy { .. } | Op::Kill { .. } => 0,
             Op::Look { .. } | Op::Outfit { .. } | Op::Health { .. } | Op::LoadHumanIdle { .. } => 1,
-            Op::Spawn { .. } | Op::SpawnBroom { .. } => 2,
-            Op::Fx(_) => 3,
+            Op::Spawn { .. }
+            | Op::SpawnBroom { .. }
+            | Op::SpawnWand { .. }
+            | Op::UpdateWand { .. } => 2,
+            Op::Fx(_) | Op::MoveFx { .. } | Op::FinishFx { .. } => 3,
             Op::Move { .. } => 4,
         }
     }
 }
 
 /// Resposta da game thread.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Feedback {
     Spawned {
         key: PuppetKey,
@@ -191,6 +243,14 @@ enum Feedback {
     BroomLost {
         key: PuppetKey,
     },
+    WandSpawned {
+        key: PuppetKey,
+        wand: Option<ObjectPtr>,
+        style: String,
+    },
+    WandLost {
+        key: PuppetKey,
+    },
     Lost {
         key: PuppetKey,
     },
@@ -201,6 +261,12 @@ enum Feedback {
     /// Entspannte Steh-Animation (`Hu_BM_Idle_Casual_Loop_anm` o. ä.) auf der Game-Thread geladen.
     HumanIdleLoaded {
         ptr: ObjectPtr,
+    },
+    /// Fliegendes Projektil-Niagara-Component wurde gespawnt.
+    ProjectileSpawned {
+        id: u64,
+        comp: ObjectPtr,
+        name: (u32, u32),
     },
 }
 
@@ -255,6 +321,14 @@ pub(super) struct Puppets {
     player_brooms: HashMap<PuppetKey, ObjectPtr>,
     /// Laufende Besen-Spawns (verhindert doppelte Besen-Spawns pro Spieler).
     broom_spawning: HashSet<PuppetKey>,
+    /// Visuelle Zauberstäbe in der rechten Hand von Remote-Spielern `(wand_actor, style, hidden)`.
+    player_wands: HashMap<PuppetKey, (ObjectPtr, String, bool)>,
+    /// Laufende Zauberstab-Spawns (verhindert doppelte Spawns pro Spieler).
+    wand_spawning: HashSet<PuppetKey>,
+    /// Drosselung nach verschobenem Zauberstab-Spawn (z. B. Charakter-Mesh lädt noch).
+    wand_retry_at: HashMap<PuppetKey, Instant>,
+    /// Synchronisierter Zauberstab-Stil (`Arc_Wand`) pro Remote-Spieler.
+    player_wand_styles: HashMap<PlayerId, String>,
     /// Letzter GObjects-Scan nach einer echten Besen-Flug-`AnimSequence`.
     broom_clip_scanned: Option<Instant>,
     /// Wurde bereits eine echte Besen-Flug-Animation (nicht nur Fall-Fallback) gefunden?
@@ -276,6 +350,9 @@ pub(super) struct Puppets {
     clip_scans: HashMap<String, ClipScan>,
     /// Golpes em andamento: até quando.
     attacks: HashMap<PuppetKey, Instant>,
+    /// Laufende fliegende Zauber-Projektile (werden pro Tick Richtung Ziel bewegt).
+    projectiles: Vec<ActiveProjectile>,
+    next_fx_id: u64,
     bodies: Vec<Body>,
     puppet_class: String,
     collision: bool,
@@ -303,6 +380,10 @@ impl Puppets {
             player_outfits: HashMap::new(),
             player_brooms: HashMap::new(),
             broom_spawning: HashSet::new(),
+            player_wands: HashMap::new(),
+            wand_spawning: HashSet::new(),
+            wand_retry_at: HashMap::new(),
+            player_wand_styles: HashMap::new(),
             broom_clip_scanned: None,
             broom_clip_found: false,
             turn: 0,
@@ -318,6 +399,8 @@ impl Puppets {
             idle_load_requested: false,
             clip_scans: HashMap::new(),
             attacks: HashMap::new(),
+            projectiles: Vec::new(),
+            next_fx_id: 1,
             bodies: Vec::new(),
             puppet_class,
             collision,
@@ -334,6 +417,7 @@ impl Puppets {
         self.key_of(actor).is_some()
             || self.bodies.iter().any(|b| b.actor == actor)
             || self.player_brooms.values().any(|&b| b == actor)
+            || self.player_wands.values().any(|(w, _, _)| *w == actor)
     }
 
     pub fn actor(&self, key: PuppetKey) -> Option<ObjectPtr> {
@@ -348,6 +432,9 @@ impl Puppets {
 
     pub fn player_joined(&mut self, info: &PlayerInfo) {
         if let Some(ref outfit) = info.outfit {
+            if let Some(style) = calls::extract_wand_style(outfit) {
+                self.player_wand_styles.insert(info.player_id, style);
+            }
             self.player_outfits.insert(info.player_id, outfit.clone());
         }
         let outfit = self.player_outfits.get(&info.player_id).cloned();
@@ -366,6 +453,24 @@ impl Puppets {
     }
 
     pub fn player_outfit(&mut self, player_id: PlayerId, outfit: CharacterOutfit) {
+        if let Some(style) = calls::extract_wand_style(&outfit) {
+            self.player_wand_styles.insert(player_id, style.clone());
+            let key = PuppetKey::Player(player_id);
+            if let Some(actor) = self.registry.actor(key).map(|a| a as ObjectPtr)
+                && let Some((wand, current_style, _)) = self.player_wands.get_mut(&key)
+                && *current_style != style
+            {
+                *current_style = style.clone();
+                self.ops.push(Op::UpdateWand {
+                    key,
+                    actor,
+                    wand: *wand,
+                    style: Some(style),
+                    hidden: None,
+                    reattach: false,
+                });
+            }
+        }
         if self.player_outfits.get(&player_id) == Some(&outfit) {
             return;
         }
@@ -378,11 +483,22 @@ impl Puppets {
                 actor,
                 outfit,
             });
+            if let Some(&(wand, _, _)) = self.player_wands.get(&key) {
+                self.ops.push(Op::UpdateWand {
+                    key,
+                    actor,
+                    wand,
+                    style: None,
+                    hidden: None,
+                    reattach: true,
+                });
+            }
         }
     }
 
     pub fn player_left(&mut self, player_id: PlayerId) {
         self.player_outfits.remove(&player_id);
+        self.player_wand_styles.remove(&player_id);
         self.forget(PuppetKey::Player(player_id));
     }
 
@@ -492,6 +608,7 @@ impl Puppets {
         }
         self.sent.remove(&key);
         self.despawn_broom(key);
+        self.despawn_wand(key);
         self.registry.actor_lost(key);
     }
 
@@ -501,6 +618,84 @@ impl Puppets {
         self.broom_spawning.remove(&key);
         if let Some(broom) = self.player_brooms.remove(&key) {
             self.ops.push(Op::Destroy { actor: broom });
+        }
+    }
+
+    fn despawn_wand(&mut self, key: PuppetKey) {
+        self.wand_spawning.remove(&key);
+        self.wand_retry_at.remove(&key);
+        if let Some((wand, _, _)) = self.player_wands.remove(&key) {
+            self.ops.push(Op::Destroy { actor: wand });
+        }
+    }
+
+    /// Stellt sicher, dass jeder Remote-Spieler einen sichtbaren Zauberstab in der rechten Hand
+    /// hält (während des Besenflugs ausgeblendet).
+    fn ensure_wand_for(
+        &mut self,
+        key: PuppetKey,
+        actor: ObjectPtr,
+        is_flying: bool,
+        now: Instant,
+    ) {
+        let PuppetKey::Player(pid) = key else {
+            return;
+        };
+        if let Some((wand, current_style, hidden)) = self.player_wands.get_mut(&key) {
+            let wanted_style = self.player_wand_styles.get(&pid).cloned();
+            let style_update = wanted_style
+                .as_ref()
+                .filter(|s| *s != current_style)
+                .cloned();
+            let hidden_update = (*hidden != is_flying).then_some(is_flying);
+            if style_update.is_some() || hidden_update.is_some() {
+                if let Some(ref s) = style_update {
+                    *current_style = s.clone();
+                }
+                if let Some(h) = hidden_update {
+                    *hidden = h;
+                }
+                self.ops.push(Op::UpdateWand {
+                    key,
+                    actor,
+                    wand: *wand,
+                    style: style_update,
+                    hidden: hidden_update,
+                    reattach: false,
+                });
+            }
+            return;
+        }
+        if self.wand_spawning.contains(&key)
+            || calls::in_fast_travel_window()
+            || self.wand_retry_at.get(&key).is_some_and(|at| now < *at)
+        {
+            return;
+        }
+        // Kurz warten bis das neue Puppet-Mesh fertig geladen ist.
+        if self
+            .spawned_at
+            .get(&key)
+            .is_some_and(|t| now.saturating_duration_since(*t) < ANIM_SETTLE)
+        {
+            return;
+        }
+        let class = WAND_CLASSES
+            .iter()
+            .find_map(|name| self.resolve_class(name, now));
+        if let Some(class) = class {
+            let style = self
+                .player_wand_styles
+                .get(&pid)
+                .cloned()
+                .unwrap_or_else(calls::default_wand_style);
+            self.wand_spawning.insert(key);
+            self.ops.push(Op::SpawnWand {
+                key,
+                actor,
+                class,
+                style,
+            });
         }
     }
 
@@ -603,6 +798,7 @@ impl Puppets {
         self.reapply_look_at.remove(&key);
         self.attacks.remove(&key);
         self.despawn_broom(key);
+        self.despawn_wand(key);
         if let Some(actor) = self.registry.forget(key) {
             self.ops.push(Op::Destroy {
                 actor: actor as ObjectPtr,
@@ -619,6 +815,10 @@ impl Puppets {
         self.reapply_look_at.clear();
         self.player_brooms.clear();
         self.broom_spawning.clear();
+        self.player_wands.clear();
+        self.wand_spawning.clear();
+        self.wand_retry_at.clear();
+        self.projectiles.clear();
         self.on_fast_travel();
         self.bodies.clear();
     }
@@ -654,6 +854,12 @@ impl Puppets {
             self.ops.push(Op::Destroy { actor: broom });
         }
         self.broom_spawning.clear();
+        for (_, (wand, _, _)) in self.player_wands.drain() {
+            self.ops.push(Op::Destroy { actor: wand });
+        }
+        self.wand_spawning.clear();
+        self.wand_retry_at.clear();
+        self.player_wand_styles.clear();
         self.broom_clip_scanned = None;
         self.broom_clip_found = false;
         self.poses.clear();
@@ -665,12 +871,70 @@ impl Puppets {
         self.reapply_look_at.clear();
         self.player_outfits.clear();
         self.attacks.clear();
+        self.projectiles.clear();
         self.remove_bodies(|_| true);
         self.flush(world_context);
     }
 
-    pub fn push_fx(&mut self, fx: FxOp) {
+    pub fn push_fx(&mut self, mut fx: FxOp, now: Instant) {
+        let id = self.next_fx_id;
+        self.next_fx_id = self.next_fx_id.wrapping_add(1).max(1);
+        fx.id = id;
+        if fx.wand.is_none()
+            && let Some(key) = self.key_of(fx.caster)
+            && let Some(&(wand, _, false)) = self.player_wands.get(&key)
+        {
+            fx.wand = Some(wand);
+        }
+        if let Some(end) = fx.end {
+            let dist = fx.start.distance(end);
+            let secs = (dist / 3200.0).clamp(0.14, 0.55);
+            if self.projectiles.len() < 16 {
+                self.projectiles.push(ActiveProjectile {
+                    id,
+                    comp: None,
+                    start: fx.start,
+                    end,
+                    started: now,
+                    duration: Duration::from_secs_f32(secs),
+                    impact: fx.impact.clone(),
+                    yaw: (fx.yaw + 180.0) % 360.0,
+                });
+            }
+        }
         self.ops.push(Op::Fx(fx));
+    }
+
+    fn tick_projectiles(&mut self, now: Instant) {
+        let mut idx = 0;
+        while idx < self.projectiles.len() {
+            let elapsed = now.saturating_duration_since(self.projectiles[idx].started);
+            if elapsed >= self.projectiles[idx].duration {
+                let p = self.projectiles.swap_remove(idx);
+                self.ops.push(Op::FinishFx {
+                    comp: p.comp,
+                    impact: p.impact,
+                    location: p.end,
+                    yaw: p.yaw,
+                });
+            } else {
+                let p = &self.projectiles[idx];
+                if let Some((comp, name)) = p.comp {
+                    let t = (elapsed.as_secs_f32() / p.duration.as_secs_f32()).clamp(0.0, 1.0);
+                    let loc = Vec3::new(
+                        p.start.x + (p.end.x - p.start.x) * t,
+                        p.start.y + (p.end.y - p.start.y) * t,
+                        p.start.z + (p.end.z - p.start.z) * t,
+                    );
+                    self.ops.push(Op::MoveFx {
+                        comp,
+                        name,
+                        location: loc,
+                    });
+                }
+                idx += 1;
+            }
+        }
     }
 
     /// Movimento/criação do boneco `key` com a pose nova.
@@ -710,6 +974,16 @@ impl Puppets {
                     actor,
                     dress,
                 });
+                if let Some(&(wand, _, _)) = self.player_wands.get(&key) {
+                    self.ops.push(Op::UpdateWand {
+                        key,
+                        actor,
+                        wand,
+                        style: None,
+                        hidden: None,
+                        reattach: true,
+                    });
+                }
             }
             let entity_arch = match &desired {
                 Desired::Entity { archetype, .. } => {
@@ -730,6 +1004,9 @@ impl Puppets {
                 self.ensure_broom_for(key, actor, pose, now);
             } else if matches!(key, PuppetKey::Player(_)) {
                 self.despawn_broom(key);
+            }
+            if matches!(key, PuppetKey::Player(_)) {
+                self.ensure_wand_for(key, actor, is_flying_player, now);
             }
             let broom = if is_flying_player {
                 self.player_brooms.get(&key).copied()
@@ -1127,6 +1404,7 @@ impl Puppets {
     /// Resultados da game thread.
     pub fn drain_feedback(&mut self, now: Instant) {
         self.remove_bodies(|body| now >= body.until);
+        self.tick_projectiles(now);
         while let Ok(feedback) = self.feedback_rx.try_recv() {
             match feedback {
                 Feedback::Spawned { key, actor } => {
@@ -1181,12 +1459,56 @@ impl Puppets {
                     self.player_brooms.remove(&key);
                     self.broom_spawning.remove(&key);
                 }
+                Feedback::WandSpawned { key, wand, style } => {
+                    self.wand_spawning.remove(&key);
+                    let still_alive =
+                        self.registry.actor(key).is_some() && !self.defeated.contains(&key);
+                    match (wand, still_alive) {
+                        (Some(w), true) => {
+                            let is_flying = self
+                                .poses
+                                .get(&key)
+                                .is_some_and(|p| p.motion.movement_mode == movement_mode::FLYING);
+                            if let Some((old, _, _)) =
+                                self.player_wands.insert(key, (w, style, is_flying))
+                                && old != w
+                            {
+                                self.ops.push(Op::Destroy { actor: old });
+                            }
+                            if is_flying
+                                && let Some(actor) = self.registry.actor(key).map(|a| a as ObjectPtr)
+                            {
+                                self.ops.push(Op::UpdateWand {
+                                    key,
+                                    actor,
+                                    wand: w,
+                                    style: None,
+                                    hidden: Some(true),
+                                    reattach: false,
+                                });
+                            }
+                        }
+                        (Some(w), false) => {
+                            self.ops.push(Op::Destroy { actor: w });
+                        }
+                        (None, true) => {
+                            self.wand_retry_at.insert(key, now + WAND_RETRY);
+                        }
+                        (None, false) => {}
+                    }
+                }
+                Feedback::WandLost { key } => {
+                    self.player_wands.remove(&key);
+                    self.wand_spawning.remove(&key);
+                    self.wand_retry_at.insert(key, now + WAND_RETRY);
+                }
                 Feedback::Lost { key } => {
                     debug!(?key, "boneco destruído pelo jogo; será recriado");
                     self.sent.remove(&key);
                     self.spawned_at.remove(&key);
                     self.reapply_look_at.remove(&key);
                     self.despawn_broom(key);
+                    self.despawn_wand(key);
                     self.registry.actor_lost(key);
                 }
                 Feedback::Skipped { key } => {
@@ -1205,6 +1527,11 @@ impl Puppets {
                         Arc::make_mut(&mut self.clips)
                             .insert((ClipKey::Skeleton(skel), Clip::Idle), CachedClip { ptr, name });
                         self.sent.clear();
+                    }
+                }
+                Feedback::ProjectileSpawned { id, comp, name } => {
+                    if let Some(p) = self.projectiles.iter_mut().find(|p| p.id == id) {
+                        p.comp = Some((comp, name));
                     }
                 }
             }
@@ -1375,20 +1702,123 @@ fn execute(
                 }
             }
             Op::Fx(fx) => {
-                if !engine.is_live(fx.caster) {
+                let world_ctx = context
+                    .filter(|c| engine.is_live(*c))
+                    .or_else(|| engine.is_live(fx.caster).then_some(fx.caster));
+                let Some(world_ctx) = world_ctx else {
                     continue;
+                };
+                let spawn_one = |v: VfxRef, loc: Vec3, pitch: f32, yaw: f32, scale: f32| -> ObjectPtr {
+                    if !engine.is_live(v.ptr) || calls::object_name(v.ptr) != Some(v.name) {
+                        return 0;
+                    }
+                    let res = match v.kind {
+                        VfxKind::Niagara => calls::spawn_niagara_at_now(
+                            engine, world_ctx, v.ptr, loc, pitch, yaw, scale,
+                        ),
+                        VfxKind::Particle => calls::spawn_emitter_at_now(
+                            engine, world_ctx, v.ptr, loc, pitch, yaw, scale,
+                        ),
+                        VfxKind::MultiFx2 => {
+                            let target = if engine.is_live(fx.caster) {
+                                fx.caster
+                            } else {
+                                world_ctx
+                            };
+                            calls::spawn_fx_now(engine, v.ptr, target, target, loc, pitch, yaw)
+                                .map(|_| 0)
+                        }
+                    };
+                    match res {
+                        Ok(comp) => comp,
+                        Err(e) => {
+                            warn!(kind = ?v.kind, "Zauber-VFX Spawn fehlgeschlagen: {e:#}");
+                            0
+                        }
+                    }
+                };
+
+                let start_loc = fx
+                    .wand
+                    .and_then(|w| calls::wand_tip_location_now(engine, w))
+                    .unwrap_or(fx.start);
+                let mut spawned_visual = 0usize;
+                for &v in &fx.muzzle {
+                    if spawn_one(v, start_loc, fx.pitch, fx.yaw, 1.2) != 0 {
+                        spawned_visual += 1;
+                    }
                 }
-                for asset in fx.assets.iter().copied().filter(|a| engine.is_live(*a)) {
-                    if let Err(e) = calls::spawn_fx_now(
-                        engine,
-                        asset,
-                        fx.caster,
-                        fx.caster,
-                        fx.location,
-                        fx.pitch,
-                        fx.yaw,
-                    ) {
-                        warn!("efeito de feitiço: {e:#}");
+                for &v in &fx.sfx {
+                    let _ = spawn_one(v, start_loc, fx.pitch, fx.yaw, 1.0);
+                }
+                if fx.end.is_some() {
+                    if let Some(proj) = fx.projectile {
+                        let comp = spawn_one(proj, start_loc, fx.pitch, fx.yaw, 1.3);
+                        if comp != 0
+                            && engine.is_live(comp)
+                            && let Some(name) = calls::object_name(comp)
+                        {
+                            spawned_visual += 1;
+                            let _ = tx.send(Feedback::ProjectileSpawned {
+                                id: fx.id,
+                                comp,
+                                name,
+                            });
+                        }
+                    }
+                } else {
+                    for &v in &fx.impact {
+                        if spawn_one(v, start_loc, 0.0, fx.yaw, 1.2) != 0 {
+                            spawned_visual += 1;
+                        }
+                    }
+                }
+                info!(
+                    fx_id = fx.id,
+                    spawned_visual,
+                    has_flight = fx.end.is_some(),
+                    "Fremdzauber-Niagara/Particle gespawnt"
+                );
+            }
+            Op::MoveFx {
+                comp,
+                name,
+                location,
+            } => {
+                if engine.is_live(comp) && calls::object_name(comp) == Some(name) {
+                    let _ = calls::move_component_world_now(engine, comp, location);
+                }
+            }
+            Op::FinishFx {
+                comp,
+                impact,
+                location,
+                yaw,
+            } => {
+                if let Some((c, name)) = comp
+                    && engine.is_live(c)
+                    && calls::object_name(c) == Some(name)
+                {
+                    let _ = calls::move_component_world_now(engine, c, location);
+                    let _ = calls::deactivate_component_now(engine, c);
+                }
+                if let Some(world_ctx) = context.filter(|c| engine.is_live(*c)) {
+                    for &v in &impact {
+                        if !engine.is_live(v.ptr) || calls::object_name(v.ptr) != Some(v.name) {
+                            continue;
+                        }
+                        let res = match v.kind {
+                            VfxKind::Niagara => calls::spawn_niagara_at_now(
+                                engine, world_ctx, v.ptr, location, 0.0, yaw, 1.3,
+                            ),
+                            VfxKind::Particle => calls::spawn_emitter_at_now(
+                                engine, world_ctx, v.ptr, location, 0.0, yaw, 1.3,
+                            ),
+                            VfxKind::MultiFx2 => Ok(0),
+                        };
+                        if let Err(e) = res {
+                            warn!("Einschlag-VFX fehlgeschlagen: {e:#}");
+                        }
                     }
                 }
             }
@@ -1422,6 +1852,63 @@ fn execute(
                     _ => None,
                 };
                 let _ = tx.send(Feedback::BroomSpawned { key, broom });
+            }
+            Op::SpawnWand {
+                key,
+                actor,
+                class,
+                style,
+            } => {
+                if calls::in_fast_travel_window() || !engine.is_live(actor) {
+                    let _ = tx.send(Feedback::WandSpawned {
+                        key,
+                        wand: None,
+                        style,
+                    });
+                    continue;
+                }
+                let class = match class {
+                    ClassRef::Loaded(c, saved_name) => Some(c)
+                        .filter(|c| engine.is_live(*c) && calls::object_name(*c) == Some(saved_name)),
+                    ClassRef::Path(path) => calls::load_class_now(engine, &path)
+                        .inspect_err(|e| debug!(?key, path, "Zauberstab-Klasse nicht geladen: {e:#}"))
+                        .ok(),
+                };
+                let wand = match (context, class) {
+                    (Some(ctx), Some(cls)) => {
+                        match calls::spawn_wand_prop_now(engine, ctx, actor, cls, &style) {
+                            Ok(w) => w,
+                            Err(e) => {
+                                debug!(?key, "Remote-Zauberstab-Spawn fehlgeschlagen: {e:#}");
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let _ = tx.send(Feedback::WandSpawned { key, wand, style });
+            }
+            Op::UpdateWand {
+                key,
+                actor,
+                wand,
+                style,
+                hidden,
+                reattach,
+            } => {
+                if !engine.is_live(wand) {
+                    let _ = tx.send(Feedback::WandLost { key });
+                    continue;
+                }
+                if reattach && engine.is_live(actor) {
+                    let _ = calls::ensure_wand_attached_now(engine, actor, wand);
+                }
+                if let Some(ref s) = style {
+                    let _ = calls::set_wand_style_now(engine, wand, s);
+                }
+                if let Some(h) = hidden {
+                    let _ = calls::set_actor_hidden_now(engine, wand, h);
+                }
             }
             Op::Move {
                 key,

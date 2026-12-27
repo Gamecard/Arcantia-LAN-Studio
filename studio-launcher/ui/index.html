@@ -54,13 +54,20 @@
         </button>
       </div>
 
+      <!-- GitHub Update-Button -->
+      <button class="update-sidebar-btn" id="btn-update-sidebar" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span id="update-sidebar-label" data-i18n="updateCheck">Updates prüfen</span>
+        <span class="update-badge hidden" id="update-sidebar-badge">NEU</span>
+      </button>
+
       <!-- Sprache & Version -->
       <div class="sidebar-footer">
         <div class="lang-switch" role="group" aria-label="Language">
           <button class="lang-btn active" data-lang="de">DE</button>
           <button class="lang-btn" data-lang="en">EN</button>
         </div>
-        <div class="version-tag" id="version-tag">v1.0 · Proto 6</div>
+        <div class="version-tag" id="version-tag">v1.3.1 · Proto 9</div>
       </div>
     </aside>
 
@@ -90,6 +97,18 @@
           <div class="alert-title" data-i18n="certChangedTitle">Server-Zertifikat hat sich geändert</div>
           <div class="alert-body" id="mismatch-details"></div>
           <button class="btn-secondary" id="btn-trust-cert" data-i18n="trustCert">Neuem Zertifikat vertrauen</button>
+        </div>
+
+        <!-- GitHub-Update-Banner (nur sichtbar wenn neuere Version verfügbar) -->
+        <div class="update-banner hidden" id="update-banner">
+          <div class="update-banner-left">
+            <span class="pulse-dot on"></span>
+            <div>
+              <div class="update-banner-title" id="update-banner-title">Update verfügbar</div>
+              <div class="update-banner-sub" id="update-banner-sub">Neue Version auf GitHub verfügbar</div>
+            </div>
+          </div>
+          <button class="btn-gold small" id="btn-open-update" type="button" data-i18n="updateOpen">Ansehen & aktualisieren</button>
         </div>
 
         <!-- Inhalt in der Mitte: Auth ODER Charakter-Erstellung ODER Charakter-Hero -->
@@ -313,6 +332,36 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- GitHub Update-Modal -->
+  <div class="modal-backdrop hidden" id="update-modal">
+    <div class="glass-card update-modal-card">
+      <div class="update-modal-head">
+        <div>
+          <div class="char-kicker" data-i18n="updateModalKicker">GITHUB UPDATER</div>
+          <h2 class="update-modal-title" id="update-modal-title">Update verfügbar</h2>
+        </div>
+        <span class="tag" id="update-version-pill">v1.3.1 → v1.3.2</span>
+      </div>
+
+      <div class="update-files-row" id="update-files-row"></div>
+      <pre class="update-notes" id="update-notes"></pre>
+
+      <div class="update-progress-wrap hidden" id="update-progress-wrap">
+        <div class="update-progress-bar">
+          <div class="update-progress-fill" id="update-progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="update-progress-text" id="update-progress-text">Bereite Download vor…</div>
+      </div>
+
+      <div class="form-error hidden" id="update-error"></div>
+
+      <div class="update-modal-actions">
+        <button class="ghost-btn" id="btn-update-close" type="button" data-i18n="updateLater">Später</button>
+        <button class="btn-gold" id="btn-update-install" type="button" data-i18n="updateInstall">Jetzt aktualisieren & neu starten</button>
+      </div>
+    </div>
   </div>
 
   <!-- Elegante Toast-Benachrichtigung -->

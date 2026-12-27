@@ -2,10 +2,10 @@
 //!
 //! - Local: `ue::events` observa `Phoenix.WandTool.OnActiveSpellToolChanged`; a ponte filtra os
 //!   do personagem local e aqui traduzimos o alvo (boneco de jogador ou de entidade).
-//! - Remoto: só **visual**. Pegamos os efeitos `MuzzleFX2`/`ProjectileFiredFX2` do objeto
-//!   padrão da classe do feitiço (`BP_<Nome>Spell_C`, herda de `Phoenix.SpellTool`) e os
-//!   disparamos com `MultiFX2Manager.SpawnFX` no boneco de quem lançou. Não chamamos nada que
-//!   aplique dano no jogo: dano é do servidor.
+//! - Remoto: só **visual** — extrahiert direkt die echten `UNiagaraSystem*` und
+//!   `UParticleSystem*` (aus `MultiFX2_NiagraVfx`/`MultiFX2_Vfx`, aus `AMunitionType_Subsonic`
+//!   und aus geladenen Zauber-Niagara-Systemen im GObjects), damit `UFXFilter_IsPlayer` und
+//!   fehlende Zauberstab-Bones auf Remote-Puppets die Effekte niemals verschlucken!
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -26,183 +26,561 @@ use crate::ue::{Engine, ObjectPtr};
 
 /// Quanto esperar antes de procurar de novo um feitiço cuja classe não estava carregada.
 const FX_RETRY: Duration = Duration::from_secs(10);
-/// Máximo de efeitos por lista (`MuzzleFX2`, `ProjectileFiredFX2`, `PrepMuzzleFX2`, `StateEffectFX2`).
+/// Máximo de efeitos por lista.
 const MAX_FX_PER_LIST: usize = 3;
-/// Maximale Anzahl Effekte pro Zauber-Cast (damit MultiFX2 nicht überflutet wird).
-const MAX_FX_TOTAL: usize = 4;
+/// Maximale Anzahl Effekte pro Slot (Muzzle / Impact / SFX).
+const MAX_FX_PER_BUCKET: usize = 2;
+
 const MULTI_FX2_BASE_CLASS: &str = "MultiFX2.MultiFX2_Base";
+const MULTI_FX2_NIAGARA_CLASS: &str = "Phoenix.MultiFX2_NiagraVfx";
+const MULTI_FX2_NIAGARA_VARS_CLASS: &str = "Phoenix.MultiFX2_NiagraVfxWithVars";
+const MULTI_FX2_VFX_CLASS: &str = "Phoenix.MultiFX2_Vfx";
+const MULTI_FX2_SFX_CLASS: &str = "Phoenix.MultiFX2_Sfx";
+const NIAGARA_SYSTEM_CLASS: &str = "Niagara.NiagaraSystem";
+const PARTICLE_SYSTEM_CLASS: &str = "Engine.ParticleSystem";
+const MUNITION_SUBSONIC_CLASS: &str = "Munitions.MunitionType_Subsonic";
+const INCENDIO_SPELL_CLASS: &str = "Phoenix.IncendioSpellTool";
+const CHANNELING_SPELL_CLASS: &str = "Phoenix.ChannelingSpellTool";
+
+// Offsets aus `sdk/headers/Phoenix_classes.h`, `NiagaraHelpers_classes.h` & `Munitions_classes.h`
+// (werden zur Laufzeit zusätzlich immer über `engine.is_live` + `engine.is_a` verifiziert!).
+const OFF_NIAGARA_VFX_SYSTEM: usize = 0x80; // UMultiFX2_NiagraVfx::NiagaraVFX
+const OFF_NIAGARA_WITH_VARS_PTR: usize = 0x80; // UMultiFX2_NiagraVfxWithVars::NiagaraVfxWithVars
+const OFF_WITH_VARS_SYSTEM: usize = 0x38; // UNiagaraSystemWithVars::NiagaraSystem
+const OFF_VFX_PARTICLE: usize = 0x68; // UMultiFX2_Vfx::VFX
+const OFF_INCENDIO_FLAME_FX2: usize = 0x868; // AIncendioSpellTool::FlameFX2
+const OFF_CHANNEL_TAP_FX2: usize = 0x800; // AChannelingSpellTool::TapActivateFX2
+const OFF_CHANNEL_BEAM_FX2: usize = 0x890; // AChannelingSpellTool::BeamFX2
+const OFF_MUNITION_HIT_ACTOR_PS: usize = 0x380; // AMunitionType_Subsonic::m_hitActorFX
+const OFF_MUNITION_HIT_TERRAIN_PS: usize = 0x388; // AMunitionType_Subsonic::m_hitTerrainFX
+const OFF_MUNITION_HIT_ACTOR_NS: usize = 0x3a0; // AMunitionType_Subsonic::m_hitActorNiagaraFX
+const OFF_MUNITION_HIT_TERRAIN_NS: usize = 0x3a8; // AMunitionType_Subsonic::m_hitTerrainNiagaraFX
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VfxKind {
+    Niagara,
+    Particle,
+    MultiFx2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct VfxRef {
+    pub ptr: ObjectPtr,
+    pub name: (u32, u32),
+    pub kind: VfxKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ResolvedSpellVfx {
+    pub muzzle: Vec<VfxRef>,
+    pub projectile: Option<VfxRef>,
+    pub impact: Vec<VfxRef>,
+    pub sfx: Vec<VfxRef>,
+    pub fallback: bool,
+}
+
+impl ResolvedSpellVfx {
+    pub fn is_empty(&self) -> bool {
+        self.muzzle.is_empty()
+            && self.projectile.is_none()
+            && self.impact.is_empty()
+            && self.sfx.is_empty()
+    }
+
+    pub fn visual_count(&self) -> usize {
+        self.muzzle.len() + usize::from(self.projectile.is_some()) + self.impact.len()
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CachedFx {
-    assets: Vec<(ObjectPtr, (u32, u32))>,
-    fallback: bool,
+    resolved: ResolvedSpellVfx,
     at: Instant,
 }
 
-fn is_valid_fx(engine: &Engine, ptr: ObjectPtr, name: (u32, u32)) -> bool {
-    if !engine.is_live(ptr) || calls::object_name(ptr) != Some(name) {
+/// Einmal pro Karte gescannter Index aller geladenen Zauber-`UNiagaraSystem`s und
+/// `AMunitionType_Subsonic`-CDOs (vermeidet wiederholte GObjects-Vollscans).
+#[derive(Debug, Default)]
+struct GlobalSpellVfxIndex {
+    scanned: bool,
+    niagara: Vec<(String, ObjectPtr, (u32, u32))>,
+    munitions: Vec<(String, ObjectPtr)>,
+}
+
+fn is_valid_ref(engine: &Engine, v: VfxRef) -> bool {
+    if !engine.is_live(v.ptr) || calls::object_name(v.ptr) != Some(v.name) {
         return false;
     }
+    let class_name = match v.kind {
+        VfxKind::Niagara => NIAGARA_SYSTEM_CLASS,
+        VfxKind::Particle => PARTICLE_SYSTEM_CLASS,
+        VfxKind::MultiFx2 => MULTI_FX2_BASE_CLASS,
+    };
     engine
-        .find_class(MULTI_FX2_BASE_CLASS)
-        // SAFETY: `ptr` ist geprüft lebendig mit identischem FName; Klasse aus GObjects.
-        .is_none_or(|cls| unsafe { engine.is_a(ptr, cls) })
+        .find_class(class_name)
+        // SAFETY: `v.ptr` ist geprüft lebendig mit identischem FName; Klasse aus GObjects.
+        .is_none_or(|cls| unsafe { engine.is_a(v.ptr, cls) })
+}
+
+fn all_valid(engine: &Engine, r: &ResolvedSpellVfx) -> bool {
+    r.muzzle.iter().all(|&v| is_valid_ref(engine, v))
+        && r.projectile.is_none_or(|v| is_valid_ref(engine, v))
+        && r.impact.iter().all(|&v| is_valid_ref(engine, v))
+        && r.sfx.iter().all(|&v| is_valid_ref(engine, v))
+}
+
+fn make_ref(engine: &Engine, ptr: ObjectPtr, kind: VfxKind) -> Option<VfxRef> {
+    if ptr == 0 || !engine.is_live(ptr) {
+        return None;
+    }
+    let name = calls::object_name(ptr)?;
+    let v = VfxRef { ptr, name, kind };
+    is_valid_ref(engine, v).then_some(v)
+}
+
+fn push_unique(list: &mut Vec<VfxRef>, v: VfxRef, cap: usize) {
+    if list.len() < cap && !list.iter().any(|x| x.ptr == v.ptr) {
+        list.push(v);
+    }
+}
+
+/// Kernname eines Zaubers für das Matching von Niagara-Systemen und Munitions-CDOs.
+/// Beispiel: `"ConfringoSpellTool"` → `"confringo"`, `"BP_DiffindoSpell_C"` → `"diffindo"`.
+pub(crate) fn spell_core_name(effect: &str) -> String {
+    let mut s = effect.trim().to_ascii_lowercase();
+    for prefix in ["bp_", "fx_", "spell_"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_owned();
+        }
+    }
+    for suffix in ["_c", "spelltool", "spell", "heavy", "light", "cast"] {
+        if let Some(rest) = s.strip_suffix(suffix)
+            && rest.len() >= 3
+        {
+            s = rest.to_owned();
+        }
+    }
+    s.retain(|c| c.is_ascii_alphanumeric());
+    s
 }
 
 /// Efeitos visuais por `SpellInfo.effect`.
 #[derive(Debug, Default)]
 pub(super) struct SpellFx {
     cache: HashMap<String, CachedFx>,
+    index: GlobalSpellVfxIndex,
 }
 
 impl SpellFx {
-    /// Efeitos (`UMultiFX2_Base*`) do feitiço `effect`. Varre o GObjects na primeira vez
-    /// (fora da game thread); falhas e fallbacks são reavaliados após [`FX_RETRY`].
-    /// Gibt `(assets, is_fallback)` zurück.
-    pub fn assets(
+    /// Ermittelt alle direkten `UNiagaraSystem*` / `UParticleSystem*` (Muzzle, Projektil,
+    /// Einschlag) sowie Audio-`MultiFX2` für `effect`.
+    pub fn resolve_vfx(
         &mut self,
         engine: &Engine,
         effect: &str,
         now: Instant,
-    ) -> (Vec<ObjectPtr>, bool) {
+    ) -> ResolvedSpellVfx {
         if let Some(cached) = self.cache.get(effect) {
-            let fresh = (!cached.assets.is_empty() && !cached.fallback)
+            let fresh = (!cached.resolved.is_empty() && !cached.resolved.fallback)
                 || now.saturating_duration_since(cached.at) < FX_RETRY;
-            if fresh
-                && cached
-                    .assets
-                    .iter()
-                    .all(|&(a, name)| is_valid_fx(engine, a, name))
-            {
-                let ptrs = cached.assets.iter().map(|&(a, _)| a).collect();
-                return (ptrs, cached.fallback);
+            if fresh && all_valid(engine, &cached.resolved) {
+                return cached.resolved.clone();
             }
         }
-        let exact = resolve(engine, effect);
-        let (assets, fallback) = if !exact.is_empty() {
-            (exact, false)
-        } else {
-            let fb = resolve_fallback(engine);
-            (fb, true)
+        self.ensure_index(engine);
+
+        let mut resolved = resolve_for_spell(engine, &self.index, effect);
+        if resolved.visual_count() == 0 {
+            for preferred in [
+                "Confringo",
+                "Incendio",
+                "Stupefy",
+                "Diffindo",
+                "BasicCast",
+                "Accio",
+                "Expelliarmus",
+            ] {
+                let fb = resolve_for_spell(engine, &self.index, preferred);
+                if fb.visual_count() > 0 {
+                    resolved.muzzle = fb.muzzle;
+                    resolved.projectile = fb.projectile;
+                    resolved.impact = fb.impact;
+                    if resolved.sfx.is_empty() {
+                        resolved.sfx = fb.sfx;
+                    }
+                    resolved.fallback = true;
+                    break;
+                }
+            }
+        }
+        // Letzter Sicherheits-Fallback: irgendein geladenes Zauber-Niagara-System aus dem Index.
+        if resolved.visual_count() == 0
+            && let Some(&(_, ptr, name)) = self.index.niagara.first()
+        {
+            let v = VfxRef {
+                ptr,
+                name,
+                kind: VfxKind::Niagara,
+            };
+            if is_valid_ref(engine, v) {
+                resolved.muzzle.push(v);
+                resolved.projectile = Some(v);
+                resolved.impact.push(v);
+                resolved.fallback = true;
+            }
+        }
+
+        let describe = |list: &[VfxRef]| -> Vec<String> {
+            list.iter()
+                .map(|v| unsafe { engine.name_of(v.ptr) }.unwrap_or_else(|| "?".into()))
+                .collect()
         };
-        if assets.is_empty() {
+        let proj_name = resolved
+            .projectile
+            .and_then(|v| unsafe { engine.name_of(v.ptr) });
+        if resolved.visual_count() == 0 {
             info!(
                 effect,
-                "efeitos do feitiço não encontrados (nenhum SpellTool carregado?)"
-            );
-        } else if fallback {
-            info!(
-                effect,
-                count = assets.len(),
-                "efeito específico não carregado; usando fallback de SpellTool carregado"
+                "keine direkten Niagara-/Particle-Effekte für Zauber gefunden"
             );
         } else {
             info!(
                 effect,
-                count = assets.len(),
-                "efeitos do feitiço localizados"
+                fallback = resolved.fallback,
+                muzzle = ?describe(&resolved.muzzle),
+                projectile = ?proj_name,
+                impact = ?describe(&resolved.impact),
+                sfx = resolved.sfx.len(),
+                "Zauber-VFX aufgelöst (direktes Niagara/Particle)"
             );
         }
-        let tagged: Vec<(ObjectPtr, (u32, u32))> = assets
-            .iter()
-            .filter_map(|&ptr| Some((ptr, calls::object_name(ptr)?)))
-            .collect();
-        let ptrs: Vec<ObjectPtr> = tagged.iter().map(|&(a, _)| a).collect();
+
         self.cache.insert(
             effect.to_owned(),
             CachedFx {
-                assets: tagged,
-                fallback,
+                resolved: resolved.clone(),
                 at: now,
             },
         );
-        (ptrs, fallback)
+        resolved
     }
 
-    /// Troca de mapa: assets podem ter sido descarregados.
+    /// Troca de mapa / Fast-Travel: alle gecachten Asset-Zeiger verwerfen.
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.index = GlobalSpellVfxIndex::default();
+    }
+
+    fn ensure_index(&mut self, engine: &Engine) {
+        if self.index.scanned {
+            return;
+        }
+        self.index.scanned = true;
+        const SPELL_KEYWORDS: &[&str] = &[
+            "confringo",
+            "incendio",
+            "diffindo",
+            "stupefy",
+            "basiccast",
+            "wandcast",
+            "accio",
+            "levioso",
+            "glacius",
+            "bombarda",
+            "expelliarmus",
+            "depulso",
+            "descendo",
+            "flipendo",
+            "arresto",
+            "avada",
+            "crucio",
+            "imperio",
+            "lumos",
+            "protego",
+            "reparo",
+            "revelio",
+            "oppugno",
+            "petrificus",
+            "spell_",
+        ];
+        const EXCLUDE_KEYWORDS: &[&str] = &[
+            "ui_",
+            "hud_",
+            "decal",
+            "weather",
+            "ambient",
+            "footstep",
+            "foliage",
+            "splash",
+            "dust",
+            "menu",
+            "minimap",
+            "map_",
+            "debug",
+        ];
+
+        if let Some(ns_class) = engine.find_class(NIAGARA_SYSTEM_CLASS) {
+            for obj in engine.instances_of(ns_class) {
+                // SAFETY: `obj` kommt frisch aus GObjects.
+                let Some(raw_name) = (unsafe { engine.name_of(obj) }) else {
+                    continue;
+                };
+                let lower = raw_name.to_ascii_lowercase();
+                if EXCLUDE_KEYWORDS.iter().any(|ex| lower.contains(ex)) {
+                    continue;
+                }
+                if !SPELL_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+                    continue;
+                }
+                if let Some(fname) = calls::object_name(obj) {
+                    self.index.niagara.push((lower, obj, fname));
+                }
+            }
+        }
+        if let Some(mun_class) = engine.find_class(MUNITION_SUBSONIC_CLASS) {
+            for obj in engine.instances_of(mun_class) {
+                // SAFETY: `obj` kommt frisch aus GObjects.
+                let Some(raw_name) = (unsafe { engine.name_of(obj) }) else {
+                    continue;
+                };
+                let lower = raw_name.to_ascii_lowercase();
+                if lower.starts_with("default__") {
+                    self.index.munitions.push((lower, obj));
+                }
+            }
+        }
+        info!(
+            niagara = self.index.niagara.len(),
+            munitions = self.index.munitions.len(),
+            "Zauber-VFX-Index aus GObjects aufgebaut"
+        );
     }
 }
 
-fn read_cdo_fx(engine: &Engine, cdo: ObjectPtr) -> Vec<ObjectPtr> {
-    let mut assets = Vec::new();
-    for offset in [
-        spell_tool::offsets::MUZZLE_FX2,
-        spell_tool::offsets::PROJECTILE_FIRED_FX2,
-        spell_tool::offsets::PREP_MUZZLE_FX2,
-        spell_tool::offsets::STATE_EFFECT_FX2,
-    ] {
-        if assets.len() >= MAX_FX_TOTAL {
-            break;
+fn unwrap_multifx2(engine: &Engine, fx: ObjectPtr) -> Option<VfxRef> {
+    if fx == 0 || !engine.is_live(fx) {
+        return None;
+    }
+    if let Some(cls) = engine.find_class(MULTI_FX2_NIAGARA_CLASS)
+        // SAFETY: `fx` geprüft lebendig, `cls` aus GObjects.
+        && unsafe { engine.is_a(fx, cls) }
+        && let Some(ns) = read_checked::<ObjectPtr>(fx + OFF_NIAGARA_VFX_SYSTEM)
+        && let Some(v) = make_ref(engine, ns, VfxKind::Niagara)
+    {
+        return Some(v);
+    }
+    if let Some(cls) = engine.find_class(MULTI_FX2_NIAGARA_VARS_CLASS)
+        // SAFETY: `fx` geprüft lebendig, `cls` aus GObjects.
+        && unsafe { engine.is_a(fx, cls) }
+        && let Some(with_vars) = read_checked::<ObjectPtr>(fx + OFF_NIAGARA_WITH_VARS_PTR)
+        && engine.is_live(with_vars)
+        && let Some(ns) = read_checked::<ObjectPtr>(with_vars + OFF_WITH_VARS_SYSTEM)
+        && let Some(v) = make_ref(engine, ns, VfxKind::Niagara)
+    {
+        return Some(v);
+    }
+    if let Some(cls) = engine.find_class(MULTI_FX2_VFX_CLASS)
+        // SAFETY: `fx` geprüft lebendig, `cls` aus GObjects.
+        && unsafe { engine.is_a(fx, cls) }
+        && let Some(ps) = read_checked::<ObjectPtr>(fx + OFF_VFX_PARTICLE)
+        && let Some(v) = make_ref(engine, ps, VfxKind::Particle)
+    {
+        return Some(v);
+    }
+    if let Some(cls) = engine.find_class(MULTI_FX2_SFX_CLASS)
+        // SAFETY: `fx` geprüft lebendig, `cls` aus GObjects.
+        && unsafe { engine.is_a(fx, cls) }
+    {
+        return make_ref(engine, fx, VfxKind::MultiFx2);
+    }
+    None
+}
+
+fn read_fx_array(engine: &Engine, obj: ObjectPtr, offset: usize) -> Vec<VfxRef> {
+    let mut out = Vec::new();
+    let Some(array) = read_checked::<RawArray>(obj + offset) else {
+        return out;
+    };
+    if array.data == 0 || array.num <= 0 || array.num > 64 {
+        return out;
+    }
+    let count = (array.num as usize).min(MAX_FX_PER_LIST);
+    for i in 0..count {
+        if let Some(fx) = read_checked::<ObjectPtr>(array.data + i * 8)
+            && let Some(v) = unwrap_multifx2(engine, fx)
+            && !out.iter().any(|x: &VfxRef| x.ptr == v.ptr)
+        {
+            out.push(v);
         }
-        let Some(array) = read_checked::<RawArray>(cdo + offset) else {
-            continue;
-        };
-        if array.data == 0 || array.num <= 0 || array.num > 64 {
-            continue;
-        }
-        let count = (array.num as usize).min(MAX_FX_PER_LIST);
-        for i in 0..count {
-            if assets.len() >= MAX_FX_TOTAL {
+    }
+    out
+}
+
+fn resolve_for_spell(
+    engine: &Engine,
+    index: &GlobalSpellVfxIndex,
+    effect: &str,
+) -> ResolvedSpellVfx {
+    let mut out = ResolvedSpellVfx::default();
+
+    // 1) Direkt aus dem SpellTool-CDO: MultiFX2 -> echte UNiagaraSystem* / UParticleSystem* auspacken!
+    if let Some(spell_tool_class) = engine.find_class(spell_tool::FULL_NAME) {
+        for candidate in effect_class_candidates(effect) {
+            let Some(cdo_name) = blueprint_cdo_name(&candidate) else {
+                continue;
+            };
+            let Some(cdo) = engine.find_object(&cdo_name) else {
+                continue;
+            };
+            // SAFETY: `cdo` und Klasse kommen aus GObjects.
+            if !unsafe { engine.is_a(cdo, spell_tool_class) } {
+                debug!(candidate = %candidate, "não é um SpellTool");
+                continue;
+            }
+            for v in read_fx_array(engine, cdo, spell_tool::offsets::MUZZLE_FX2)
+                .into_iter()
+                .chain(read_fx_array(engine, cdo, spell_tool::offsets::PREP_MUZZLE_FX2))
+            {
+                match v.kind {
+                    VfxKind::MultiFx2 => push_unique(&mut out.sfx, v, MAX_FX_PER_BUCKET),
+                    VfxKind::Niagara | VfxKind::Particle => {
+                        push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
+                    }
+                }
+            }
+            for v in read_fx_array(engine, cdo, spell_tool::offsets::PROJECTILE_FIRED_FX2) {
+                match v.kind {
+                    VfxKind::MultiFx2 => push_unique(&mut out.sfx, v, MAX_FX_PER_BUCKET),
+                    VfxKind::Niagara | VfxKind::Particle => {
+                        if out.projectile.is_none() {
+                            out.projectile = Some(v);
+                        }
+                        push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
+                    }
+                }
+            }
+            for v in read_fx_array(engine, cdo, spell_tool::offsets::STATE_EFFECT_FX2) {
+                if v.kind != VfxKind::MultiFx2 {
+                    push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                }
+            }
+            if let Some(inc_cls) = engine.find_class(INCENDIO_SPELL_CLASS)
+                // SAFETY: `cdo` und Klasse aus GObjects.
+                && unsafe { engine.is_a(cdo, inc_cls) }
+            {
+                for v in read_fx_array(engine, cdo, OFF_INCENDIO_FLAME_FX2) {
+                    if v.kind != VfxKind::MultiFx2 {
+                        push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
+                        push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                    }
+                }
+            }
+            if let Some(ch_cls) = engine.find_class(CHANNELING_SPELL_CLASS)
+                // SAFETY: `cdo` und Klasse aus GObjects.
+                && unsafe { engine.is_a(cdo, ch_cls) }
+            {
+                for v in read_fx_array(engine, cdo, OFF_CHANNEL_TAP_FX2)
+                    .into_iter()
+                    .chain(read_fx_array(engine, cdo, OFF_CHANNEL_BEAM_FX2))
+                {
+                    if v.kind != VfxKind::MultiFx2 {
+                        if out.projectile.is_none() {
+                            out.projectile = Some(v);
+                        }
+                        push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
+                    }
+                }
+            }
+            if out.visual_count() > 0 {
                 break;
             }
-            if let Some(fx) = read_checked::<usize>(array.data + i * 8)
-                && fx != 0
-                && engine.is_live(fx)
-                && !assets.contains(&fx)
+        }
+    }
+
+    let core = spell_core_name(effect);
+    if core.len() >= 3 {
+        // 2) Echte Treffer-/Explosions-Niagara-Systeme aus AMunitionType_Subsonic-CDOs!
+        for (mun_name, mun_cdo) in &index.munitions {
+            if !mun_name.contains(&core) || !engine.is_live(*mun_cdo) {
+                continue;
+            }
+            for off in [OFF_MUNITION_HIT_ACTOR_NS, OFF_MUNITION_HIT_TERRAIN_NS] {
+                if let Some(ns) = read_checked::<ObjectPtr>(*mun_cdo + off)
+                    && let Some(v) = make_ref(engine, ns, VfxKind::Niagara)
+                {
+                    push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                }
+            }
+            for off in [OFF_MUNITION_HIT_ACTOR_PS, OFF_MUNITION_HIT_TERRAIN_PS] {
+                if let Some(ps) = read_checked::<ObjectPtr>(*mun_cdo + off)
+                    && let Some(v) = make_ref(engine, ps, VfxKind::Particle)
+                {
+                    push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+                }
+            }
+        }
+
+        // 3) Geladene UNiagaraSystem-Assets aus dem GObjects-Index nach Rolle (Muzzle / Projektil / Impact)!
+        for (ns_name, ptr, fname) in &index.niagara {
+            if !ns_name.contains(&core) {
+                continue;
+            }
+            let v = VfxRef {
+                ptr: *ptr,
+                name: *fname,
+                kind: VfxKind::Niagara,
+            };
+            if !is_valid_ref(engine, v) {
+                continue;
+            }
+            if ns_name.contains("impact")
+                || ns_name.contains("hit")
+                || ns_name.contains("explo")
+                || ns_name.contains("burst")
+                || ns_name.contains("aoe")
             {
-                assets.push(fx);
+                push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
+            } else if ns_name.contains("proj")
+                || ns_name.contains("bolt")
+                || ns_name.contains("beam")
+                || ns_name.contains("trail")
+                || ns_name.contains("ball")
+                || ns_name.contains("missile")
+                || ns_name.contains("ribbon")
+            {
+                if out.projectile.is_none() {
+                    out.projectile = Some(v);
+                }
+            } else if ns_name.contains("muzzle")
+                || ns_name.contains("cast")
+                || ns_name.contains("wand")
+                || ns_name.contains("prep")
+                || ns_name.contains("flash")
+            {
+                push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
+            } else if out.projectile.is_none() {
+                out.projectile = Some(v);
+            } else {
+                push_unique(&mut out.muzzle, v, MAX_FX_PER_BUCKET);
             }
         }
     }
-    assets
-}
 
-fn resolve(engine: &Engine, effect: &str) -> Vec<ObjectPtr> {
-    let Some(spell_tool_class) = engine.find_class(spell_tool::FULL_NAME) else {
-        return Vec::new();
-    };
-    for candidate in effect_class_candidates(effect) {
-        let Some(cdo_name) = blueprint_cdo_name(&candidate) else {
-            continue;
-        };
-        let Some(cdo) = engine.find_object(&cdo_name) else {
-            continue;
-        };
-        // SAFETY: `cdo` e a classe vieram do GObjects; `is_a` só lê a cadeia de classes.
-        if !unsafe { engine.is_a(cdo, spell_tool_class) } {
-            debug!(candidate = %candidate, "não é um SpellTool");
-            continue;
-        }
-        let assets = read_cdo_fx(engine, cdo);
-        if !assets.is_empty() {
-            return assets;
-        }
+    // 4) Lücken auffüllen, damit jeder Zauber Muzzle, Projektil UND Einschlag hat.
+    if out.projectile.is_none() {
+        out.projectile = out.muzzle.first().copied().or_else(|| out.impact.first().copied());
     }
-    Vec::new()
-}
-
-/// Fallback: falls der Empfänger diesen spezifischen Zauber-Blueprint noch nicht geladen hat,
-/// nutzt er die Effekte eines bereits im Spiel geladenen Standard-Zaubers, damit der Mitspieler
-/// den Zauber-Lichtblitz trotzdem sieht.
-fn resolve_fallback(engine: &Engine) -> Vec<ObjectPtr> {
-    for preferred in ["Stupefy", "Confringo", "Incendio", "Diffindo", "Reparo", "Accio"] {
-        let assets = resolve(engine, preferred);
-        if !assets.is_empty() {
-            return assets;
-        }
+    if out.muzzle.is_empty()
+        && let Some(p) = out.projectile.or_else(|| out.impact.first().copied())
+    {
+        out.muzzle.push(p);
     }
-    let Some(spell_tool_class) = engine.find_class(spell_tool::FULL_NAME) else {
-        return Vec::new();
-    };
-    for obj in engine.instances_of(spell_tool_class) {
-        let assets = read_cdo_fx(engine, obj);
-        if !assets.is_empty() {
-            return assets;
-        }
+    if out.impact.is_empty()
+        && let Some(p) = out.projectile.or_else(|| out.muzzle.first().copied())
+    {
+        out.impact.push(p);
     }
-    Vec::new()
+    out
 }
 
 /// Traduz um lançamento do jogo. `target` é o ator em que o jogo travou a mira (0 = nenhum).
@@ -218,11 +596,14 @@ pub(super) fn local_cast(
     // SAFETY: a classe do SpellTool é um UClass do GObjects (lido no observador).
     let class = unsafe { engine.name_of(raw.tool_class) };
     let game_spell = cast_spell_name(database.as_deref(), class.as_deref())?;
-    // Alvo que não é nosso (objeto do cenário) não existe para o servidor.
-    let target = match key_of(target).filter(|_| target != 0) {
-        Some(PuppetKey::Player(id)) => CastTarget::Player(id),
-        Some(PuppetKey::Entity(id)) => CastTarget::Entity(id),
-        None => CastTarget::None,
+    let target = if target == 0 {
+        CastTarget::None
+    } else {
+        match key_of(target) {
+            Some(PuppetKey::Player(id)) => CastTarget::Player(id),
+            Some(PuppetKey::Entity(id)) => CastTarget::Entity(id),
+            None => CastTarget::None,
+        }
     };
     Some(LocalCast {
         game_spell,

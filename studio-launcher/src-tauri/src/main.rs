@@ -4,6 +4,7 @@ mod config;
 mod game;
 mod i18n;
 mod server;
+mod updater;
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -55,6 +56,7 @@ struct InitStateDto {
     game_found: bool,
     os: &'static str,
     protocol_version: u16,
+    app_version: String,
 }
 
 #[derive(Serialize)]
@@ -167,6 +169,7 @@ fn get_init_state(state: State<'_, AppState>) -> InitStateDto {
         game_found,
         os: if cfg!(windows) { "Windows" } else { "Linux" },
         protocol_version: PROTOCOL_VERSION,
+        app_version: updater::CURRENT_VERSION.to_owned(),
     }
 }
 
@@ -678,6 +681,32 @@ async fn admin_delete_player(
     serde_json::from_str(&body).map_err(|e| format!("JSON-Fehler: {e}"))
 }
 
+#[tauri::command]
+async fn check_for_updates(state: State<'_, AppState>) -> Result<updater::UpdateInfoDto, String> {
+    let (server_dir, lang) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.server_dir.clone(), cfg.lang.clone())
+    };
+    updater::check_for_updates(&server_dir, &lang).await
+}
+
+#[tauri::command]
+async fn install_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<updater::UpdateInstallResultDto, String> {
+    let (server_dir, lang) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.server_dir.clone(), cfg.lang.clone())
+    };
+    // Auf Linux laufenden LAN-Server sauber stoppen (fährt MySQL sicher herunter), bevor das Binary ersetzt wird.
+    #[cfg(not(windows))]
+    {
+        let _ = state.server.lock().unwrap().stop();
+    }
+    updater::install_update(&app, &server_dir, &lang).await
+}
+
 fn main() {
     let cfg = LauncherConfig::load();
     let app_state = AppState {
@@ -708,6 +737,8 @@ fn main() {
             admin_list_players,
             admin_update_player_stats,
             admin_delete_player,
+            check_for_updates,
+            install_update,
         ])
         .build(tauri::generate_context!())
         .expect("Tauri-App konnte nicht gebaut werden");

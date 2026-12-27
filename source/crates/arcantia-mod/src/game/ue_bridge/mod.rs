@@ -166,6 +166,10 @@ pub const REQUIRED_FUNCTIONS: &[&FunctionRef] = &[
     &engine::hud::functions::DRAW_RECT,
     &engine::hud::functions::PROJECT,
     &multifx2::multi_fx2_manager::functions::SPAWN_FX,
+    &calls::SPAWN_SYSTEM_AT_LOCATION,
+    &calls::SCENE_SET_WORLD_LOCATION,
+    &engine::gameplay_statics::functions::SPAWN_EMITTER_AT_LOCATION,
+    &engine::actor_component::functions::DEACTIVATE,
     &gamescheduler::scheduler::functions::GET,
     &gamescheduler::scheduler::functions::GET_SIMULATED_HOUR_BP,
     &gamescheduler::scheduler::functions::GET_SIMULATED_MINUTE_BP,
@@ -1433,8 +1437,8 @@ impl GameBridge for UeBridge {
         if !self.fx_budget.take(now) {
             return;
         }
-        let (assets, fallback) = self.spell_fx.assets(&self.engine, &visual.effect, now);
-        if assets.is_empty() {
+        let resolved = self.spell_fx.resolve_vfx(&self.engine, &visual.effect, now);
+        if resolved.is_empty() {
             return;
         }
         let yaw = visual
@@ -1444,9 +1448,9 @@ impl GameBridge for UeBridge {
         let yaw_rad = yaw.to_radians();
         // Startpunkt leicht vor dem Zauberer auf Stabhand-Höhe statt im Kapsel-Zentrum.
         let wand_loc = Vec3::new(
-            pose.position.x + yaw_rad.cos() * 65.0,
-            pose.position.y + yaw_rad.sin() * 65.0,
-            pose.position.z + 45.0,
+            pose.position.x + yaw_rad.cos() * 75.0,
+            pose.position.y + yaw_rad.sin() * 75.0,
+            pose.position.z + 50.0,
         );
         let pitch = visual
             .target_position
@@ -1459,36 +1463,40 @@ impl GameBridge for UeBridge {
                 }
             })
             .unwrap_or(0.0);
-        let impact_loc = visual.target_position.filter(|t| {
-            let d = t.distance(pose.position);
-            d > 120.0 && d < 5000.0
-        });
+        let impact_loc = visual
+            .target_position
+            .filter(|t| {
+                let d = t.distance(pose.position);
+                d > 120.0 && d < 5000.0
+            })
+            .map(|t| Vec3::new(t.x, t.y, t.z + 30.0));
         info!(
             caster = ?visual.caster,
             effect = %visual.effect,
-            count = assets.len(),
-            fallback,
-            has_impact = impact_loc.is_some(),
-            "Fremdzauber-Effekt geplant"
+            muzzle = resolved.muzzle.len(),
+            has_proj = resolved.projectile.is_some(),
+            impact = resolved.impact.len(),
+            sfx = resolved.sfx.len(),
+            fallback = resolved.fallback,
+            has_flight = impact_loc.is_some(),
+            "Fremdzauber-VFX geplant (Niagara/Particle + Flugbahn)"
         );
-        self.puppets.push_fx(FxOp {
-            assets: assets.clone(),
-            caster,
-            location: wand_loc,
-            pitch,
-            yaw,
-        });
-        if let Some(target_pos) = impact_loc
-            && let Some(&first_fx) = assets.first()
-        {
-            self.puppets.push_fx(FxOp {
-                assets: vec![first_fx],
+        self.puppets.push_fx(
+            FxOp {
+                id: 0,
                 caster,
-                location: Vec3::new(target_pos.x, target_pos.y, target_pos.z + 30.0),
-                pitch: 0.0,
-                yaw: (yaw + 180.0) % 360.0,
-            });
-        }
+                wand: None,
+                muzzle: resolved.muzzle,
+                projectile: resolved.projectile,
+                impact: resolved.impact,
+                sfx: resolved.sfx,
+                start: wand_loc,
+                end: impact_loc,
+                pitch,
+                yaw,
+            },
+            now,
+        );
     }
 
     fn game_hour(&mut self) -> Option<f32> {

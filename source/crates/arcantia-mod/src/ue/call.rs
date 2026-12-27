@@ -291,6 +291,25 @@ impl UeString {
     }
 }
 
+/// Liest einen UE4-`FString` (`TArray<WIDECHAR>`) als Rust-`String`. Nur lesend.
+pub fn read_fstring(arr: RawArray) -> String {
+    if arr.data == 0 || arr.num <= 0 {
+        return String::new();
+    }
+    let len = (arr.num as usize).min(1024);
+    let mut units = Vec::with_capacity(len);
+    for i in 0..len {
+        let Some(ch) = read_checked::<u16>(arr.data + i * 2) else {
+            break;
+        };
+        if ch == 0 {
+            break;
+        }
+        units.push(ch);
+    }
+    String::from_utf16_lossy(&units)
+}
+
 /// `TMap<u8 (enum), TSoftObjectPtr>` montado pelo Rust, só para leitura pelo jogo (UE 4.27).
 ///
 /// Elemento do `TSparseArray`: par (chave em 0, valor em 8) + `HashNextId` + `HashIndex`.
@@ -398,6 +417,59 @@ pub fn read_u8_name_map(map: &[u8]) -> Result<Vec<(u8, FName)>> {
         let elem = data + i * ELEMENT_SIZE;
         let key: u8 = read_checked(elem).context("chave do TMap ilegível")?;
         let value: FName = read_checked(elem + 4).context("valor do TMap ilegível")?;
+        out.push((key, value));
+    }
+    Ok(out)
+}
+
+/// Liest eine `TMap<FName, FName>` (UE 4.27 Layout) aus den 0x50 Bytes des Rückgabewerts.
+///
+/// Element-Layout: `TPair<FName, FName>` (16 Bytes: Key +0, Value +8) + `HashNextId` (4) +
+/// `HashIndex` (4) = 24 Bytes. Nur lesend.
+pub fn read_name_name_map(map: &[u8]) -> Result<Vec<(FName, FName)>> {
+    use arcantia_sdk::ue::containers::{SPARSE_FLAGS_OFFSET, sparse_is_allocated};
+    const ELEMENT_SIZE: usize = 24;
+
+    let word = |off: usize| -> Result<[u8; 8]> {
+        map.get(off..off + 8)
+            .and_then(|b| b.try_into().ok())
+            .context("TMap truncado")
+    };
+    let data = usize::from_le_bytes(word(0)?);
+    let num = i32::from_le_bytes(word(8)?[..4].try_into()?);
+    let num = usize::try_from(num)
+        .ok()
+        .filter(|n| *n <= 1024)
+        .context("TMap com tamanho implausível")?;
+    if num == 0 || data == 0 {
+        return Ok(Vec::new());
+    }
+    let flags = SPARSE_FLAGS_OFFSET;
+    let inline: Vec<u32> = (0..4)
+        .map(|i| {
+            map.get(flags + i * 4..flags + i * 4 + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0)
+        })
+        .collect();
+    let secondary = usize::from_le_bytes(word(flags + 16)?);
+    let words: Vec<u32> = if secondary != 0 {
+        (0..num.div_ceil(32))
+            .map(|i| read_checked::<u32>(secondary + i * 4).unwrap_or(0))
+            .collect()
+    } else {
+        inline
+    };
+
+    let mut out = Vec::new();
+    for i in 0..num {
+        if !sparse_is_allocated(&words, i) {
+            continue;
+        }
+        let elem = data + i * ELEMENT_SIZE;
+        let key: FName = read_checked(elem).context("chave FName do TMap ilegível")?;
+        let value: FName = read_checked(elem + 8).context("valor FName do TMap ilegível")?;
         out.push((key, value));
     }
     Ok(out)

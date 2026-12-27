@@ -90,6 +90,17 @@ const STRINGS = {
     adminDelAccTip: "Account + Charakter komplett löschen",
     adminDelAccConfirm: "Account löschen?",
     adminDelAccDone: "Account & Charakter komplett aus der Datenbank gelöscht.",
+    updateCheck: "Updates prüfen",
+    updateChecking: "Prüfe GitHub…",
+    updateAvailable: "Update verfügbar",
+    updateOpen: "Ansehen & aktualisieren",
+    updateModalKicker: "GITHUB UPDATER",
+    updateLater: "Später",
+    updateInstall: "Jetzt aktualisieren & neu starten",
+    updateInstalling: "Aktualisiere…",
+    updateUpToDate: "Arcantia ist auf dem neuesten Stand",
+    updateNoNotes: "Keine Änderungsnotizen vorhanden.",
+    updateBadgeNew: "NEU",
   },
   en: {
     brandSub: "HOGWARTS MULTIPLAYER",
@@ -180,6 +191,17 @@ const STRINGS = {
     adminDelAccTip: "Delete entire account & character",
     adminDelAccConfirm: "Delete account?",
     adminDelAccDone: "Account & character permanently deleted from database.",
+    updateCheck: "Check updates",
+    updateChecking: "Checking GitHub…",
+    updateAvailable: "Update available",
+    updateOpen: "Review & update",
+    updateModalKicker: "GITHUB UPDATER",
+    updateLater: "Later",
+    updateInstall: "Update & restart now",
+    updateInstalling: "Updating…",
+    updateUpToDate: "Arcantia is up to date",
+    updateNoNotes: "No release notes provided.",
+    updateBadgeNew: "NEW",
   },
 };
 
@@ -198,7 +220,10 @@ let state = {
   lanIp: "192.168.1.100",
   gameFound: false,
   os: "Linux",
-  protocolVersion: 6,
+  protocolVersion: 9,
+  appVersion: "1.3.1",
+  updateInfo: null,
+  updating: false,
   authMode: "login",
   selectedHouse: "Gryffindor",
   selectedGender: "Male",
@@ -270,9 +295,10 @@ function renderAll() {
   const probe = state.probes[idx];
 
   $("nav-server-count").textContent = state.config.servers.length;
-  $("version-tag").textContent = `${state.os} · Proto ${state.protocolVersion}`;
+  $("version-tag").textContent = `v${state.appVersion} · ${state.os} · Proto ${state.protocolVersion}`;
   $("nav-host").classList.toggle("hidden", !state.canHost);
   $("quick-host-pill").classList.toggle("hidden", !state.canHost);
+  renderUpdateUi();
 
   // Hero Header
   $("hero-server-name").textContent = (probe && probe.status === "online" && probe.server_name) || (srv ? srv.name : "Arcantia");
@@ -662,6 +688,7 @@ async function init() {
   state.gameFound = data.game_found;
   state.os = data.os;
   state.protocolVersion = data.protocol_version;
+  state.appVersion = data.app_version || "1.3.1";
 
   syncAuthInputs();
 
@@ -669,12 +696,127 @@ async function init() {
   document.querySelector('.house-tile[data-house="Gryffindor"]').classList.add("selected");
 
   applyI18n();
+  setupUpdateListener();
+  checkForUpdates(true);
   await pollHost();
   await probeAll();
 
   setInterval(pollHost, 2000);
   setInterval(pollModStatus, 1200);
   setInterval(() => probeOne(state.config.selected), 15000);
+}
+
+function renderUpdateUi() {
+  const btn = $("btn-update-sidebar");
+  const label = $("update-sidebar-label");
+  const badge = $("update-sidebar-badge");
+  const banner = $("update-banner");
+  const info = state.updateInfo;
+  if (info && info.has_update) {
+    btn.classList.add("has-update");
+    label.textContent = `${t("updateAvailable")} (${info.tag})`;
+    badge.textContent = t("updateBadgeNew");
+    badge.classList.remove("hidden");
+    $("update-banner-title").textContent = `${t("updateAvailable")}: ${info.tag}`;
+    $("update-banner-sub").textContent = info.release_name || info.tag;
+    banner.classList.remove("hidden");
+  } else {
+    btn.classList.remove("has-update");
+    label.textContent = t("updateCheck");
+    badge.classList.add("hidden");
+    banner.classList.add("hidden");
+  }
+}
+
+function openUpdateModal() {
+  const info = state.updateInfo;
+  if (!info) return;
+  $("update-modal-title").textContent = info.release_name || `${t("updateAvailable")} ${info.tag}`;
+  $("update-version-pill").textContent = `v${info.current_version} → ${info.tag}`;
+  $("update-notes").textContent = info.notes || t("updateNoNotes");
+  const filesRow = $("update-files-row");
+  filesRow.innerHTML = "";
+  (info.assets_summary || []).forEach((name) => {
+    const tag = document.createElement("span");
+    tag.className = "tag soft";
+    tag.textContent = name;
+    filesRow.appendChild(tag);
+  });
+  $("update-error").classList.add("hidden");
+  if (!state.updating) {
+    $("update-progress-wrap").classList.add("hidden");
+    $("btn-update-install").disabled = false;
+    $("btn-update-install").textContent = t("updateInstall");
+    $("btn-update-close").disabled = false;
+  }
+  $("update-modal").classList.remove("hidden");
+}
+
+function setupUpdateListener() {
+  if (!window.__TAURI__ || !window.__TAURI__.event) return;
+  window.__TAURI__.event.listen("update-progress", (event) => {
+    const p = event.payload || {};
+    $("update-progress-wrap").classList.remove("hidden");
+    $("update-progress-fill").style.width = `${Math.max(0, Math.min(100, p.percent || 0))}%`;
+    $("update-progress-text").textContent = p.message || "";
+  });
+}
+
+async function checkForUpdates(silent = false) {
+  const btn = $("btn-update-sidebar");
+  const label = $("update-sidebar-label");
+  if (!silent) {
+    btn.disabled = true;
+    label.textContent = t("updateChecking");
+  }
+  try {
+    const info = await invoke("check_for_updates");
+    state.updateInfo = info;
+    renderUpdateUi();
+    if (!silent) {
+      if (info.has_update) {
+        openUpdateModal();
+      } else {
+        showToast(`${t("updateUpToDate")} (v${info.current_version} · GitHub ${info.tag})`);
+      }
+    }
+  } catch (err) {
+    if (!silent) {
+      showToast(String(err), true);
+    }
+    renderUpdateUi();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function runInstallUpdate() {
+  if (state.updating) return;
+  state.updating = true;
+  $("update-error").classList.add("hidden");
+  $("update-progress-wrap").classList.remove("hidden");
+  $("update-progress-fill").style.width = "6%";
+  $("update-progress-text").textContent = t("updateInstalling");
+  $("btn-update-install").disabled = true;
+  $("btn-update-install").textContent = t("updateInstalling");
+  $("btn-update-close").disabled = true;
+  try {
+    const res = await invoke("install_update");
+    $("update-progress-fill").style.width = "100%";
+    $("update-progress-text").textContent = res.message;
+    showToast(res.message);
+    if (!res.restarting) {
+      state.updating = false;
+      $("btn-update-close").disabled = false;
+    }
+  } catch (err) {
+    state.updating = false;
+    $("update-error").textContent = String(err);
+    $("update-error").classList.remove("hidden");
+    $("btn-update-install").disabled = false;
+    $("btn-update-install").textContent = t("updateInstall");
+    $("btn-update-close").disabled = false;
+  }
 }
 
 // ---------- Event Listeners ----------
@@ -870,5 +1012,18 @@ $("btn-copy-fp").addEventListener("click", async () => {
   showToast(t("copied"));
 });
 $("btn-admin-refresh").addEventListener("click", () => loadAdminPlayers());
+
+$("btn-update-sidebar").addEventListener("click", () => {
+  if (state.updateInfo && state.updateInfo.has_update) {
+    openUpdateModal();
+  } else {
+    checkForUpdates(false);
+  }
+});
+$("btn-open-update").addEventListener("click", () => openUpdateModal());
+$("btn-update-close").addEventListener("click", () => {
+  if (!state.updating) $("update-modal").classList.add("hidden");
+});
+$("btn-update-install").addEventListener("click", () => runInstallUpdate());
 
 init();

@@ -113,6 +113,12 @@ pub fn read_mod_status(lang: &str) -> ModStatusDto {
     }
 }
 
+/// Prüft auf Windows, ob Hogwarts Legacy gerade läuft (verhindert gesperrte `arcantia_mod.dll` beim Update).
+#[cfg(windows)]
+pub fn is_game_running() -> bool {
+    win_find_real_game_pid().is_some()
+}
+
 /// Startet das Spiel (auf Linux über Steam; auf Windows inkl. nativem Injector).
 pub fn start_game_with_mod(game_dir: &str, lang: &str) -> Result<String, String> {
     #[cfg(not(windows))]

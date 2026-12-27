@@ -23,7 +23,9 @@ use tracing::{debug, info};
 use crate::game::{CreatedCharacter, server_gender};
 use crate::sync::anim::{Clip, PuppetMotion, yaw_quat};
 use crate::sync::loadout::{Loadout, SpellSlot};
-use crate::ue::call::{RawArray, SoftPtrMap, UeString, read_u8_name_map};
+use crate::ue::call::{
+    RawArray, SoftPtrMap, UeString, read_fstring, read_name_name_map, read_u8_name_map,
+};
 use crate::ue::memory::{read_checked, write};
 use crate::ue::{Engine, ObjectPtr, hooks};
 
@@ -109,7 +111,12 @@ pub(super) fn apply_look_now(engine: &Engine, actor: ObjectPtr, spec: &LookSpec)
 /// padrão) e, por cima, cada peça escolhida — **synchron** (`bForceSync = true`), damit sich
 /// `LoadFullBodyPreset` und die einzelnen `LoadPreset`-Aufrufe nicht asynchron gegenseitig
 /// abbrechen oder mit dem Standard-Gesicht überschreiben.
-fn dress_look_now(engine: &Engine, component: ObjectPtr, spec: &LookSpec) -> Result<()> {
+fn dress_look_now(
+    engine: &Engine,
+    actor: ObjectPtr,
+    component: ObjectPtr,
+    spec: &LookSpec,
+) -> Result<()> {
     use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
     use phoenix::avatar_presets_manager::{FULL_NAME, functions};
 
@@ -161,13 +168,284 @@ fn dress_look_now(engine: &Engine, component: ObjectPtr, spec: &LookSpec) -> Res
         "Remote-Charakter-Aussehen angewendet"
     );
     if let Some(ref outfit) = spec.outfit {
-        apply_outfit_on_component_now(engine, component, outfit, true)?;
+        apply_outfit_on_actor_now(engine, actor, component, outfit, true)?;
     }
     Ok(())
 }
 
-/// Liest die aktuell sichtbare Kleidung (inkl. Transmog & Kapuze) vom lokalen Spieler über
-/// `UCustomizableCharacterComponent::GetAllOutfitItemTypes()` + `GetAddOnMeshPieceName()`.
+/// Präfix für farb- und transmog-treue `UGearManager`-Outfit-Slots innerhalb von `CharacterOutfit`.
+pub(super) const GEAR_SLOT_PREFIX: &str = "Arc_Gear_";
+pub(super) const HOUSE_SLOT_NAME: &str = "Arc_House";
+pub(super) const HOOD_SLOT_NAME: &str = "Arc_Hood";
+pub(super) const WAND_SLOT_NAME: &str = "Arc_Wand";
+
+const GEAR_MANAGER_CLASS: &str = "Phoenix.GearManager";
+const PHOENIX_BP_LIBRARY_CLASS: &str = "Phoenix.PhoenixBPLibrary";
+
+const GEAR_GET_ACTOR_EQUIPPED: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.GearManager.GetActorEquippedGearItemID",
+    owner: GEAR_MANAGER_CLASS,
+    name: "GetActorEquippedGearItemID",
+    signature: "struct FGearItemID GetActorEquippedGearItemID(struct AActor* Actor, enum class EGearSlotIDEnum SlotID)",
+    flags: "Final|Native|Static|Public|BlueprintCallable|BlueprintPure",
+};
+
+const GEAR_GET_APPEARANCE_OVERRIDE: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.GearManager.GetEquippedGearAppearanceOverrideID",
+    owner: GEAR_MANAGER_CLASS,
+    name: "GetEquippedGearAppearanceOverrideID",
+    signature: "struct FString GetEquippedGearAppearanceOverrideID(struct FString ActorId, enum class EGearSlotIDEnum SlotID)",
+    flags: "Final|Native|Static|Public|BlueprintCallable|BlueprintPure",
+};
+
+const GEAR_GET_APPEARANCE_FROM_IDS: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.GearManager.GetGearAppearanceFromGearIDs",
+    owner: GEAR_MANAGER_CLASS,
+    name: "GetGearAppearanceFromGearIDs",
+    signature: "struct TMap<struct FName, struct FName> GetGearAppearanceFromGearIDs(struct TArray<struct FName>& GearIDs)",
+    flags: "Final|Native|Static|Private|HasOutParms|BlueprintCallable",
+};
+
+const GEAR_EDITOR_LOAD_APPEARANCE: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.GearManager.EditorLoadGearAppearance",
+    owner: GEAR_MANAGER_CLASS,
+    name: "EditorLoadGearAppearance",
+    signature: "bool EditorLoadGearAppearance(struct AActor* Actor, struct FString GearAppearanceID, struct FString HouseIDOverride)",
+    flags: "Final|Native|Static|Public|BlueprintCallable",
+};
+
+const GEAR_EDITOR_LOAD_GEAR: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.GearManager.EditorLoadGear",
+    owner: GEAR_MANAGER_CLASS,
+    name: "EditorLoadGear",
+    signature: "bool EditorLoadGear(struct AActor* Actor, struct FString GearID, bool bResetToEquipped)",
+    flags: "Final|Native|Static|Public|BlueprintCallable",
+};
+
+const GEAR_EDITOR_CLEAR_SLOT: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.GearManager.EditorClearSlot",
+    owner: GEAR_MANAGER_CLASS,
+    name: "EditorClearSlot",
+    signature: "bool EditorClearSlot(struct AActor* Actor, enum class EGearSlotIDEnum SlotID)",
+    flags: "Final|Native|Static|Public|BlueprintCallable",
+};
+
+const GEAR_IS_HOOD_UP: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.GearManager.IsHoodUp",
+    owner: GEAR_MANAGER_CLASS,
+    name: "IsHoodUp",
+    signature: "bool IsHoodUp(struct AActor* Actor)",
+    flags: "Final|Native|Static|Public|BlueprintCallable",
+};
+
+const GEAR_SET_HOOD_POSITION: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.GearManager.SetHoodPosition",
+    owner: GEAR_MANAGER_CLASS,
+    name: "SetHoodPosition",
+    signature: "void SetHoodPosition(struct AActor* Actor, struct FGearItemID& GearItemID, bool bHoodUp, bool bRebuildCharacter)",
+    flags: "Final|Native|Static|Public|HasOutParms|BlueprintCallable",
+};
+
+const BP_GET_OBJECT_HOUSE_ID: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.PhoenixBPLibrary.GetObjectHouseID",
+    owner: PHOENIX_BP_LIBRARY_CLASS,
+    name: "GetObjectHouseID",
+    signature: "enum class HouseIds GetObjectHouseID(struct AActor* Actor)",
+    flags: "Final|Native|Static|Public|BlueprintCallable|BlueprintPure",
+};
+
+const SCENE_DOES_SOCKET_EXIST: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Engine.SceneComponent.DoesSocketExist",
+    owner: "Engine.SceneComponent",
+    name: "DoesSocketExist",
+    signature: "bool DoesSocketExist(struct FName InSocketName)",
+    flags: "Native|Public|BlueprintCallable|BlueprintPure|Const",
+};
+
+const CUSTOM_WAND_SET_STYLE: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function BP_CustomizableWand.BP_CustomizableWand_C.SetWandStyle",
+    owner: "BP_CustomizableWand.BP_CustomizableWand_C",
+    name: "SetWandStyle",
+    signature: "void SetWandStyle(struct FName NewWandName)",
+    flags: "Public|HasDefaults|BlueprintCallable|BlueprintEvent",
+};
+
+/// Exaktes Speicherlayout von `Phoenix.FGearItemID` (`0x14` = 20 Bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GearItemIdRaw {
+    gear_id: FName,
+    gear_variation: FName,
+    is_equipped: u8,
+    gear_item_slot: u8,
+    pad: [u8; 2],
+}
+
+/// Prozessweiter Cache für den echten Zauberstab-Socket und Default-Stil des lokalen Spielers.
+static LOCAL_WAND_SOCKET: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static LOCAL_WAND_STYLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn house_name_from_enum(id: u8) -> &'static str {
+    match id {
+        0 => "Gryffindor",
+        1 => "Hufflepuff",
+        2 => "Ravenclaw",
+        3 => "Slytherin",
+        _ => "Gryffindor",
+    }
+}
+
+fn is_empty_appearance(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("None")
+        || trimmed.eq_ignore_ascii_case("Empty")
+        || trimmed.eq_ignore_ascii_case("NoGear")
+        || trimmed.to_ascii_lowercase().ends_with("_empty")
+}
+
+fn read_player_house_name_now(engine: &Engine, actor: ObjectPtr) -> String {
+    if let Ok(bp_cdo) = cdo(engine, PHOENIX_BP_LIBRARY_CLASS)
+        && let Ok(mut f) = engine.frame(&BP_GET_OBJECT_HOUSE_ID)
+        && f.set("Actor", actor).is_ok()
+    {
+        // SAFETY: game thread; statische Methode auf CDO, actor lebt.
+        unsafe { engine.invoke(bp_cdo, &mut f) };
+        if let Ok(id) = f.get::<u8>("ReturnValue") {
+            return house_name_from_enum(id).to_owned();
+        }
+    }
+    "Gryffindor".to_owned()
+}
+
+fn read_local_wand_info_now(engine: &Engine, actor: ObjectPtr) -> Option<String> {
+    // 1. Stil lesen (`Biped_Player.GetWandStyle`, Fallback `GetWandBaseStyle`).
+    let mut style = String::new();
+    for func in [
+        &phoenix::biped_player::functions::GET_WAND_STYLE,
+        &phoenix::biped_player::functions::GET_WAND_BASE_STYLE,
+    ] {
+        if let Ok(mut f) = engine.frame(func) {
+            // SAFETY: game thread; actor ist der lebende lokale ABiped_Player.
+            unsafe { engine.invoke(actor, &mut f) };
+            if let Ok(fname) = f.get::<FName>("ReturnValue")
+                && fname.comparison_index != 0
+                // SAFETY: FName direkt vom Spiel geliefert.
+                && let Some(text) = unsafe { engine.names.resolve(fname) }
+                && !is_empty_appearance(&text)
+            {
+                style = text;
+                break;
+            }
+        }
+    }
+    if !style.is_empty()
+        && let Ok(mut g) = LOCAL_WAND_STYLE.lock()
+        && g.as_deref() != Some(style.as_str())
+    {
+        info!(style = %style, "lokaler Zauberstab-Stil ermittelt");
+        *g = Some(style.clone());
+    }
+
+    // 2. Einmalig den echten Hand-Socket vom aktiven lokalen `AWandTool` ermitteln.
+    let need_socket = LOCAL_WAND_SOCKET.lock().is_ok_and(|g| g.is_none());
+    if need_socket
+        && let Ok(mut f) = engine.frame(&phoenix::biped_character::functions::GET_WAND)
+    {
+        // SAFETY: game thread; actor lebt.
+        unsafe { engine.invoke(actor, &mut f) };
+        if let Ok(wand) = f.get::<ObjectPtr>("ReturnValue")
+            && wand != 0
+            && engine.is_live(wand)
+        {
+            // `ATool::AttachSocket` liegt laut Toolset_classes.h bei Offset +0x278.
+            let mut found_socket = None;
+            if let Some(fname) = read_checked::<FName>(wand + 0x278)
+                && fname.comparison_index != 0
+                // SAFETY: FName aus lebendem ATool.
+                && let Some(s) = unsafe { engine.names.resolve(fname) }
+                && !s.is_empty()
+                && !s.eq_ignore_ascii_case("None")
+            {
+                found_socket = Some(s);
+            }
+            if found_socket.is_none()
+                && let Some(root) = pointer(wand, engine::actor::offsets::ROOT_COMPONENT)
+                    .filter(|p| engine.is_live(*p))
+                && let Ok(mut gf) = engine.frame(&engine::scene_component::functions::GET_ATTACH_SOCKET_NAME)
+            {
+                // SAFETY: game thread; root ist lebendes USceneComponent.
+                unsafe { engine.invoke(root, &mut gf) };
+                if let Ok(fname) = gf.get::<FName>("ReturnValue")
+                    && fname.comparison_index != 0
+                    // SAFETY: FName direkt vom Spiel geliefert.
+                    && let Some(s) = unsafe { engine.names.resolve(fname) }
+                    && !s.is_empty()
+                    && !s.eq_ignore_ascii_case("None")
+                {
+                    found_socket = Some(s);
+                }
+            }
+            if let Some(sock) = found_socket
+                && let Ok(mut g) = LOCAL_WAND_SOCKET.lock()
+            {
+                info!(socket = %sock, "echter Zauberstab-Socket vom lokalen Spieler ermittelt");
+                *g = Some(sock);
+            }
+        }
+    }
+
+    (!style.is_empty()).then_some(style)
+}
+
+fn resolve_gear_appearances_now(
+    engine: &Engine,
+    gear_cdo: ObjectPtr,
+    gear_ids: &[FName],
+) -> HashMap<(u32, u32), String> {
+    let mut out = HashMap::new();
+    if gear_ids.is_empty() {
+        return out;
+    }
+    let Ok(mut f) = engine.frame(&GEAR_GET_APPEARANCE_FROM_IDS) else {
+        return out;
+    };
+    let arr = RawArray {
+        data: gear_ids.as_ptr() as usize,
+        num: i32::try_from(gear_ids.len()).unwrap_or(0),
+        max: i32::try_from(gear_ids.len()).unwrap_or(0),
+    };
+    if f.set("GearIDs", arr).is_err() {
+        return out;
+    }
+    // SAFETY: game thread; statische Methode auf CDO; `gear_ids` lebt bis nach invoke.
+    unsafe { engine.invoke(gear_cdo, &mut f) };
+    let Ok(raw_map) = f.raw("ReturnValue") else {
+        return out;
+    };
+    let Ok(pairs) = read_name_name_map(raw_map) else {
+        return out;
+    };
+    for (k, v) in pairs {
+        if v.comparison_index == 0 {
+            continue;
+        }
+        // SAFETY: FName aus frisch vom Spiel zurückgegebener TMap.
+        if let Some(text) = unsafe { engine.names.resolve(v) }
+            && !is_empty_appearance(&text)
+        {
+            out.insert((k.comparison_index, k.number), text);
+        }
+    }
+    out
+}
+
+/// Liest die aktuell sichtbare Kleidung inkl. **Farben, Material-Overrides, Transmog, Hausfarbe,
+/// Kapuze und Zauberstab-Stil** über `Phoenix.GearManager` + `Phoenix.Biped_Player`.
+///
+/// Überträgt die 6 `EGearSlotIDEnum`-Slots (`Arc_Gear_0..5`), `Arc_House`, `Arc_Hood` und
+/// `Arc_Wand` im v9-kompatiblen `CharacterOutfit`. So bleiben auf Remote-Puppets alle echten
+/// Farben, Texturen und Haus-Wappen erhalten (statt weißer ungefärbter Basis-Meshes).
 pub(super) fn read_outfit_now(
     engine: &Engine,
     actor: ObjectPtr,
@@ -182,7 +460,149 @@ pub(super) fn read_outfit_now(
         return Ok(None);
     }
 
-    // `GetAllOutfitItemTypes()` allokiert ein UE4-TArray — einmal pro Prozess cachen.
+    // Charakter-ID (`"Player0"`) für Transmog-Abfrage holen.
+    let mut actor_id_str = "Player0".to_owned();
+    if let Ok(mut id_f) = engine.frame(&ccc::functions::GET_CHARACTER_ID) {
+        // SAFETY: game thread; component lebt.
+        unsafe { engine.invoke(component, &mut id_f) };
+        if let Ok(fname) = id_f.get::<FName>("OutCharacterID")
+            && fname.comparison_index != 0
+            // SAFETY: FName vom Spiel zurückgegeben.
+            && let Some(resolved) = unsafe { engine.names.resolve(fname) }
+            && !resolved.is_empty()
+            && !resolved.eq_ignore_ascii_case("None")
+        {
+            actor_id_str = resolved;
+        }
+    }
+
+    let wand_style = read_local_wand_info_now(engine, actor);
+
+    if let Ok(gear_cdo) = cdo(engine, GEAR_MANAGER_CLASS)
+        && let Ok(mut eq_f) = engine.frame(&GEAR_GET_ACTOR_EQUIPPED)
+        && let Ok(mut ov_f) = engine.frame(&GEAR_GET_APPEARANCE_OVERRIDE)
+    {
+        let mut raw_slots: [Option<(FName, String, Option<String>)>; 6] = Default::default();
+        let mut lookup_ids: Vec<FName> = Vec::new();
+        let actor_id_ue = UeString::new(&actor_id_str);
+
+        for slot in 0u8..6u8 {
+            // 1. Transmog-Override prüfen (`GetEquippedGearAppearanceOverrideID`).
+            ov_f.reset();
+            let mut override_str = String::new();
+            if ov_f.set("ActorId", actor_id_ue.as_fstring()).is_ok()
+                && ov_f.set::<u8>("SlotID", slot).is_ok()
+            {
+                // SAFETY: game thread; statische Methode auf CDO; `actor_id_ue` lebt.
+                unsafe { engine.invoke(gear_cdo, &mut ov_f) };
+                if let Ok(ret) = ov_f.get::<RawArray>("ReturnValue") {
+                    override_str = read_fstring(ret);
+                }
+            }
+
+            // 2. Ausgerüstetes Item lesen (`GetActorEquippedGearItemID`).
+            eq_f.reset();
+            let mut gear_fname = FName {
+                comparison_index: 0,
+                number: 0,
+            };
+            let mut gear_name = String::new();
+            if eq_f.set("Actor", actor).is_ok() && eq_f.set::<u8>("SlotID", slot).is_ok() {
+                // SAFETY: game thread; statische Methode auf CDO; actor lebt.
+                unsafe { engine.invoke(gear_cdo, &mut eq_f) };
+                if let Ok(item) = eq_f.get::<GearItemIdRaw>("ReturnValue")
+                    && item.gear_id.comparison_index != 0
+                    // SAFETY: FName direkt vom Spiel geliefert.
+                    && let Some(text) = unsafe { engine.names.resolve(item.gear_id) }
+                    && !is_empty_appearance(&text)
+                {
+                    gear_fname = item.gear_id;
+                    gear_name = text;
+                }
+            }
+
+            let trimmed_ov = override_str.trim();
+            if !trimmed_ov.is_empty() {
+                // Transmog gesetzt (kann auch `"Empty"` / `*_Empty` für unsichtbar sein).
+                let resolved_ov = if is_empty_appearance(trimmed_ov) {
+                    String::new()
+                } else {
+                    trimmed_ov.to_owned()
+                };
+                raw_slots[slot as usize] = Some((gear_fname, gear_name, Some(resolved_ov)));
+            } else if !gear_name.is_empty() {
+                lookup_ids.push(gear_fname);
+                raw_slots[slot as usize] = Some((gear_fname, gear_name, None));
+            }
+        }
+
+        let mapped = resolve_gear_appearances_now(engine, gear_cdo, &lookup_ids);
+        let mut pieces = Vec::with_capacity(9);
+        let mut active_gear = 0usize;
+
+        for (slot, entry) in raw_slots.iter().enumerate() {
+            let appearance = match entry {
+                Some((_, _, Some(ov))) => ov.clone(),
+                Some((fname, gear_name, None)) => mapped
+                    .get(&(fname.comparison_index, fname.number))
+                    .cloned()
+                    .unwrap_or_else(|| gear_name.clone()),
+                None => String::new(),
+            };
+            if !appearance.is_empty() {
+                active_gear += 1;
+            }
+            pieces.push(OutfitPiece {
+                slot: format!("{GEAR_SLOT_PREFIX}{slot}"),
+                piece: appearance,
+            });
+        }
+
+        if active_gear > 0 {
+            let house = read_player_house_name_now(engine, actor);
+            pieces.push(OutfitPiece {
+                slot: HOUSE_SLOT_NAME.to_owned(),
+                piece: house,
+            });
+
+            let mut hood_up = false;
+            if let Ok(mut hf) = engine.frame(&GEAR_IS_HOOD_UP)
+                && hf.set("Actor", actor).is_ok()
+            {
+                // SAFETY: game thread; statische Methode auf CDO; actor lebt.
+                unsafe { engine.invoke(gear_cdo, &mut hf) };
+                hood_up = hf.get_bool("ReturnValue").unwrap_or(false);
+            }
+            pieces.push(OutfitPiece {
+                slot: HOOD_SLOT_NAME.to_owned(),
+                piece: if hood_up { "1" } else { "0" }.to_owned(),
+            });
+
+            if let Some(style) = wand_style {
+                pieces.push(OutfitPiece {
+                    slot: WAND_SLOT_NAME.to_owned(),
+                    piece: style,
+                });
+            }
+
+            pieces.sort_by(|a, b| a.slot.cmp(&b.slot));
+            let outfit = CharacterOutfit { pieces };
+            if arcantia_protocol::validate::character_outfit(&outfit).is_ok() {
+                return Ok(Some(outfit));
+            }
+        }
+    }
+
+    // Fallback (z. B. ganz frühe Intro-Phase ohne GearManager-Einträge).
+    read_legacy_addon_outfit_now(engine, component)
+}
+
+fn read_legacy_addon_outfit_now(
+    engine: &Engine,
+    component: ObjectPtr,
+) -> Result<Option<CharacterOutfit>> {
+    use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
+
     static OUTFIT_SLOTS: std::sync::Mutex<Option<Vec<(FName, String)>>> =
         std::sync::Mutex::new(None);
     let slots = {
@@ -223,10 +643,6 @@ pub(super) fn read_outfit_now(
                 }
             }
             if !resolved.is_empty() {
-                info!(
-                    slots = ?resolved.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
-                    "UE4-Outfit-Slots ermittelt"
-                );
                 *guard = Some(resolved.clone());
             }
             resolved
@@ -242,7 +658,7 @@ pub(super) fn read_outfit_now(
     for (slot_fname, slot_name) in &slots {
         f.reset();
         f.set("Name", *slot_fname)?;
-        // SAFETY: game thread; component ist eine lebende UCustomizableCharacterComponent.
+        // SAFETY: game thread; component lebt.
         unsafe { engine.invoke(component, &mut f) };
         let piece_fname: FName = f.get("ReturnValue").unwrap_or(FName {
             comparison_index: 0,
@@ -278,9 +694,26 @@ pub(super) fn read_outfit_now(
     Ok(Some(outfit))
 }
 
-/// Wendet Kleidung / Outfits / Transmog auf einem Remote-Puppet an (`SetAddOnMesh` + `RebuildAddOnMeshes`).
-/// Verändert ausschließlich den `UCustomizableCharacterComponent` des Remote-Puppets —
-/// das lokale Inventar und `GearManager` des Spielers bleiben völlig unberührt.
+/// Extrahiert den synchronisierten Zauberstab-Stil (`Arc_Wand`) aus einem `CharacterOutfit`.
+pub(super) fn extract_wand_style(outfit: &CharacterOutfit) -> Option<String> {
+    outfit
+        .pieces
+        .iter()
+        .find(|p| p.slot == WAND_SLOT_NAME && !is_empty_appearance(&p.piece))
+        .map(|p| p.piece.clone())
+}
+
+/// Prüft, ob ein `CharacterOutfit` bereits im neuen farb-/transmog-treuen `Arc_Gear_*`-Format vorliegt.
+pub(super) fn has_gear_appearance_slots(outfit: &CharacterOutfit) -> bool {
+    outfit
+        .pieces
+        .iter()
+        .any(|p| p.slot.starts_with(GEAR_SLOT_PREFIX))
+}
+
+/// Wendet Kleidung / Outfits / Transmog auf einem Remote-Puppet an (mit echten Farben &
+/// Haus-Material-Overrides über `UGearManager::EditorLoadGearAppearance` + `EditorClearSlot`).
+/// Verändert ausschließlich das Remote-Puppet — das lokale Inventar bleibt völlig unberührt.
 pub(super) fn apply_outfit_now(
     engine: &Engine,
     actor: ObjectPtr,
@@ -288,21 +721,22 @@ pub(super) fn apply_outfit_now(
 ) -> Result<()> {
     use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
 
-    if is_fast_traveling_now(engine) {
+    if is_fast_traveling_now(engine) || in_fast_travel_window() {
         bail!("FastTravel aktiv — Remote-Outfit verschoben");
     }
     let component = component_now(engine, actor, ccc::FULL_NAME)?;
     if component == 0 || !engine.is_live(component) {
         bail!("Puppet ohne CustomizableCharacterComponent");
     }
-    apply_outfit_on_component_now(engine, component, outfit, true)
+    apply_outfit_on_actor_now(engine, actor, component, outfit, true)
 }
 
 /// Wendet die vom Server gespeicherte Kleidung / Transmog auf den **lokalen Spieler** an.
 ///
-/// Gibt `Ok(false)` zurück, solange Fast-Travel aktiv ist oder `UCustomizableCharacterComponent::IsLoading()`
-/// noch läuft (z. B. direkt nach `apply_look_now` / `ReloadCharacter`), damit das Outfit nicht zu früh
-/// überschrieben wird. Verändert `SetAsyncLoad` bewusst **nicht**, damit Fast-Travel asynchron bleibt.
+/// Verwirft alte Legacy-`SetAddOnMesh`-Einträge (ohne `Arc_Gear_*`), damit niemals wieder
+/// Material-Farbparameter auf Weiß zurückgesetzt werden. Bei `Arc_Gear_*`-Einträgen wird
+/// nur eingegriffen, falls der lokale Spieler (z. B. ohne geladenen Vollspielstand) noch
+/// abweichende Kleidung trägt.
 pub(super) fn apply_local_outfit_now(
     engine: &Engine,
     actor: ObjectPtr,
@@ -310,7 +744,7 @@ pub(super) fn apply_local_outfit_now(
 ) -> Result<bool> {
     use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
 
-    if outfit.pieces.is_empty() {
+    if outfit.pieces.is_empty() || !has_gear_appearance_slots(outfit) {
         return Ok(true);
     }
     if is_fast_traveling_now(engine)
@@ -323,34 +757,151 @@ pub(super) fn apply_local_outfit_now(
     if component == 0 || !engine.is_live(component) {
         return Ok(false);
     }
-    apply_outfit_on_component_now(engine, component, outfit, false)?;
+    // Wenn der lokale Vollspielstand bereits dasselbe Outfit geladen hat, keinen unnötigen Reload auslösen.
+    if let Ok(Some(current)) = read_outfit_now(engine, actor)
+        && current == *outfit
+    {
+        return Ok(true);
+    }
+    apply_outfit_on_actor_now(engine, actor, component, outfit, false)?;
     Ok(true)
 }
 
-fn apply_outfit_on_component_now(
+fn apply_outfit_on_actor_now(
     engine: &Engine,
+    actor: ObjectPtr,
     component: ObjectPtr,
     outfit: &CharacterOutfit,
-    force_sync: bool,
+    is_remote: bool,
 ) -> Result<()> {
     use arcantia_sdk::customizablecharacter::customizable_character_component as ccc;
 
     if outfit.pieces.is_empty() {
         return Ok(());
     }
-    if is_fast_traveling_now(engine) {
+    if is_fast_traveling_now(engine) || in_fast_travel_window() {
         bail!("FastTravel aktiv — Outfit verschoben");
     }
-    if force_sync
-        && let Ok(mut async_cfg) = engine.frame(&ccc::functions::SET_ASYNC_LOAD)
+
+    if has_gear_appearance_slots(outfit) {
+        let gear_cdo = cdo(engine, GEAR_MANAGER_CLASS)?;
+        let house = outfit
+            .pieces
+            .iter()
+            .find(|p| p.slot == HOUSE_SLOT_NAME && !p.piece.is_empty())
+            .map(|p| p.piece.as_str())
+            .unwrap_or("Gryffindor");
+        let house_ue = UeString::new(house);
+
+        let mut loaded = 0usize;
+        let mut cleared = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut back_gear_id: Option<String> = None;
+
+        for slot in 0u8..6u8 {
+            let key = format!("{GEAR_SLOT_PREFIX}{slot}");
+            let Some(item) = outfit.pieces.iter().find(|p| p.slot == key) else {
+                continue;
+            };
+            if is_empty_appearance(&item.piece) {
+                if let Ok(mut cf) = engine.frame(&GEAR_EDITOR_CLEAR_SLOT)
+                    && cf.set("Actor", actor).is_ok()
+                    && cf.set::<u8>("SlotID", slot).is_ok()
+                {
+                    // SAFETY: game thread; statische Methode auf CDO; actor lebt.
+                    unsafe { engine.invoke(gear_cdo, &mut cf) };
+                    cleared += 1;
+                }
+                continue;
+            }
+            if slot == 2 {
+                back_gear_id = Some(item.piece.clone());
+            }
+            let app_ue = UeString::new(&item.piece);
+            let mut ok = false;
+            if let Ok(mut lf) = engine.frame(&GEAR_EDITOR_LOAD_APPEARANCE)
+                && lf.set("Actor", actor).is_ok()
+                && lf.set("GearAppearanceID", app_ue.as_fstring()).is_ok()
+                && lf.set("HouseIDOverride", house_ue.as_fstring()).is_ok()
+            {
+                // SAFETY: game thread; statische Methode auf CDO; FStrings leben bis nach invoke.
+                unsafe { engine.invoke(gear_cdo, &mut lf) };
+                ok = lf.get_bool("ReturnValue").unwrap_or(false);
+            }
+            if !ok
+                && let Ok(mut gf) = engine.frame(&GEAR_EDITOR_LOAD_GEAR)
+                && gf.set("Actor", actor).is_ok()
+                && gf.set("GearID", app_ue.as_fstring()).is_ok()
+                && gf.set_bool("bResetToEquipped", false).is_ok()
+            {
+                // SAFETY: game thread; Fallback für rohe GearID.
+                unsafe { engine.invoke(gear_cdo, &mut gf) };
+                ok = gf.get_bool("ReturnValue").unwrap_or(false);
+            }
+            if ok {
+                loaded += 1;
+            } else {
+                failed.push(format!("{slot}={}", item.piece));
+            }
+        }
+
+        // Kapuzen-Zustand übernehmen (nur wenn ein Umhang/Back-Slot gesetzt ist).
+        if let Some(back_id) = back_gear_id
+            && let Some(hood_piece) = outfit.pieces.iter().find(|p| p.slot == HOOD_SLOT_NAME)
+        {
+            let hood_up = hood_piece.piece == "1";
+            // SAFETY: game thread (contrato do módulo).
+            if let Ok(back_fname) = unsafe { engine.make_name(&back_id) }
+                && let Ok(mut hf) = engine.frame(&GEAR_SET_HOOD_POSITION)
+            {
+                let item_id = GearItemIdRaw {
+                    gear_id: back_fname,
+                    gear_variation: FName {
+                        comparison_index: 0,
+                        number: 0,
+                    },
+                    is_equipped: 1,
+                    gear_item_slot: 2,
+                    pad: [0; 2],
+                };
+                if hf.set("Actor", actor).is_ok()
+                    && hf.set("GearItemID", item_id).is_ok()
+                    && hf.set_bool("bHoodUp", hood_up).is_ok()
+                    && hf.set_bool("bRebuildCharacter", true).is_ok()
+                {
+                    // SAFETY: game thread; statische Methode auf CDO.
+                    unsafe { engine.invoke(gear_cdo, &mut hf) };
+                }
+            }
+        }
+
+        info!(
+            remote = is_remote,
+            house,
+            loaded,
+            cleared,
+            ?failed,
+            "farbtreue GearManager-Kleidung/Transmog angewendet"
+        );
+        return Ok(());
+    }
+
+    // Legacy-Fallback (nur für Remote-Puppets von älteren Clients — niemals bResetMaterialParams=true!).
+    if !is_remote {
+        return Ok(());
+    }
+    if let Ok(mut async_cfg) = engine.frame(&ccc::functions::SET_ASYNC_LOAD)
         && async_cfg.set_bool("bInAsyncLoad", false).is_ok()
     {
-        // SAFETY: game thread; component vivo (nur für Remote-Puppets!).
+        // SAFETY: game thread; component lebt.
         unsafe { engine.invoke(component, &mut async_cfg) };
     }
     let mut set_count = 0usize;
     let mut cleared_count = 0usize;
     for item in &outfit.pieces {
+        if item.slot.starts_with("Arc_") {
+            continue;
+        }
         // SAFETY: game thread (contrato do módulo).
         let slot_fname = unsafe { engine.make_name(&item.slot) }?;
         let piece_fname = if item.piece.is_empty() {
@@ -367,26 +918,18 @@ fn apply_outfit_on_component_now(
         let mut set = engine.frame(&ccc::functions::SET_ADD_ON_MESH)?;
         set.set("CharacterPieceType", slot_fname)?;
         set.set("CharacterPieceName", piece_fname)?;
-        set.set_bool("bResetMaterialParams", true)?;
-        // SAFETY: game thread; component ist eine lebende UCustomizableCharacterComponent.
+        set.set_bool("bResetMaterialParams", false)?;
+        // SAFETY: game thread; component lebt.
         unsafe { engine.invoke(component, &mut set) };
     }
     let mut rebuild = engine.frame(&ccc::functions::REBUILD_ADD_ON_MESHES)?;
-    // SAFETY: game thread; baut AddOn-Meshes für das neue Outfit neu.
+    // SAFETY: game thread; baut AddOn-Meshes für das Legacy-Outfit neu.
     unsafe { engine.invoke(component, &mut rebuild) };
-    if force_sync {
-        info!(
-            set_count,
-            cleared_count,
-            "Remote-Kleidung/Transmog angewendet"
-        );
-    } else {
-        info!(
-            set_count,
-            cleared_count,
-            "gespeicherte lokale Kleidung/Transmog angewendet"
-        );
-    }
+    info!(
+        set_count,
+        cleared_count,
+        "Legacy-Remote-Kleidung angewendet (ohne Material-Reset)"
+    );
     Ok(())
 }
 
@@ -1038,7 +1581,7 @@ pub(super) fn dress_now(engine: &Engine, actor: ObjectPtr, dress: &Dress) -> Res
     }
     let name = match dress {
         Dress::AsIs => return Ok(()),
-        Dress::Look(look) => return dress_look_now(engine, component, look),
+        Dress::Look(look) => return dress_look_now(engine, actor, component, look),
         Dress::Character(name) if name.starts_with("Body") => {
             let _ = load_body_now(engine, component, name, true)?;
             return Ok(());
@@ -2540,7 +3083,140 @@ pub(super) fn active_target_now(engine: &Engine, tool: ObjectPtr) -> Result<Obje
 
 // ----- efeitos de feitiço -----
 
-/// `MultiFX2Manager.SpawnFX` com o efeito `fx` (um `UMultiFX2_Base*` do CDO do feitiço).
+pub(super) const NIAGARA_FUNCTION_LIBRARY: &str = "Niagara.NiagaraFunctionLibrary";
+
+pub(super) const SPAWN_SYSTEM_AT_LOCATION: arcantia_sdk::FunctionRef =
+    arcantia_sdk::FunctionRef {
+        full_name: "Function Niagara.NiagaraFunctionLibrary.SpawnSystemAtLocation",
+        owner: "Niagara.NiagaraFunctionLibrary",
+        name: "SpawnSystemAtLocation",
+        signature: "struct UNiagaraComponent* SpawnSystemAtLocation(struct UObject* WorldContextObject, struct UNiagaraSystem* SystemTemplate, struct FVector Location, struct FRotator Rotation, struct FVector Scale, bool bAutoDestroy, bool bAutoActivate, enum class ENCPoolMethod PoolingMethod, bool bPreCullCheck)",
+        flags: "Final|Native|Static|Public|HasDefaults|BlueprintCallable",
+    };
+
+pub(super) const SCENE_SET_WORLD_LOCATION: arcantia_sdk::FunctionRef =
+    arcantia_sdk::FunctionRef {
+        full_name: "Function Engine.SceneComponent.K2_SetWorldLocation",
+        owner: "Engine.SceneComponent",
+        name: "K2_SetWorldLocation",
+        signature: "void K2_SetWorldLocation(struct FVector NewLocation, bool bSweep, struct FHitResult& SweepHitResult, bool bTeleport)",
+        flags: "Final|Native|Public|HasOutParms|HasDefaults|BlueprintCallable",
+    };
+
+/// Spawnt ein `UNiagaraSystem*` direkt an einer 3D-Weltposition — ohne `UFXFilter` und ohne
+/// Zauberstab-Bone-Abhängigkeit, mit explizitem `Scale = (scale, scale, scale)` und
+/// `bPreCullCheck = false`, damit Mitspieler-Zauber immer sichtbar sind.
+pub(super) fn spawn_niagara_at_now(
+    engine: &Engine,
+    world_ctx: ObjectPtr,
+    system: ObjectPtr,
+    location: Vec3,
+    pitch: f32,
+    yaw: f32,
+    scale: f32,
+) -> Result<ObjectPtr> {
+    let lib = cdo(engine, NIAGARA_FUNCTION_LIBRARY)?;
+    let mut frame = engine.frame(&SPAWN_SYSTEM_AT_LOCATION)?;
+    frame.set("WorldContextObject", world_ctx)?;
+    frame.set("SystemTemplate", system)?;
+    frame.set("Location", fvector(location))?;
+    frame.set(
+        "Rotation",
+        FRotator {
+            pitch,
+            yaw,
+            roll: 0.0,
+        },
+    )?;
+    frame.set(
+        "Scale",
+        FVector {
+            x: scale,
+            y: scale,
+            z: scale,
+        },
+    )?;
+    frame.set_bool("bAutoDestroy", true)?;
+    frame.set_bool("bAutoActivate", true)?;
+    let _ = frame.set::<u8>("PoolingMethod", 0);
+    let _ = frame.set_bool("bPreCullCheck", false);
+    // SAFETY: game thread; `world_ctx` und `system` wurden vorab als lebendig geprüft.
+    unsafe { engine.invoke(lib, &mut frame) };
+    Ok(frame.get::<ObjectPtr>("ReturnValue").unwrap_or(0))
+}
+
+/// Spawnt ein klassisches `UParticleSystem*` direkt an einer 3D-Weltposition (`SpawnEmitterAtLocation`).
+pub(super) fn spawn_emitter_at_now(
+    engine: &Engine,
+    world_ctx: ObjectPtr,
+    emitter: ObjectPtr,
+    location: Vec3,
+    pitch: f32,
+    yaw: f32,
+    scale: f32,
+) -> Result<ObjectPtr> {
+    use engine::gameplay_statics::{FULL_NAME, functions};
+
+    let gs = cdo(engine, FULL_NAME)?;
+    let mut frame = engine.frame(&functions::SPAWN_EMITTER_AT_LOCATION)?;
+    frame.set("WorldContextObject", world_ctx)?;
+    frame.set("EmitterTemplate", emitter)?;
+    frame.set("Location", fvector(location))?;
+    frame.set(
+        "Rotation",
+        FRotator {
+            pitch,
+            yaw,
+            roll: 0.0,
+        },
+    )?;
+    frame.set(
+        "Scale",
+        FVector {
+            x: scale,
+            y: scale,
+            z: scale,
+        },
+    )?;
+    frame.set_bool("bAutoDestroy", true)?;
+    let _ = frame.set::<u8>("PoolingMethod", 0);
+    let _ = frame.set_bool("bAutoActivateSystem", true);
+    // SAFETY: game thread; `world_ctx` und `emitter` wurden vorab als lebendig geprüft.
+    unsafe { engine.invoke(gs, &mut frame) };
+    Ok(frame.get::<ObjectPtr>("ReturnValue").unwrap_or(0))
+}
+
+/// Bewegt eine lebende `USceneComponent` (z. B. fliegendes `UNiagaraComponent`-Projektil) an eine neue Weltposition.
+pub(super) fn move_component_world_now(
+    engine: &Engine,
+    component: ObjectPtr,
+    location: Vec3,
+) -> Result<()> {
+    if component == 0 || !engine.is_live(component) {
+        return Ok(());
+    }
+    let mut frame = engine.frame(&SCENE_SET_WORLD_LOCATION)?;
+    frame.set("NewLocation", fvector(location))?;
+    frame.set_bool("bSweep", false)?;
+    frame.set_bool("bTeleport", true)?;
+    // SAFETY: game thread; `component` lebt und ist eine USceneComponent (UNiagaraComponent/UParticleSystemComponent).
+    unsafe { engine.invoke(component, &mut frame) };
+    Ok(())
+}
+
+/// Beendet eine laufende Partikel-/Niagara-Komponente sauber (`UActorComponent::Deactivate`).
+pub(super) fn deactivate_component_now(engine: &Engine, component: ObjectPtr) -> Result<()> {
+    if component == 0 || !engine.is_live(component) {
+        return Ok(());
+    }
+    let mut frame = engine.frame(&engine::actor_component::functions::DEACTIVATE)?;
+    // SAFETY: game thread; `component` lebt.
+    unsafe { engine.invoke(component, &mut frame) };
+    Ok(())
+}
+
+/// `MultiFX2Manager.SpawnFX` com o efeito `fx` (um `UMultiFX2_Base*` do CDO do feitiço,
+/// vorrangig für Audio `UMultiFX2_Sfx`). Gibt das erzeugte `FMultiFX2Handle` zurück.
 pub(super) fn spawn_fx_now(
     engine: &Engine,
     fx: ObjectPtr,
@@ -2549,7 +3225,7 @@ pub(super) fn spawn_fx_now(
     location: Vec3,
     pitch: f32,
     yaw: f32,
-) -> Result<()> {
+) -> Result<u64> {
     use multifx2::multi_fx2_manager::{FULL_NAME, functions};
 
     let manager = cdo(engine, FULL_NAME)?;
@@ -2570,7 +3246,7 @@ pub(super) fn spawn_fx_now(
     // AttachPointName fica NAME_None.
     // SAFETY: game thread; `fx`, `target` e `instigator` conferidos vivos pelo chamador.
     unsafe { engine.invoke(manager, &mut frame) };
-    Ok(())
+    Ok(frame.get::<u64>("ReturnValue").unwrap_or(0))
 }
 
 // ----- hora, clima e save (#27) -----
@@ -2714,4 +3390,222 @@ pub(super) fn block_saves_now(engine: &Engine) -> Result<bool> {
     // SAFETY: game thread; função estática chamada no CDO.
     unsafe { engine.invoke(manager, &mut add) };
     is_blocked(engine)
+}
+
+/// Ermittelt den existierenden rechten Hand-Socket am Skelett-Mesh eines Remote-Puppets.
+fn find_wand_socket_now(engine: &Engine, mesh: ObjectPtr) -> Option<(FName, String)> {
+    let mut candidates: Vec<String> = Vec::with_capacity(8);
+    if let Ok(g) = LOCAL_WAND_SOCKET.lock()
+        && let Some(ref s) = *g
+    {
+        candidates.push(s.clone());
+    }
+    for &fallback in &[
+        "WandSocket",
+        "SKT_RightHand",
+        "RightHandSocket",
+        "RightHand",
+        "RightHand_Socket",
+        "SKT_RightHandWeapon",
+        "hand_r",
+    ] {
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fallback)) {
+            candidates.push(fallback.to_owned());
+        }
+    }
+    let mut check = engine.frame(&SCENE_DOES_SOCKET_EXIST).ok()?;
+    for name in candidates {
+        // SAFETY: game thread (contrato do módulo).
+        let Ok(fname) = (unsafe { engine.make_name(&name) }) else {
+            continue;
+        };
+        check.reset();
+        if check.set("InSocketName", fname).is_err() {
+            continue;
+        }
+        // SAFETY: game thread; mesh ist ein lebendes USkeletalMeshComponent.
+        unsafe { engine.invoke(mesh, &mut check) };
+        if check.get_bool("ReturnValue").unwrap_or(false) {
+            return Some((fname, name));
+        }
+    }
+    None
+}
+
+/// Fallback-Zauberstab-Stil, falls der Remote-Spieler noch keinen eigenen `Arc_Wand` geschickt hat.
+pub(super) fn default_wand_style() -> String {
+    if let Ok(g) = LOCAL_WAND_STYLE.lock()
+        && let Some(ref s) = *g
+    {
+        return s.clone();
+    }
+    "WandStyle_Default".to_owned()
+}
+
+/// Setzt den visuellen Stil (`BP_CustomizableWand_C::SetWandStyle`) auf einem Remote-Zauberstab.
+pub(super) fn set_wand_style_now(
+    engine: &Engine,
+    wand_actor: ObjectPtr,
+    style: &str,
+) -> Result<bool> {
+    if !engine.is_live(wand_actor) || is_empty_appearance(style) {
+        return Ok(false);
+    }
+    // SAFETY: game thread (contrato do módulo).
+    let style_fname = unsafe { engine.make_name(style) }?;
+    if let Ok(mut f) = engine.frame(&CUSTOM_WAND_SET_STYLE)
+        && f.set("NewWandName", style_fname).is_ok()
+    {
+        // SAFETY: game thread; wand_actor ist ein lebender ABP_CustomizableWand_C.
+        unsafe { engine.invoke(wand_actor, &mut f) };
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Spawnt einen rein visuellen Zauberstab (`BP_CustomizableWand_C`) und hängt ihn an die rechte
+/// Hand (`WandSocket`) des Remote-Puppets. Gibt `Ok(None)` zurück, solange der Charakter noch lädt.
+pub(super) fn spawn_wand_prop_now(
+    engine: &Engine,
+    world_context: ObjectPtr,
+    puppet_actor: ObjectPtr,
+    class: ObjectPtr,
+    style: &str,
+) -> Result<Option<ObjectPtr>> {
+    if !engine.is_live(puppet_actor) || is_character_loading_now(engine, puppet_actor) {
+        return Ok(None);
+    }
+    let Some(mesh) = find_mesh_with_skeleton_now(engine, puppet_actor) else {
+        return Ok(None);
+    };
+    let Some((socket_fname, socket_name)) = find_wand_socket_now(engine, mesh) else {
+        debug!("kein passender Zauberstab-Socket auf Remote-Puppet-Mesh gefunden");
+        return Ok(None);
+    };
+
+    let pos = actor_location_now(engine, puppet_actor).unwrap_or(Vec3::ZERO);
+    let wand = spawn_now(engine, world_context, class, pos, 0.0, 1.0, false)?;
+
+    // Direkt an die rechte Hand des Puppets hängen (`EAttachmentRule::SnapToTarget = 2`,
+    // `ScaleRule = KeepRelative = 0`).
+    let mut attach = engine.frame(&engine::actor::functions::K2_ATTACH_TO_COMPONENT)?;
+    attach.set("Parent", mesh)?;
+    attach.set("SocketName", socket_fname)?;
+    attach.set::<u8>("LocationRule", 2)?;
+    attach.set::<u8>("RotationRule", 2)?;
+    attach.set::<u8>("ScaleRule", 0)?;
+    attach.set_bool("bWeldSimulatedBodies", false)?;
+    // SAFETY: game thread; wand und mesh leben beide.
+    unsafe { engine.invoke(wand, &mut attach) };
+
+    let effective_style = if is_empty_appearance(style) {
+        default_wand_style()
+    } else {
+        style.to_owned()
+    };
+    let style_ok = set_wand_style_now(engine, wand, &effective_style).unwrap_or(false);
+    let _ = set_actor_hidden_now(engine, wand, false);
+    info!(
+        socket = %socket_name,
+        style = %effective_style,
+        style_ok,
+        "visueller Remote-Zauberstab gespawnt und angehängt"
+    );
+    Ok(Some(wand))
+}
+
+/// Stellt nach einem Outfit-/Look-Rebuild sicher, dass der Remote-Zauberstab noch am Hand-Socket hängt.
+pub(super) fn ensure_wand_attached_now(
+    engine: &Engine,
+    puppet_actor: ObjectPtr,
+    wand_actor: ObjectPtr,
+) -> Result<bool> {
+    if !engine.is_live(puppet_actor) || !engine.is_live(wand_actor) {
+        return Ok(false);
+    }
+    let Some(mesh) = find_mesh_with_skeleton_now(engine, puppet_actor) else {
+        return Ok(false);
+    };
+    if let Some(root) = pointer(wand_actor, engine::actor::offsets::ROOT_COMPONENT)
+        .filter(|p| engine.is_live(*p))
+        && let Ok(mut pf) = engine.frame(&engine::scene_component::functions::GET_ATTACH_PARENT)
+    {
+        // SAFETY: game thread; root lebt.
+        unsafe { engine.invoke(root, &mut pf) };
+        if pf.get::<ObjectPtr>("ReturnValue").ok() == Some(mesh) {
+            return Ok(true);
+        }
+    }
+    let Some((socket_fname, _)) = find_wand_socket_now(engine, mesh) else {
+        return Ok(false);
+    };
+    let mut attach = engine.frame(&engine::actor::functions::K2_ATTACH_TO_COMPONENT)?;
+    attach.set("Parent", mesh)?;
+    attach.set("SocketName", socket_fname)?;
+    attach.set::<u8>("LocationRule", 2)?;
+    attach.set::<u8>("RotationRule", 2)?;
+    attach.set::<u8>("ScaleRule", 0)?;
+    attach.set_bool("bWeldSimulatedBodies", false)?;
+    // SAFETY: game thread; wand_actor und mesh leben.
+    unsafe { engine.invoke(wand_actor, &mut attach) };
+    Ok(true)
+}
+
+/// Blendet einen Actor (z. B. Remote-Zauberstab während des Besenflugs) ein oder aus.
+pub(super) fn set_actor_hidden_now(
+    engine: &Engine,
+    actor: ObjectPtr,
+    hidden: bool,
+) -> Result<()> {
+    if !engine.is_live(actor) {
+        return Ok(());
+    }
+    let mut f = engine.frame(&engine::actor::functions::SET_ACTOR_HIDDEN_IN_GAME)?;
+    f.set_bool("bNewHidden", hidden)?;
+    // SAFETY: game thread; actor lebt.
+    unsafe { engine.invoke(actor, &mut f) };
+    Ok(())
+}
+
+/// Weltposition der Zauberstabspitze (`WandSocketTip` oder Actor-Position) eines Remote-Zauberstabs,
+/// damit Fremdzauber-VFX direkt aus der Stabspitze starten.
+pub(super) fn wand_tip_location_now(engine: &Engine, wand_actor: ObjectPtr) -> Option<Vec3> {
+    if !engine.is_live(wand_actor) {
+        return None;
+    }
+    // `ABP_CustomizableWand_C::Wand Mesh Component` liegt laut BP_CustomizableWand_classes.h bei +0x250.
+    if let Some(wand_mesh) = pointer(wand_actor, 0x250).filter(|p| engine.is_live(*p))
+        // SAFETY: game thread (contrato do módulo).
+        && let Ok(tip_fname) = (unsafe { engine.make_name("WandSocketTip") })
+        && let Ok(mut check) = engine.frame(&SCENE_DOES_SOCKET_EXIST)
+        && check.set("InSocketName", tip_fname).is_ok()
+    {
+        // SAFETY: game thread; wand_mesh lebt.
+        unsafe { engine.invoke(wand_mesh, &mut check) };
+        if check.get_bool("ReturnValue").unwrap_or(false)
+            && let Ok(mut loc_f) =
+                engine.frame(&engine::scene_component::functions::GET_SOCKET_LOCATION)
+            && loc_f.set("InSocketName", tip_fname).is_ok()
+        {
+            // SAFETY: game thread; wand_mesh lebt.
+            unsafe { engine.invoke(wand_mesh, &mut loc_f) };
+            if let Ok(v) = loc_f.get::<FVector>("ReturnValue")
+                && (v.x != 0.0 || v.y != 0.0 || v.z != 0.0)
+            {
+                return Some(Vec3::new(v.x, v.y, v.z));
+            }
+        }
+    }
+    actor_location_now(engine, wand_actor)
+}
+
+fn actor_location_now(engine: &Engine, actor: ObjectPtr) -> Option<Vec3> {
+    if !engine.is_live(actor) {
+        return None;
+    }
+    let mut f = engine.frame(&engine::actor::functions::K2_GET_ACTOR_LOCATION).ok()?;
+    // SAFETY: game thread; actor lebt.
+    unsafe { engine.invoke(actor, &mut f) };
+    let v = f.get::<FVector>("ReturnValue").ok()?;
+    Some(Vec3::new(v.x, v.y, v.z))
 }
