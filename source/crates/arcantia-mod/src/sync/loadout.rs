@@ -14,7 +14,15 @@ use super::spells::{SpellBook, game_spell_name};
 pub const SLOTS: usize = 4;
 
 /// Não vão para a barra: o jogo os lança por botões próprios ou (Episkey) não os deixa lançar.
-const NOT_IN_BAR: [&str; 4] = ["Stupefy", "Protego", "BasicCast", "Episkey"];
+const NOT_IN_BAR: [&str; 7] = [
+    "Stupefy",
+    "StupefyHeavy",
+    "Protego",
+    "BasicCast",
+    "Episkey",
+    "Oppugno",
+    "StealthTakedown",
+];
 
 /// Limite de travas abertas de uma vez (padrões largos sobre a lista do jogo).
 pub const UNLOCKS_MAX: usize = 1_000;

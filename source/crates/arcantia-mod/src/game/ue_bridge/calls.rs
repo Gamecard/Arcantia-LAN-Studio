@@ -2777,6 +2777,7 @@ pub(super) fn apply_loadout_now(
         "Descendo",
         "Flipendo",
         "Bombarda",
+        "Expulso",
         "Expelliarmus",
         "ArrestoMomentum",
         "Stupefy",

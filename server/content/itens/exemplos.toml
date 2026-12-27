@@ -1,31 +1,92 @@
-# Itens de exemplo. Referência de todos os campos: config/content/README.md
-#
-# Todo item usado em [[creature.loot]] ou no shop de um [[npc]] precisa estar definido aqui
-# (ou em outro arquivo de content/). Ids e nomes são escolha do dono do servidor.
+# Gegenstände, Tränke & Beute (DE / EN) — siehe content/README.md
+# Items, potions & monster loot (DE / EN) — see content/README.md
 
 [[item]]
 id = "pocao_wiggenweld"
 name = "Mega-Power-Trank"
+name_en = "Wiggenweld Potion"
 description = "Stellt nach einem harten Duell schnell die Kräfte wieder her."
+description_en = "Quickly restores vitality after a tough duel."
 max_stack = 25
 value = 60
 
 [[item]]
 id = "pocao_edurus"
 name = "Edurus-Trank"
+name_en = "Edurus Potion"
 description = "Verleiht kurzzeitig eine steinharte Haut zum Schutz."
-max_stack = 10
+description_en = "Grants stone-hard skin for temporary protection."
+max_stack = 15
 value = 100
+
+[[item]]
+id = "maxima_trank"
+name = "Maxima-Trank"
+name_en = "Maxima Potion"
+description = "Steigert kurzzeitig die Durchschlagskraft von Kampfzaubern."
+description_en = "Temporarily boosts the destructive power of combat spells."
+max_stack = 15
+value = 140
+
+[[item]]
+id = "fokus_trank"
+name = "Fokus-Trank"
+name_en = "Focus Potion"
+description = "Schärft den Geist und verkürzt das Warten auf mächtige Zauber."
+description_en = "Sharpens the mind and speeds up spell readiness."
+max_stack = 15
+value = 160
+
+[[item]]
+id = "donnerbraeu"
+name = "Donnerbräu"
+name_en = "Thunderbrew"
+description = "Entfesselt ein tosendes Gewitter um den Trinker herum."
+description_en = "Unleashes a raging thunderstorm around the drinker."
+max_stack = 10
+value = 220
 
 [[item]]
 id = "osso_de_troll"
 name = "Trollknochen"
+name_en = "Troll Bogeys & Bone"
 description = "Schwer, übelriechend und bei Alchemisten sehr begehrt."
+description_en = "Heavy, foul-smelling, and highly prized by alchemists."
 max_stack = 50
-value = 15
+value = 25
 
 [[item]]
 id = "seda_de_aranha"
 name = "Spinnenseide"
+name_en = "Spider Silk"
 description = "Reißfester Faden aus den Netzen des Verbotenen Waldes."
-value = 8
+description_en = "Tear-resistant thread from the webs of the Forbidden Forest."
+max_stack = 99
+value = 12
+
+[[item]]
+id = "dugbog_zunge"
+name = "Sumpfkrattler-Zunge"
+name_en = "Dugbog Tongue"
+description = "Seltene Zutat aus den Sümpfen nördlich von Hogsmeade."
+description_en = "Rare potion ingredient from the marshes near Hogsmeade."
+max_stack = 50
+value = 35
+
+[[item]]
+id = "inferius_asche"
+name = "Verfluchte Inferius-Asche"
+name_en = "Cursed Inferius Ash"
+description = "Kalte Asche eines durch Feuer erlösten Inferius."
+description_en = "Cold ash left behind by an Inferius cleansed with fire."
+max_stack = 50
+value = 40
+
+[[item]]
+id = "acromantula_gift"
+name = "Acromantula-Gift"
+name_en = "Acromantula Venom"
+description = "Kostbares Gift einer ausgewachsenen Acromantula."
+description_en = "Precious venom harvested from a full-grown Acromantula."
+max_stack = 25
+value = 120

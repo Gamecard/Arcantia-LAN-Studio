@@ -1,29 +1,38 @@
-# Zusätzliche Gegenstände für die Koop-Questreihe „Die Schatten über Hogsmeade“
+# Quest-Gegenstände für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN)
+# Quest items for the co-op questline "Shadows over Hogsmeade" (DE / EN)
 
 [[item]]
 id = "relikt_spinnenauge"
 name = "Glühendes Spinnenauge"
+name_en = "Glowing Spider Eye"
 description = "Trophäe der Brutmutter Arachna aus dem Spinnennest bei Hogsmeade."
+description_en = "Trophy from Broodmother Arachna in the Hogsmeade spider nest."
 max_stack = 10
 value = 180
 
 [[item]]
 id = "schluessel_hogsmeade"
 name = "Verrosteter Brückenschlüssel"
+name_en = "Rusted Bridge Key"
 description = "Vom Kobold-Hauptmann Grimgar erbeutet. Öffnet uralte Schlösser rund um die Brücke."
+description_en = "Taken from Goblin Captain Grimgar. Opens ancient locks near the bridge."
 max_stack = 5
 value = 250
 
 [[item]]
 id = "troll_amulett"
 name = "Amulett des Brückentrolls"
+name_en = "Amulet of the Bridge Troll"
 description = "Beweis, dass ihr gemeinsam den Bergtroll an der Brücke bezwungen habt."
+description_en = "Proof that you defeated the Mountain Troll at the bridge together."
 max_stack = 5
 value = 500
 
 [[item]]
 id = "meister_elixier"
 name = "Goldenes Koop-Elixier"
+name_en = "Golden Co-op Elixir"
 description = "Seltenes Ehren-Elixier für tapfere Gefährten von Hogsmeade."
+description_en = "Rare elixir of honor awarded to brave companions of Hogsmeade."
 max_stack = 20
 value = 300

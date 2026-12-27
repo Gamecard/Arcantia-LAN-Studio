@@ -1,13 +1,20 @@
-# Quest-NPC für die Koop-Questreihe „Die Schatten über Hogsmeade“
+# Quest-NPC für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN)
+# Quest NPC for the co-op questline "Shadows over Hogsmeade" (DE / EN)
 
 [[npc]]
 id = "chronist_thaddeus"
 name = "Chronist Thaddeus"
+name_en = "Chronicler Thaddeus"
 archetype = "BP_Student_C:ThaddeusTravers"
 role = "quest_giver"
 attitude = "friendly"
 dialogue = [
-  "Endlich seid ihr zu zweit hier! Rund um Hogsmeade sammeln sich dunkle Kreaturen.",
-  "Tippt /quest im Chat, um euer aktuelles Koop-Kapitel zu sehen, oder /tpquest für eine schnelle Reise zum Ziel.",
+  "Endlich seid ihr hier! Rund um Hogsmeade sammeln sich dunkle Kreaturen.",
+  "Tippt /quest im Chat für euer Koop-Kapitel oder /tpquest für die Schnellreise zum Ziel.",
   "Mit /zusammen könnt ihr euch außerdem jederzeit direkt zueinander teleportieren!",
+]
+dialogue_en = [
+  "At last you are here! Dark creatures are gathering all around Hogsmeade.",
+  "Type /quest in chat to view your co-op chapter, or /tpquest to fast-travel to the objective.",
+  "Use /zusammen anytime to teleport straight to your partner!",
 ]

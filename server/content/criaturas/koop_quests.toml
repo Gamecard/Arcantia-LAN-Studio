@@ -1,8 +1,10 @@
-# Zusätzliche Kreaturen & Bosse für die Koop-Questreihe „Die Schatten über Hogsmeade“
+# Kreaturen & Bosse für die Koop-Questreihe „Die Schatten über Hogsmeade“ (DE / EN)
+# Creatures & bosses for the co-op questline "Shadows over Hogsmeade" (DE / EN)
 
 [[creature]]
 id = "schattenwolf"
 name = "Schattenwolf"
+name_en = "Shadow Wolf"
 archetype = "BP_Wolf_Black_C"
 level = 4
 health = 220.0
@@ -26,6 +28,7 @@ max = 1
 [[creature]]
 id = "goblin_spaeher"
 name = "Kobold-Späher"
+name_en = "Goblin Scout"
 archetype = "BP_Goblin_Grunt_C"
 level = 6
 health = 320.0
@@ -49,6 +52,7 @@ max = 1
 [[creature]]
 id = "spinnenkoenigin"
 name = "Brutmutter Arachna"
+name_en = "Broodmother Arachna"
 archetype = "BP_Spider_VenomousTank_C"
 level = 12
 health = 1100.0
@@ -78,6 +82,7 @@ max = 4
 [[creature]]
 id = "goblin_hauptmann"
 name = "Kobold-Hauptmann Grimgar"
+name_en = "Goblin Captain Grimgar"
 archetype = "BP_Goblin_Chieftain_C"
 level = 14
 health = 1250.0

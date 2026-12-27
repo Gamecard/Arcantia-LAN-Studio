@@ -1,26 +1,71 @@
-# NPCs de exemplo. Referência de todos os campos: config/content/README.md
-# archetype: "Classe:Personagem". O personagem é a identificação usada pelo próprio jogo; sem ele, a pessoa
-# aparece com um corpo genérico. Exemplos conferidos no jogo: LeonaPeck, AugustusHill, ThaddeusTravers.
+# NPCs & Händler (DE / EN) — siehe content/README.md
+# NPCs & merchants (DE / EN) — see content/README.md
 
 [[npc]]
 id = "vendedor_de_pocoes"
 name = "Meister-Alchemistin Ilda"
+name_en = "Master Alchemist Ilda"
 archetype = "BP_Student_C:LeonaPeck"
 role = "merchant"
 dialogue = [
   "Willkommen! Frische Zaubertränke, direkt aus dem Kessel.",
-  "Nimm dich bei Einbruch der Dunkelheit vor den Waldspinnen in Acht.",
+  "Gegen Inferi im Norden hilft nur Feuer — deckt euch vorher gut ein!",
+]
+dialogue_en = [
+  "Welcome! Fresh potions, straight from the cauldron.",
+  "Only fire harms the Inferi to the north — stock up before heading out!",
 ]
 shop = [
   { item = "pocao_wiggenweld", price = 120 },
-  { item = "pocao_edurus", price = 200, stock = 10 },
+  { item = "pocao_edurus", price = 200, stock = 15 },
+  { item = "maxima_trank", price = 260, stock = 10 },
+  { item = "fokus_trank", price = 300, stock = 10 },
+  { item = "donnerbraeu", price = 420, stock = 5 },
+]
+
+[[npc]]
+id = "kuriositaeten_haendler"
+name = "Kuriositätenhändler Crispin"
+name_en = "Curio Merchant Crispin"
+archetype = "BP_Student_C:AugustusHill"
+role = "merchant"
+dialogue = [
+  "Seltene Elixiere und Abenteurer-Vorräte für Wagemutige!",
+  "Wer sich der Acromantula oder dem Panzertroll stellt, braucht die besten Reserven.",
+]
+dialogue_en = [
+  "Rare elixirs and adventurer supplies for the bold!",
+  "Anyone facing the Acromantula or the Armored Troll needs top reserves.",
+]
+shop = [
+  { item = "pocao_wiggenweld", price = 115 },
+  { item = "donnerbraeu", price = 400, stock = 8 },
+  { item = "meister_elixier", price = 650, stock = 3 },
+]
+
+[[npc]]
+id = "kampfmeister_lucan"
+name = "Duellmeister Lucan"
+name_en = "Duel Master Lucan"
+archetype = "BP_Student_C:AugustusHill"
+role = "trainer"
+attitude = "friendly"
+dialogue = [
+  "Übung macht den Meister! Mit jeder neuen Stufe schaltet ihr stärkere Kampfzauber frei.",
+  "Kombiniert Levioso, Accio und Descendo mit Feuermagie wie Confringo oder Bombarda.",
+]
+dialogue_en = [
+  "Practice makes perfect! Every new level unlocks stronger combat spells.",
+  "Combine Levioso, Accio, and Descendo with fire magic like Confringo or Bombarda.",
 ]
 
 [[npc]]
 id = "guarda_da_ponte"
 name = "Brückenwächter"
+name_en = "Bridge Warden"
 archetype = "BP_Student_C:AugustusHill"
 role = "guard"
 attitude = "neutral"
 invulnerable = false
-dialogue = ["Niemand passiert ohne einen guten Grund."]
+dialogue = ["Haltet eure Zauberstäbe bereit — hinter Hogsmeade lauern Trolle und Kobolde."]
+dialogue_en = ["Keep your wands ready — trolls and goblins lurk beyond Hogsmeade."]

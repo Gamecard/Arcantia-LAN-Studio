@@ -77,3 +77,40 @@ pub const DEFAULT_PORT: u16 = 7777;
 
 /// Identificador de jogador atribuído pelo servidor durante a sessão.
 pub type PlayerId = u32;
+
+/// Einheitlicher Zweisprach-Trenner (`"Deutsch :: English"`) für Server-Inhalte, Karten-Texte und
+/// Quest-Meldungen. Fehlt der Trenner oder eine Seite, wird automatisch der vorhandene Text genutzt.
+pub const BILINGUAL_SEP: &str = " :: ";
+
+/// Wählt aus einem optional zweisprachigen Text (`"Deutsch :: English"`) die gewünschte Sprache
+/// (`is_en = false` → Deutsch, `is_en = true` → Englisch) mit automatischem Fallback.
+pub fn localize_bilingual(raw: &str, is_en: bool) -> &str {
+    if let Some((de, en)) = raw.split_once(BILINGUAL_SEP) {
+        let de = de.trim();
+        let en = en.trim();
+        if is_en {
+            if !en.is_empty() { en } else { de }
+        } else if !de.is_empty() {
+            de
+        } else {
+            en
+        }
+    } else {
+        raw
+    }
+}
+
+/// Kombiniert einen deutschen Basistext mit einer optionalen englischen Übersetzung zu `"DE :: EN"`.
+/// Ist `en` leer, gleich `de` oder enthält `de` bereits `BILINGUAL_SEP`, bleibt `de` unverändert.
+pub fn make_bilingual(de: &str, en: Option<&str>) -> String {
+    let de_trim = de.trim();
+    let Some(en_raw) = en else {
+        return de.to_owned();
+    };
+    let en_trim = en_raw.trim();
+    if en_trim.is_empty() || de_trim.is_empty() || de_trim == en_trim || de.contains(BILINGUAL_SEP)
+    {
+        return de.to_owned();
+    }
+    format!("{de_trim}{BILINGUAL_SEP}{en_trim}")
+}

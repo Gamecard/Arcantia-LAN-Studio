@@ -617,10 +617,12 @@ impl<'a> Client<'a> {
             for p in &welcome.players {
                 self.remotes.upsert(p.clone());
             }
+            let motd = crate::lang::localize(&welcome.motd);
+            let server_title = crate::lang::localize(&welcome.server_name);
             self.hud
-                .system(&format!("{} — {}", welcome.server_name, welcome.motd), now);
+                .system(&format!("{server_title} — {motd}"), now);
             self.bridge
-                .show_message(&format!("{} — {}", welcome.server_name, welcome.motd));
+                .show_message(&format!("{server_title} — {motd}"));
         }
         for p in &welcome.players {
             self.bridge.on_player_joined(p);
@@ -633,15 +635,33 @@ impl<'a> Client<'a> {
         );
         self.bridge.show_message(&pvp);
         self.hud.system(&pvp, now);
+        let server_display = crate::lang::localize(&welcome.server_name);
         self.hud
-            .set_server(&welcome.server_name, crate::lang::pvp_label(welcome.rules.pvp));
+            .set_server(&server_display, crate::lang::pvp_label(welcome.rules.pvp));
         self.hud.set_connection(ConnectionState::Connected);
         self.hud.set_player_name(&welcome.nickname);
         self.hud.set_vitals(welcome.vitals);
         self.hud.set_progress(welcome.level, welcome.experience);
-        self.hud.set_item_names(&welcome.items);
+        let localized_items: Vec<arcantia_protocol::ItemInfo> = welcome
+            .items
+            .iter()
+            .map(|i| arcantia_protocol::ItemInfo {
+                id: i.id.clone(),
+                name: crate::lang::localize(&i.name),
+            })
+            .collect();
+        self.hud.set_item_names(&localized_items);
         self.hud.set_inventory(welcome.inventory.clone());
-        self.spells = SpellBook::new(welcome.spells.clone());
+        let localized_spells: Vec<arcantia_protocol::SpellInfo> = welcome
+            .spells
+            .iter()
+            .map(|s| {
+                let mut sp = s.clone();
+                sp.name = crate::lang::localize(&sp.name);
+                sp
+            })
+            .collect();
+        self.spells = SpellBook::new(localized_spells);
         self.gate.clear();
         self.game_unlocks = welcome.game_unlocks;
         self.server_name = welcome.server_name.clone();
@@ -788,7 +808,15 @@ impl<'a> Client<'a> {
             }
             ServerMessage::ChatHistory(entries) => self.hud.chat_history(&entries, now),
             // --- v6: mapa do servidor (`sync::map`) ---
-            ServerMessage::MapObjectsSpawned(list) => self.map.spawned(list),
+            ServerMessage::MapObjectsSpawned(mut list) => {
+                for obj in &mut list {
+                    obj.name = crate::lang::localize(&obj.name);
+                    if let arcantia_protocol::MapObjectKind::Label { text, .. } = &mut obj.kind {
+                        *text = crate::lang::localize(text);
+                    }
+                }
+                self.map.spawned(list);
+            }
             ServerMessage::MapObjectsDespawned(ids) => self.map.despawned(&ids),
             ServerMessage::MapObjectChanged { object, state } => {
                 if !self.map.changed(object, state) {
@@ -804,7 +832,10 @@ impl<'a> Client<'a> {
                     self.bridge.set_native_rules(self.map.rules());
                 }
             }
-            ServerMessage::Waypoints(list) => {
+            ServerMessage::Waypoints(mut list) => {
+                for wp in &mut list {
+                    wp.name = crate::lang::localize(&wp.name);
+                }
                 self.map.set_waypoints(list);
                 self.hud.set_destinations(self.map.travel_destinations());
             }
@@ -813,7 +844,10 @@ impl<'a> Client<'a> {
                 yaw,
                 reason,
             } => self.on_teleported(position, yaw, &reason, now),
-            ServerMessage::ZoneChanged(zone) => {
+            ServerMessage::ZoneChanged(mut zone) => {
+                if let Some(z) = &mut zone {
+                    z.name = crate::lang::localize(&z.name);
+                }
                 if let Some(change) = self.map.set_zone(zone) {
                     self.hud.zone_changed(&change, now);
                 }
@@ -835,9 +869,12 @@ impl<'a> Client<'a> {
                     if rest.is_empty() || rest.eq_ignore_ascii_case("CLEAR") {
                         self.hud.clear_quest();
                     } else if let Some((title, goal)) = rest.split_once("||") {
-                        self.hud.set_quest(title, goal);
+                        let title = crate::lang::localize(title.trim());
+                        let goal = crate::lang::localize(goal.trim());
+                        self.hud.set_quest(&title, &goal);
                     } else {
-                        self.hud.set_quest(rest, "");
+                        let title = crate::lang::localize(rest);
+                        self.hud.set_quest(&title, "");
                     }
                 } else if let Some(rest) = text.strip_prefix("[DUELL:START]") {
                     self.duel_active = true;
@@ -1018,7 +1055,8 @@ impl<'a> Client<'a> {
                 }
             }
             ServerMessage::EntitiesSpawned(list) => {
-                for info in list {
+                for mut info in list {
+                    info.name = crate::lang::localize(&info.name);
                     if self.entities.spawn(info.clone(), now) {
                         self.bridge.on_entity_spawned(&info);
                     } else {
@@ -1062,7 +1100,11 @@ impl<'a> Client<'a> {
                     );
                 }
             }
-            ServerMessage::Dialogue(dialogue) => {
+            ServerMessage::Dialogue(mut dialogue) => {
+                dialogue.name = crate::lang::localize(&dialogue.name);
+                for line in &mut dialogue.lines {
+                    *line = crate::lang::localize(line);
+                }
                 // Einheitlich ALLE NPC-Dialoge (reine Gespräche UND Händler wie Meister-Alchemistin
                 // Ilda) über das echte Hogwarts-Legacy-Popup (`ShowOkPopup`) öffnen; das 2D-Overlay
                 // dient nur noch als Notfall-Fallback, falls das native Popup gerade blockiert ist.

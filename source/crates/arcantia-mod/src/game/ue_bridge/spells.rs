@@ -407,6 +407,7 @@ impl SpellFx {
             "levioso",
             "glacius",
             "bombarda",
+            "expulso",
             "expelliarmus",
             "depulso",
             "descendo",

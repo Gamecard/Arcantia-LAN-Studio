@@ -28,6 +28,13 @@ pub fn t<'a>(de: &'a str, en: &'a str) -> &'a str {
     if is_en() { en } else { de }
 }
 
+/// Wählt aus einem optional zweisprachigen Server-Text (`"Deutsch :: English"`) automatisch die
+/// aktive Client-Sprache (`de` oder `en`) mit Fallback auf den vorhandenen Text.
+#[inline]
+pub fn localize(raw: &str) -> String {
+    arcantia_protocol::localize_bilingual(raw, is_en()).to_owned()
+}
+
 pub fn weather_label(w: Weather) -> &'static str {
     match w {
         Weather::Clear => t("Klarer Himmel", "Clear sky"),
@@ -75,29 +82,38 @@ pub fn translate_server_text(raw: &str) -> String {
 
     // Exakte oder Präfix-basierte Server-Meldungen
     if let Some(rest) = s.strip_prefix("Você entrou em ") {
-        let translated = rest
+        let (zone_part, rule_part) = match rest.find(". ") {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest.trim_end_matches('.'), "."),
+        };
+        let zone_local = localize(zone_part);
+        let rule_translated = rule_part
             .replace(" Área segura.", if en { " Safe zone." } else { " Sichere Zone." })
             .replace(" PvP: desligado.", if en { " PvP: off." } else { " PvP: aus." })
             .replace(" PvP: ligado.", if en { " PvP: on." } else { " PvP: an." })
             .replace(" PvP: ligado, abates valem XP.", if en { " PvP: on (kills grant XP)." } else { " PvP: an (Siege geben XP)." });
         return if en {
-            format!("Entered {translated}")
+            format!("Entered {zone_local}{rule_translated}")
         } else {
-            format!("Betreten: {translated}")
+            format!("Betreten: {zone_local}{rule_translated}")
         };
     }
     if let Some(rest) = s.strip_prefix("Você saiu de ") {
+        let has_dot = rest.ends_with('.');
+        let zone_local = localize(rest.trim_end_matches('.'));
+        let dot = if has_dot { "." } else { "" };
         return if en {
-            format!("Left {rest}")
+            format!("Left {zone_local}{dot}")
         } else {
-            format!("Verlassen: {rest}")
+            format!("Verlassen: {zone_local}{dot}")
         };
     }
     if let Some(rest) = s.strip_prefix("Ponto de viagem descoberto: ") {
+        let wp_local = localize(rest);
         return if en {
-            format!("Fast-travel point discovered: {rest}")
+            format!("Fast-travel point discovered: {wp_local}")
         } else {
-            format!("Schnellreisepunkt entdeckt: {rest}")
+            format!("Schnellreisepunkt entdeckt: {wp_local}")
         };
     }
     if let Some(rest) = s.strip_prefix("Este teleporte exige o nível ") {
@@ -109,19 +125,24 @@ pub fn translate_server_text(raw: &str) -> String {
         };
     }
     if let Some(rest) = s.strip_prefix("derrotou ") {
+        let who = localize(rest);
         return if en {
-            format!("defeated {rest}")
+            format!("defeated {who}")
         } else {
-            format!("{rest} besiegt")
+            format!("{who} besiegt")
         };
     }
     if let Some(rest) = s.strip_prefix("saque de ") {
+        let who = localize(rest);
         return if en {
-            format!("loot from {rest}")
+            format!("loot from {who}")
         } else {
-            format!("Beute von {rest}")
+            format!("Beute von {who}")
         };
     }
+    // Zweisprachige Direktmeldungen aus Server-TOMLs oder Server-Mods (`"DE :: EN"`)
+    let localized = localize(s);
+    let s = localized.as_str();
     if s == "abate em PvP" {
         return t("PvP-Sieg", "PvP kill").to_owned();
     }
@@ -167,4 +188,52 @@ pub fn translate_server_text(raw: &str) -> String {
         .replace("crie seu personagem no launcher antes de jogar", t("Bitte erstelle zuerst deinen Charakter im Launcher", "Please create your character in the launcher first"));
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bilingual_localization_and_server_translation() {
+        IS_EN.store(false, Ordering::Relaxed);
+        assert_eq!(localize("Bergtroll :: Mountain Troll"), "Bergtroll");
+        assert_eq!(localize("Confringo"), "Confringo");
+        assert_eq!(
+            translate_server_text("derrotou Bergtroll :: Mountain Troll"),
+            "Bergtroll besiegt"
+        );
+        assert_eq!(
+            translate_server_text("saque de Schattenspinne :: Shadow Spider"),
+            "Beute von Schattenspinne"
+        );
+        assert_eq!(
+            translate_server_text(
+                "Você entrou em Spinnennest am Waldrand :: Spider Nest at Forest Edge. Área segura."
+            ),
+            "Betreten: Spinnennest am Waldrand. Sichere Zone."
+        );
+
+        IS_EN.store(true, Ordering::Relaxed);
+        assert_eq!(localize("Bergtroll :: Mountain Troll"), "Mountain Troll");
+        assert_eq!(
+            translate_server_text("derrotou Bergtroll :: Mountain Troll"),
+            "defeated Mountain Troll"
+        );
+        assert_eq!(
+            translate_server_text("saque de Schattenspinne :: Shadow Spider"),
+            "loot from Shadow Spider"
+        );
+        assert_eq!(
+            translate_server_text(
+                "Você entrou em Spinnennest am Waldrand :: Spider Nest at Forest Edge. Área segura."
+            ),
+            "Entered Spider Nest at Forest Edge. Safe zone."
+        );
+        assert_eq!(
+            translate_server_text("[Koop-Story] Kapitel 1 :: [Co-op Story] Chapter 1"),
+            "[Co-op Story] Chapter 1"
+        );
+        IS_EN.store(false, Ordering::Relaxed);
+    }
 }

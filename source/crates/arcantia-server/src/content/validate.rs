@@ -38,7 +38,7 @@ pub(crate) fn creature(c: &CreatureDef, errors: &mut Vec<String>) {
     if !is_valid_id(&c.id) {
         err("id inválido (use a-z, 0-9 e _, até 64 caracteres)".into());
     }
-    if c.name.trim().is_empty() || c.name.len() > 64 {
+    if !name_ok(&c.name) {
         err("name deve ter de 1 a 64 caracteres".into());
     }
     if c.archetype.trim().is_empty() {
@@ -103,8 +103,29 @@ pub(crate) fn creature(c: &CreatureDef, errors: &mut Vec<String>) {
     }
 }
 
+fn single_name_ok(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.chars().count() <= 64
+}
+
 fn name_ok(name: &str) -> bool {
-    !name.trim().is_empty() && name.chars().count() <= 64
+    if let Some((de, en)) = name.split_once(arcantia_protocol::BILINGUAL_SEP) {
+        single_name_ok(de) && single_name_ok(en)
+    } else {
+        single_name_ok(name)
+    }
+}
+
+fn text_len_ok(text: &str, allow_empty: bool) -> bool {
+    let check = |s: &str| {
+        let t = s.trim();
+        (allow_empty || !t.is_empty()) && s.len() <= MAX_TEXT
+    };
+    if let Some((de, en)) = text.split_once(arcantia_protocol::BILINGUAL_SEP) {
+        check(de) && check(en)
+    } else {
+        check(text)
+    }
 }
 
 pub(crate) fn item(i: &ItemDef, errors: &mut Vec<String>) {
@@ -115,7 +136,7 @@ pub(crate) fn item(i: &ItemDef, errors: &mut Vec<String>) {
     if !name_ok(&i.name) {
         err("name deve ter de 1 a 64 caracteres".into());
     }
-    if i.description.len() > MAX_TEXT {
+    if !text_len_ok(&i.description, true) {
         err(format!("description deve ter até {MAX_TEXT} caracteres"));
     }
     if !(1..=MAX_STACK).contains(&i.max_stack) {
@@ -201,16 +222,13 @@ pub(crate) fn npc(n: &NpcDef, errors: &mut Vec<String>) {
     if !is_valid_id(&n.id) {
         err("id inválido (use a-z, 0-9 e _, até 64 caracteres)".into());
     }
-    if n.name.trim().is_empty() || n.name.len() > 64 {
+    if !name_ok(&n.name) {
         err("name deve ter de 1 a 64 caracteres".into());
     }
     if n.archetype.trim().is_empty() {
         err("archetype é obrigatório".into());
     }
-    if n.dialogue
-        .iter()
-        .any(|l| l.trim().is_empty() || l.len() > MAX_TEXT)
-    {
+    if n.dialogue.iter().any(|l| !text_len_ok(l, false)) {
         err(format!("cada fala deve ter de 1 a {MAX_TEXT} caracteres"));
     }
     for item in &n.shop {

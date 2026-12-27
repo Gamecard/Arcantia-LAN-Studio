@@ -354,12 +354,36 @@ pub(super) struct PendingChat {
 const OFFLINE: &str = "o jogador não está online";
 const SLOW: &str = "a conexão do jogador está lenta demais agora";
 
-/// Uma mensagem por linha, com as mesmas regras do chat.
+/// Validiert eine Server-Mod-Nachrichtenzeile: bei zweisprachigen Zeilen (`"DE :: EN"` oder
+/// `[QUEST] ... || ...` mit `" :: "`) gilt `CHAT_MAX` pro Sprachhälfte, da der Client jeweils
+/// nur eine Sprache anzeigt.
+fn validate_mod_line(line: &str) -> Result<String, String> {
+    if let Some(rest) = line.strip_prefix("[QUEST]")
+        && let Some((title, goal)) = rest.split_once("||")
+    {
+        let clean_title = validate_bilingual_segment(title)?;
+        let clean_goal = validate_bilingual_segment(goal)?;
+        return Ok(format!("[QUEST] {clean_title} || {clean_goal}"));
+    }
+    validate_bilingual_segment(line)
+}
+
+fn validate_bilingual_segment(seg: &str) -> Result<String, String> {
+    if let Some((de, en)) = seg.split_once(arcantia_protocol::BILINGUAL_SEP) {
+        let clean_de = validate::chat(de)?;
+        let clean_en = validate::chat(en)?;
+        Ok(format!("{clean_de}{}{clean_en}", arcantia_protocol::BILINGUAL_SEP))
+    } else {
+        validate::chat(seg)
+    }
+}
+
+/// Uma mensagem por linha, com as mesmas regras do chat (pro Sprachhälfte bei `"DE :: EN"`).
 fn message_lines(text: &str) -> Result<Vec<String>, String> {
     let lines = text
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(validate::chat)
+        .map(validate_mod_line)
         .collect::<Result<Vec<_>, _>>()?;
     if lines.is_empty() {
         return Err("mensagem vazia".into());

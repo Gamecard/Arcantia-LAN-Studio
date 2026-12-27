@@ -142,11 +142,11 @@ impl MapPack {
     }
 }
 
-/// Lê um arquivo do mapa.
+/// Lê um arquivo do mapa (inkl. optionaler `name_en` / `text_en`-Felder für DE/EN).
 pub fn parse(path: &Path, text: &str) -> Result<MapFile, MapError> {
-    toml::from_str(text).map_err(|e| MapError::Parse {
+    crate::content::parse_bilingual_toml(text).map_err(|e| MapError::Parse {
         path: path.to_path_buf(),
-        message: e.to_string(),
+        message: e,
     })
 }
 

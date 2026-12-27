@@ -140,6 +140,7 @@ const KNOWN_SPELLS: &[&str] = &[
     "Disillusionment",
     "Episkey",
     "Expelliarmus",
+    "Expulso",
     "Finite",
     "Flipendo",
     "Glacius",

@@ -1,30 +1,101 @@
-# Pontos de spawn de exemplo, em lugares reais do mapa. Coordenadas em cm, no sistema do jogo.
-# Dica: entre no servidor, vá até o lugar e veja a sua posição no painel (aba Jogadores). Lá ela
-# aparece em metros: multiplique por 100.
+# Spawnpunkte der offenen Welt (Koordinaten in cm) — siehe content/README.md
+# Open-world spawn points (coordinates in cm) — see content/README.md
+
+# --- Hogsmeade & Treffplatz (NPCs & Händler) ---
+
+[[spawn]]
+id = "loja_de_pocoes"
+entity = "vendedor_de_pocoes"
+position = [385297.0, -521734.0, -81896.0]   # Hogsmeade-Dorfplatz
+yaw = 180.0
+
+[[spawn]]
+id = "kuriositaeten_stand"
+entity = "kuriositaeten_haendler"
+position = [385620.0, -522050.0, -81896.0]   # Hogsmeade-Marktecke
+yaw = 120.0
+
+[[spawn]]
+id = "duelltrainer_treffplatz"
+entity = "kampfmeister_lucan"
+position = [356820.0, -455820.0, -78069.0]   # Treffplatz
+yaw = 30.0
+
+# --- Hogsmeade-Umland, Waldrand, Flussufer & Ruinen (Kreaturen) ---
 
 [[spawn]]
 id = "trolls_da_ponte"
 entity = "troll_da_montanha"
-position = [386500.0, -524500.0, -81900.0]   # arredores de Hogsmeade
+position = [386500.0, -524500.0, -81900.0]   # Trollbrücke südlich von Hogsmeade
 yaw = 90.0
 count = 1
 
 [[spawn]]
 id = "ninho_de_aranhas"
 entity = "aranha_sombria"
-position = [388500.0, -518500.0, -81900.0]   # arredores de Hogsmeade
+position = [388500.0, -518500.0, -81900.0]   # Spinnennest am östlichen Waldrand
 count = 5
 radius = 800.0
 respawn_secs = 240
 
 [[spawn]]
-id = "loja_de_pocoes"
-entity = "vendedor_de_pocoes"
-position = [385297.0, -521734.0, -81896.0]   # Hogsmeade
+id = "acromantula_tiefwald"
+entity = "acromantula"
+position = [391200.0, -516400.0, -82150.0]   # Tieferer Waldrand hinter dem Spinnennest
+yaw = 225.0
+count = 1
+respawn_secs = 600
+
+[[spawn]]
+id = "sumpfkrattler_ufer"
+entity = "sumpfkrattler"
+position = [383400.0, -525600.0, -82100.0]   # Flussufer südwestlich der Brücke
+count = 3
+radius = 650.0
+respawn_secs = 210
+
+[[spawn]]
+id = "inferi_ruinen"
+entity = "inferius"
+position = [393400.0, -513600.0, -82550.0]   # Nördlicher Ruinen-/Waldpfad (aus Spieltest verifiziert)
+count = 4
+radius = 700.0
+respawn_secs = 200
+
+[[spawn]]
+id = "schneewolfsrudel_nord"
+entity = "schneewolf"
+position = [396800.0, -515400.0, -82220.0]   # Nordöstlicher Höhenzug (aus Spieltest verifiziert)
+count = 3
+radius = 650.0
+respawn_secs = 150
+
+[[spawn]]
+id = "kobold_magier_aussenposten"
+entity = "goblin_magier"
+position = [389800.0, -524800.0, -81950.0]   # Kobold-Außenposten südöstlich von Hogsmeade
+count = 2
+radius = 500.0
+respawn_secs = 180
+
+[[spawn]]
+id = "kobold_assassinen_wache"
+entity = "goblin_assassine"
+position = [390100.0, -524500.0, -81950.0]   # Begleitschutz am Kobold-Außenposten
+count = 2
+radius = 550.0
+respawn_secs = 165
+
+[[spawn]]
+id = "panzertroll_schlucht"
+entity = "panzertroll"
+position = [398200.0, -516180.0, -82250.0]   # Östliches Hochtal (Endgame-Boss, aus Spieltest verifiziert)
 yaw = 180.0
+count = 1
+respawn_secs = 900
 
 [[spawn]]
 id = "guarda_ponte"
 entity = "guarda_da_ponte"
 position = [386300.0, -523900.0, -81900.0]
-enabled = false   # desativado: exemplo de como desligar um spawn sem apagar
+enabled = false   # Beispiel: Spawn ohne Löschen deaktivieren / Example: disable spawn without deleting
