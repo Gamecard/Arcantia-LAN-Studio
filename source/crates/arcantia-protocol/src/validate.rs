@@ -9,6 +9,11 @@ use crate::character::{
 };
 use crate::math::Vec3;
 use crate::messages::{Gender, House, PlayerState};
+use crate::story::{
+    MissionEntry, STORY_LOCKS_DELTA_MAX, STORY_MISSION_ID_MAX, STORY_MISSIONS_MAX,
+    STORY_STATS_DELTA_MAX, STORY_STEP_NAME_MAX, STORY_TASKS_PER_MISSION_MAX, STORY_TEXT_MAX,
+    StoryDelta,
+};
 
 pub const NICKNAME_MIN: usize = 3;
 pub const NICKNAME_MAX: usize = 24;
@@ -197,6 +202,79 @@ pub fn game_state_chunk(
     }
     if data.is_empty() || data.len() > GAME_STATE_CHUNK_MAX {
         return Err("ungültige Chunk-Größe".into());
+    }
+    Ok(())
+}
+
+/// Validiert ein Story-Koop-Delta vom Gruppenleiter (v10).
+pub fn story_delta(delta: &StoryDelta) -> Result<(), String> {
+    let is_safe_key = |s: &str, max: usize| {
+        !s.is_empty()
+            && s.len() <= max
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' '))
+            && s.trim() == s
+    };
+    let is_safe_text = |s: &str, max: usize| s.len() <= max && !s.chars().any(char::is_control);
+
+    if let Some(tracked) = &delta.tracked_mission
+        && !tracked.is_empty()
+        && !is_safe_key(tracked, STORY_MISSION_ID_MAX)
+    {
+        return Err(format!("ungültige tracked_mission: {tracked:?}"));
+    }
+    if delta.missions.len() > STORY_MISSIONS_MAX {
+        return Err("zu viele Missionen im StoryDelta".into());
+    }
+    for m in &delta.missions {
+        mission_entry(m, &is_safe_key, &is_safe_text)?;
+    }
+    if delta.unlocked_locks.len() > STORY_LOCKS_DELTA_MAX {
+        return Err("zu viele Locks im StoryDelta".into());
+    }
+    for lock in &delta.unlocked_locks {
+        if !is_safe_key(lock, STORY_MISSION_ID_MAX) {
+            return Err(format!("ungültiger Story-Lock: {lock:?}"));
+        }
+    }
+    if delta.updated_stats.len() > STORY_STATS_DELTA_MAX {
+        return Err("zu viele Stats im StoryDelta".into());
+    }
+    for st in &delta.updated_stats {
+        if !is_safe_key(&st.key, STORY_MISSION_ID_MAX) {
+            return Err(format!("ungültiger Story-Stat: {:?}", st.key));
+        }
+    }
+    Ok(())
+}
+
+fn mission_entry(
+    m: &MissionEntry,
+    is_safe_key: &impl Fn(&str, usize) -> bool,
+    is_safe_text: &impl Fn(&str, usize) -> bool,
+) -> Result<(), String> {
+    if !is_safe_key(&m.mission_id, STORY_MISSION_ID_MAX) {
+        return Err(format!("ungültige MissionID: {:?}", m.mission_id));
+    }
+    if m.status > 8 {
+        return Err(format!("ungültiger Missionsstatus: {}", m.status));
+    }
+    if !m.current_step.is_empty() && !is_safe_text(&m.current_step, STORY_STEP_NAME_MAX) {
+        return Err(format!("ungültiger current_step in {}", m.mission_id));
+    }
+    if !is_safe_text(&m.title, STORY_TEXT_MAX) || !is_safe_text(&m.step_journal, STORY_TEXT_MAX) {
+        return Err(format!("ungültiger Missionstext in {}", m.mission_id));
+    }
+    if m.completed_tasks.len() > STORY_TASKS_PER_MISSION_MAX {
+        return Err(format!("zu viele completed_tasks in {}", m.mission_id));
+    }
+    for t in &m.completed_tasks {
+        if t.is_empty() || !is_safe_text(t, STORY_STEP_NAME_MAX) {
+            return Err(format!("ungültiger Task-Name in {}", m.mission_id));
+        }
+    }
+    if m.progress_num < 0 || m.progress_goal < 0 {
+        return Err(format!("negativer Missionsfortschritt in {}", m.mission_id));
     }
     Ok(())
 }
@@ -613,5 +691,31 @@ mod tests {
         assert!(native_object(&object).is_ok());
         object.transform.position.x = f32::INFINITY;
         assert!(native_object(&object).is_err());
+    }
+
+    #[test]
+    fn validates_story_delta() {
+        use crate::story::{MissionEntry, StatEntry, StoryDelta};
+        let mut delta = StoryDelta {
+            tracked_mission: Some("COM_01".into()),
+            missions: vec![MissionEntry {
+                mission_id: "COM_01".into(),
+                title: "Willkommen in Hogwarts".into(),
+                step_journal: "Besuche Zauberkunst".into(),
+                status: 2,
+                current_step: "AttendCharmsClass".into(),
+                completed_tasks: vec!["TalkToFig".into()],
+                progress_num: 1,
+                progress_goal: 3,
+            }],
+            unlocked_locks: vec!["M_COM_01_Started".into()],
+            updated_stats: vec![StatEntry {
+                key: "M_WEK_01_FieldGuideGiven".into(),
+                value: 1,
+            }],
+        };
+        assert!(story_delta(&delta).is_ok());
+        delta.missions[0].title = "Bad\nTitle".into();
+        assert!(story_delta(&delta).is_err());
     }
 }

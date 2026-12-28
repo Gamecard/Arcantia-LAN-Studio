@@ -25,6 +25,7 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow};
 use crate::security::auth::TokenHash;
 
 pub use chat::{ChatMessage, PURGE_BATCH};
+pub use story::StoredPartyStory;
 
 /// Id de conta no banco.
 pub type AccountId = u64;
@@ -236,6 +237,8 @@ pub struct MemoryDb {
     spell_slots: HashMap<AccountId, Vec<SavedSpellSlot>>,
     /// Kompletter komprimierter Hogwarts-Legacy-In-Memory-Spielstand pro Charakter (v9).
     game_states: HashMap<AccountId, StoredGameState>,
+    /// Gemeinsamer Gruppen-Fortschritt für den Vanilla-Story-Koop-Modus (v10).
+    party_story: Option<StoredPartyStory>,
     audit: Vec<(u64, AuditEvent)>,
     play_sessions: BTreeMap<u64, (AccountId, u64, Option<u64>)>,
     stats: HashMap<AccountId, (u64, u32)>,
@@ -376,6 +379,8 @@ mod play;
 mod progress;
 mod saves;
 mod sessions;
+mod story;
+pub mod story_merge;
 #[cfg(test)]
 mod tests;
 mod waypoints;

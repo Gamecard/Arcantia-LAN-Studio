@@ -61,7 +61,7 @@ netdev = "0.48"
 socket2 = "0.6"
 
 # Contas e banco de dados
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "mysql", "migrate", "macros", "tls-rustls-aws-lc-rs"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "mysql", "sqlite", "migrate", "macros", "tls-rustls-aws-lc-rs"] }
 argon2 = "0.6"
 getrandom = "0.4"
 

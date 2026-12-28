@@ -210,6 +210,19 @@ pub trait GameBridge {
     /// `RootLevel` direkt vor `PhoenixOpenLevel("Overland")` gesetzt wird.
     fn set_pending_gender(&mut self, _gender: Option<u8>) {}
 
+    /// Aktualisiert den aktiven Koop-Story-Modus (`FreeCoop` vs. `VanillaStory`) und ob dieser
+    /// Client aktuell der Gruppenleiter ist (v10).
+    fn set_story_mode(&mut self, _mode: arcantia_protocol::StoryMode, _is_leader: bool) {}
+
+    /// Pollt auf dem Gruppenleiter im `VanillaStory`-Modus inkrementelle Missions-/Lock-/Stat-Änderungen.
+    fn poll_story_delta(&mut self) -> Option<arcantia_protocol::StoryDelta> {
+        None
+    }
+
+    /// Reiht ein vom Gruppenleiter empfangenes [`arcantia_protocol::StoryDelta`] zur Anwendung auf
+    /// der Game-Thread ein.
+    fn apply_story_delta(&mut self, _delta: arcantia_protocol::StoryDelta) {}
+
     /// Exportiert den aktuellen In-Memory-Spielstand (`GameDBSave`, komprimiert mit zlib) für
     /// die Speicherung in der Server-Datenbank (v9).
     fn capture_game_state(&mut self) -> Option<Vec<u8>> {
@@ -451,6 +464,16 @@ pub enum NativeAction {
 /// Objetos do modo história que não são personagens e saem de cena no multiplayer, pelo nome da
 /// classe (ou de uma ancestral): conferidos no dump do build 1613387.
 pub fn is_story_prop(class_name: &str) -> bool {
+    is_story_prop_for_mode(class_name, false)
+}
+
+/// Variante von [`is_story_prop`], die im `VanillaStory`-Modus echte Fortschritts-Barrieren
+/// (`BP_ProgressBlocker*`, `BP_ForcefieldBlocker_C`) im Spiel belässt, damit sie sich nach dem
+/// synchronisierten Missionsstand verhalten.
+pub fn is_story_prop_for_mode(class_name: &str, vanilla_story: bool) -> bool {
+    if vanilla_story {
+        return class_name.eq_ignore_ascii_case("Tier4_Actor");
+    }
     /// Classes exatas: figurante de multidão (`Phoenix.Tier4_Actor`, os alunos sentados), as
     /// armaduras que cruzam as alabardas na escada do dormitório e o campo de força de bloqueio.
     const EXACT: [&str; 3] = [

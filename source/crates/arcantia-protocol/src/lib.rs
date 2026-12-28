@@ -24,6 +24,7 @@ pub mod handoff;
 pub mod math;
 pub mod messages;
 pub mod rules;
+pub mod story;
 pub mod validate;
 pub mod world_map;
 
@@ -43,6 +44,11 @@ pub use gameplay::{
 pub use math::{Rot3, Vec3};
 pub use messages::*;
 pub use rules::{PvpMode, ServerRules};
+pub use story::{
+    MissionEntry, PartyStoryState, STORY_LOCKS_DELTA_MAX, STORY_MISSION_ID_MAX, STORY_MISSIONS_MAX,
+    STORY_STATS_DELTA_MAX, STORY_STEP_NAME_MAX, STORY_TASKS_PER_MISSION_MAX, STORY_TEXT_MAX,
+    StatEntry, StoryDelta, StoryMode,
+};
 pub use world_map::{
     DoorState, MapObjectId, MapObjectInfo, MapObjectKind, MapObjectState, NativeObject, NativeRule,
     NativeRuleAction, Transform, WaypointInfo, ZoneInfo,
@@ -59,8 +65,10 @@ pub use world_map::{
 /// (LAN-Spiegelung von Welt-NPCs); 8 = Live-Sync getragener Kleidung/Outfits/Transmogs
 /// (`CharacterOutfit`, `ClientMessage::UpdateOutfit`, `ServerMessage::PlayerOutfit`);
 /// 9 = zentrale Server-DB-Persistenz für Zauber-Slots (`SavedSpellSlot`) und kompletten
-/// Hogwarts-Legacy-In-Memory-Spielstand (`GameStateChunk`).
-pub const PROTOCOL_VERSION: u16 = 9;
+/// Hogwarts-Legacy-In-Memory-Spielstand (`GameStateChunk`);
+/// 10 = Vanilla-Story-Koop (`StoryMode`, `PartyStoryState`, `StoryDelta`, `ReportStoryDelta`,
+/// `PartyStoryUpdated`, `ApplyStoryDelta`).
+pub const PROTOCOL_VERSION: u16 = 10;
 
 /// Identificador ALPN negociado no handshake QUIC/TLS.
 pub const ALPN: &[u8] = b"arcantia/1";

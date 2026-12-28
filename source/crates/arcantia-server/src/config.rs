@@ -121,6 +121,9 @@ pub struct GameplayConfig {
     /// Travas do jogo liberadas para todos (menus, feitiços de uso geral, viagens). No modo
     /// história elas só abrem com as missões.
     pub game_unlocks: Vec<String>,
+    /// Koop-Story-Modus (`"free_coop"` = Sandbox + eigene Koop-Quests, `"vanilla_story"` =
+    /// gemeinsame Vanilla-Haupt- & Nebenstory über den Gruppenleiter).
+    pub story_mode: arcantia_protocol::StoryMode,
 }
 
 /// Travas liberadas por padrão: nomes e padrões (`*`, `!` exclui) conferidos na lista do
@@ -169,6 +172,7 @@ impl Default for GameplayConfig {
             starting_gold: 100,
             simulate_creatures: true,
             game_unlocks: DEFAULT_GAME_UNLOCKS.map(str::to_owned).into(),
+            story_mode: arcantia_protocol::StoryMode::FreeCoop,
         }
     }
 }

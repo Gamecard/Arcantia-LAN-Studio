@@ -24,11 +24,13 @@ use crate::game::HostNpcDelta;
 use crate::ue::memory::read_checked;
 use crate::ue::{Engine, ObjectPtr, RF_ARCHETYPE_OBJECT};
 
-/// Suchradius um den Host in cm (50 m).
+/// Suchradius um den Host in cm (50 m im freien Koop, 85 m im Vanilla-Story-Koop).
 const MIRROR_RADIUS: f32 = 5_000.0;
-/// Hysterese-Radius (58 m): bereits getrackte NPCs werden erst jenseits davon abgemeldet
-/// (verhindert ständiges Spawn/Despawn-Flackern am 50-m-Rand).
+const MIRROR_RADIUS_STORY: f32 = 8_500.0;
+/// Hysterese-Radius (58 m bzw. 95 m): bereits getrackte NPCs werden erst jenseits davon abgemeldet
+/// (verhindert ständiges Spawn/Despawn-Flackern am Rand).
 const MIRROR_KEEP_RADIUS: f32 = 5_800.0;
+const MIRROR_KEEP_RADIUS_STORY: f32 = 9_500.0;
 /// Intervall für die Hintergrund-Suche im GObjects (2,5 s verhindert CPU-/Cache-Mikroruckler).
 const SCAN_INTERVAL: Duration = Duration::from_millis(2500);
 /// Intervall für Positions-/Bewegungs-Updates (~10 Hz).
@@ -58,12 +60,14 @@ struct TrackedNpc {
 #[derive(Debug)]
 pub(super) struct HostNpcMirror {
     engine: Arc<Engine>,
-    enabled: bool,
+    base_enabled: bool,
+    story_leader_override: bool,
+    story_wide_radius: bool,
     next_seq: u32,
     last_scan: Option<Instant>,
     last_state: Option<Instant>,
     /// Ein einziger persistenter Worker-Thread (vermeidet wiederholte OS-Thread-Spawns).
-    worker_tx: Option<mpsc::SyncSender<Vec3>>,
+    worker_tx: Option<mpsc::SyncSender<(Vec3, f32)>>,
     worker_rx: Option<mpsc::Receiver<Vec<Candidate>>>,
     scan_in_flight: bool,
     /// Bekannte, bereits an den Server gemeldete Host-NPCs (Actor-Pointer → TrackedNpc).
@@ -76,7 +80,9 @@ impl HostNpcMirror {
     pub fn new(engine: Arc<Engine>, enabled: bool) -> Self {
         Self {
             engine,
-            enabled,
+            base_enabled: enabled,
+            story_leader_override: false,
+            story_wide_radius: false,
             next_seq: 1,
             last_scan: None,
             last_state: None,
@@ -89,7 +95,19 @@ impl HostNpcMirror {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.base_enabled || self.story_leader_override
+    }
+
+    /// Passt Aktivierung und Suchradius für den Vanilla-Story-Koop-Gruppenleiter an.
+    /// Gibt ggf. abzumeldende NPC-IDs zurück, falls die Spiegelung deaktiviert wurde.
+    pub fn set_story_leader(&mut self, vanilla_story: bool, is_leader: bool) -> Vec<EntityId> {
+        let was_enabled = self.is_enabled();
+        self.story_wide_radius = vanilla_story;
+        self.story_leader_override = vanilla_story && is_leader;
+        if was_enabled && !self.is_enabled() {
+            return self.reset();
+        }
+        Vec::new()
     }
 
     /// Alle gespiegelten NPCs zurücksetzen (z. B. Map-Wechsel oder Session-Ende).
@@ -104,14 +122,14 @@ impl HostNpcMirror {
         if self.worker_tx.is_some() {
             return;
         }
-        let (req_tx, req_rx) = mpsc::sync_channel::<Vec3>(1);
+        let (req_tx, req_rx) = mpsc::sync_channel::<(Vec3, f32)>(1);
         let (res_tx, res_rx) = mpsc::sync_channel::<Vec<Candidate>>(1);
         let engine = Arc::clone(&self.engine);
         if std::thread::Builder::new()
             .name("arcantia-host-npcs".into())
             .spawn(move || {
-                while let Ok(origin) = req_rx.recv() {
-                    let found = scan_nearby_characters(&engine, origin);
+                while let Ok((origin, radius)) = req_rx.recv() {
+                    let found = scan_nearby_characters(&engine, origin, radius);
                     if res_tx.send(found).is_err() {
                         break;
                     }
@@ -136,9 +154,14 @@ impl HostNpcMirror {
         F: FnOnce(Vec<ObjectPtr>) -> Vec<(ObjectPtr, Option<String>)>,
     {
         let mut delta = HostNpcDelta::default();
-        if !self.enabled {
+        if !self.is_enabled() {
             return delta;
         }
+        let scan_radius = if self.story_wide_radius {
+            MIRROR_RADIUS_STORY
+        } else {
+            MIRROR_RADIUS
+        };
         let now = Instant::now();
 
         // 1. Ergebnis einer abgeschlossenen Hintergrund-Suche verarbeiten
@@ -168,7 +191,7 @@ impl HostNpcMirror {
             self.last_scan = Some(now);
             self.ensure_worker();
             if let Some(tx) = &self.worker_tx
-                && tx.try_send(origin).is_ok()
+                && tx.try_send((origin, scan_radius)).is_ok()
             {
                 self.scan_in_flight = true;
             }
@@ -299,6 +322,11 @@ impl HostNpcMirror {
         let wanted: HashSet<ObjectPtr> = filtered.iter().map(|c| c.actor).collect();
 
         // Verschwundene oder jenseits des Hysterese-Radius liegende NPCs abmelden
+        let keep_radius = if self.story_wide_radius {
+            MIRROR_KEEP_RADIUS_STORY
+        } else {
+            MIRROR_KEEP_RADIUS
+        };
         let mut remove = Vec::new();
         for (&actor, t) in &self.tracked {
             if wanted.contains(&actor) {
@@ -306,7 +334,7 @@ impl HostNpcMirror {
             }
             let still_near = self.engine.is_live(actor)
                 && calls::object_name(actor) == Some(t.name)
-                && actor_pose(actor).is_some_and(|(p, _)| p.distance(origin) <= MIRROR_KEEP_RADIUS);
+                && actor_pose(actor).is_some_and(|(p, _)| p.distance(origin) <= keep_radius);
             if !still_near {
                 remove.push(actor);
             }
@@ -388,7 +416,7 @@ fn build_archetype(class_short: &str, char_id: Option<&str>) -> String {
     }
 }
 
-fn scan_nearby_characters(engine: &Engine, origin: Vec3) -> Vec<Candidate> {
+fn scan_nearby_characters(engine: &Engine, origin: Vec3, radius: f32) -> Vec<Candidate> {
     let Some(character_class) = engine.find_class(engine::character::FULL_NAME) else {
         return Vec::new();
     };
@@ -413,7 +441,7 @@ fn scan_nearby_characters(engine: &Engine, origin: Vec3) -> Vec<Candidate> {
             continue;
         };
         let dist = pos.distance(origin);
-        if !dist.is_finite() || dist > MIRROR_RADIUS || dist < 1.0 {
+        if !dist.is_finite() || dist > radius || dist < 1.0 {
             continue;
         }
         let Some(name) = calls::object_name(actor) else {

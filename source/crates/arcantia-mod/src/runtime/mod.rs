@@ -432,6 +432,8 @@ struct Client<'a> {
     pvp: bool,
     /// Freundschaftliches 1v1-Zauberduell aktiv (ermöglicht `Target::Player` trotz `NoPvp`).
     duel_active: bool,
+    /// v10: Aktueller Gruppen-Storyzustand (`FreeCoop` vs. `VanillaStory` + Gruppenleiter).
+    party_story: arcantia_protocol::PartyStoryState,
     /// Vida do jogador local segundo o servidor.
     vitals: Option<Vitals>,
     /// Vida dos outros jogadores (barra sobre a cabeça).
@@ -507,6 +509,7 @@ impl<'a> Client<'a> {
             ignore_casts_until: None,
             pvp: false,
             duel_active: false,
+            party_story: arcantia_protocol::PartyStoryState::default(),
             vitals: None,
             player_vitals: std::collections::HashMap::new(),
             local_id: None,
@@ -707,6 +710,7 @@ impl<'a> Client<'a> {
         self.duel_active = false;
         self.hud.set_duel_active(false);
         self.hud.clear_quest();
+        self.apply_party_story(welcome.party_story);
         self.vitals = Some(welcome.vitals);
         self.clock.update(welcome.world_time, now);
         self.last_clock_check = None;
@@ -865,6 +869,9 @@ impl<'a> Client<'a> {
             }
             ServerMessage::Notice { text } => {
                 if let Some(rest) = text.strip_prefix("[QUEST]") {
+                    if self.party_story.mode.is_vanilla() {
+                        return;
+                    }
                     let rest = rest.trim();
                     if rest.is_empty() || rest.eq_ignore_ascii_case("CLEAR") {
                         self.hud.clear_quest();
@@ -1147,6 +1154,14 @@ impl<'a> Client<'a> {
                 }
                 self.clock.update(time, now);
                 self.last_clock_check = None;
+            }
+            ServerMessage::PartyStoryUpdated(state) => {
+                self.apply_party_story(state);
+            }
+            ServerMessage::ApplyStoryDelta(delta) => {
+                self.update_hud_from_story_delta(&delta);
+                self.bridge.apply_story_delta(delta);
+                self.game_state_dirty_since = Some(now);
             }
             ServerMessage::Welcome(_) | ServerMessage::Rejected(_) | ServerMessage::Status(_) => {}
         }
@@ -1605,6 +1620,108 @@ impl<'a> Client<'a> {
         self.net.send_game_state(transfer_id, compressed, sha);
     }
 
+    fn is_story_leader(&self) -> bool {
+        self.party_story.mode.is_vanilla()
+            && self.local_id.is_some()
+            && self.party_story.leader_id == self.local_id
+    }
+
+    fn apply_party_story(&mut self, state: arcantia_protocol::PartyStoryState) {
+        let is_leader = self.local_id.is_some() && state.leader_id == self.local_id;
+        self.bridge.set_story_mode(state.mode, is_leader);
+        if state.mode.is_vanilla() {
+            self.refresh_vanilla_story_hud(&state);
+        } else if self.party_story.mode.is_vanilla() {
+            self.hud.clear_quest();
+        }
+        self.party_story = state;
+    }
+
+    fn refresh_vanilla_story_hud(&mut self, state: &arcantia_protocol::PartyStoryState) {
+        let leader_tag = match state.leader_name.as_deref() {
+            Some(name) if self.local_id.is_some() && state.leader_id == self.local_id => {
+                format!("★ {name}")
+            }
+            Some(name) => name.to_owned(),
+            None => "Host".to_owned(),
+        };
+        let active = state
+            .tracked_mission
+            .as_deref()
+            .and_then(|id| state.active_missions.iter().find(|m| m.mission_id == id))
+            .or_else(|| state.active_missions.first());
+        if let Some(m) = active {
+            let title_base = if !m.title.is_empty() {
+                m.title.as_str()
+            } else {
+                m.mission_id.as_str()
+            };
+            let title = format!("{title_base} ({leader_tag})");
+            let goal = if !m.step_journal.is_empty() {
+                if m.progress_goal > 0 {
+                    format!("{} ({}/{})", m.step_journal, m.progress_num, m.progress_goal)
+                } else {
+                    m.step_journal.clone()
+                }
+            } else if !m.current_step.is_empty() {
+                m.current_step.clone()
+            } else {
+                crate::lang::t("Story aktiv", "Story active").to_owned()
+            };
+            self.hud.set_quest(&title, &goal);
+        } else {
+            let title = format!(
+                "{} ({leader_tag})",
+                crate::lang::t("Hogwarts-Hauptstory", "Hogwarts Main Story")
+            );
+            let goal = crate::lang::t(
+                "Gemeinsamer Story-Fortschritt aktiv (/story)",
+                "Shared story progress active (/story)",
+            );
+            self.hud.set_quest(&title, goal);
+        }
+    }
+
+    fn update_hud_from_story_delta(&mut self, delta: &arcantia_protocol::StoryDelta) {
+        if let Some(tracked) = &delta.tracked_mission {
+            self.party_story.tracked_mission = (!tracked.is_empty()).then(|| tracked.clone());
+        }
+        for m in &delta.missions {
+            if let Some(existing) = self
+                .party_story
+                .active_missions
+                .iter_mut()
+                .find(|e| e.mission_id == m.mission_id)
+            {
+                *existing = m.clone();
+            } else if m.status == 1 || m.status == 2 || m.status == 3 {
+                self.party_story.active_missions.push(m.clone());
+            }
+        }
+        self.party_story
+            .active_missions
+            .retain(|m| m.status == 1 || m.status == 2 || m.status == 3);
+        if self.party_story.mode.is_vanilla() {
+            let snap = self.party_story.clone();
+            self.refresh_vanilla_story_hud(&snap);
+        }
+    }
+
+    fn sync_story_missions(&mut self, now: Instant) {
+        if !self.is_story_leader() || self.last_local.is_none() {
+            return;
+        }
+        let Some(delta) = self.bridge.poll_story_delta() else {
+            return;
+        };
+        if delta.is_empty() {
+            return;
+        }
+        self.update_hud_from_story_delta(&delta);
+        self.game_state_dirty_since = Some(now);
+        self.net.report_story_delta(delta);
+    }
+
     fn on_character_applied(&mut self, now: Instant) {
         // `apply_look_now` startet `ReloadCharacter()` asynchron; kurz warten, bis die Engine
         // `IsLoading()` setzt und ggf. den Einstiegs-Fast-Travel anstößt.
@@ -1780,14 +1897,14 @@ impl<'a> Client<'a> {
         self.sync_loadout(now);
         self.poll_and_save_spell_slots(now);
         self.sync_local_outfit(now);
+        self.sync_story_missions(now);
         self.sync_game_state(now);
         self.report_local_casts(now);
         self.sync_world_time(now);
         self.sync_map_objects();
 
-        // v7: Host-gespiegelter LAN-NPC-Sync — nur scannen, wenn überhaupt ein Mitspieler online
-        // ist (sonst 0 Hintergrund-GObjects-Scans und 0 Game-Thread-Last für den Host!).
-        if self.config.host_npc_sync && !self.remotes.ids().is_empty() {
+        // v7/v10: Host- bzw. Story-Gruppenleiter-NPC-Sync — nur scannen, wenn ein Mitspieler online ist.
+        if (self.config.host_npc_sync || self.is_story_leader()) && !self.remotes.ids().is_empty() {
             let delta = self.bridge.poll_host_npcs();
             if !delta.despawned.is_empty() {
                 self.net.send_host_npcs_despawned(delta.despawned);

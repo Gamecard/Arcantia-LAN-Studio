@@ -435,4 +435,49 @@ mod tests {
         assert!(sf2.len() <= MAX_FRAME_SIZE, "{} bytes", sf2.len());
         assert_eq!(decode::<ServerMessage>(&sf2[4..]).unwrap(), s_chunk);
     }
+
+    #[test]
+    fn v10_story_messages_roundtrip_and_fit() {
+        use crate::story::{MissionEntry, PartyStoryState, StatEntry, StoryDelta, StoryMode};
+
+        let entry = MissionEntry {
+            mission_id: "COM_01".into(),
+            title: "Willkommen in Hogsmeade".into(),
+            step_journal: "Folge Sebastian/Natsai nach Hogsmeade".into(),
+            status: 2,
+            current_step: "WalkToHogsmeade".into(),
+            completed_tasks: vec!["MeetCompanion".into(), "LeaveCastle".into()],
+            progress_num: 1,
+            progress_goal: 2,
+        };
+        let delta = StoryDelta {
+            tracked_mission: Some("COM_01".into()),
+            missions: vec![entry.clone()],
+            unlocked_locks: vec!["M_OLI_01_HogwartsExteriors".into()],
+            updated_stats: vec![StatEntry {
+                key: "M_WEK_01_FieldGuideGiven".into(),
+                value: 1,
+            }],
+        };
+        let c = ClientMessage::ReportStoryDelta(delta.clone());
+        let cf = encode_frame(&c).unwrap();
+        assert!(cf.len() <= MAX_FRAME_SIZE, "{} bytes", cf.len());
+        assert_eq!(decode::<ClientMessage>(&cf[4..]).unwrap(), c);
+
+        let party = PartyStoryState {
+            mode: StoryMode::VanillaStory,
+            leader_id: Some(1),
+            leader_name: Some("Gamecard".into()),
+            tracked_mission: Some("COM_01".into()),
+            active_missions: vec![entry],
+        };
+        for s in [
+            ServerMessage::PartyStoryUpdated(party),
+            ServerMessage::ApplyStoryDelta(delta),
+        ] {
+            let sf = encode_frame(&s).unwrap();
+            assert!(sf.len() <= MAX_FRAME_SIZE, "{} bytes", sf.len());
+            assert_eq!(decode::<ServerMessage>(&sf[4..]).unwrap(), s);
+        }
+    }
 }

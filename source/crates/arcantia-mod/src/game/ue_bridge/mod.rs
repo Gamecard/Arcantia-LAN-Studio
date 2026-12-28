@@ -19,6 +19,7 @@ mod entry;
 mod host_npcs;
 mod locks;
 pub(crate) mod map;
+mod missions;
 mod population;
 mod puppets;
 mod spells;
@@ -43,6 +44,7 @@ use tracing::{debug, info, warn};
 use self::calls::LookSpec;
 use self::host_npcs::HostNpcMirror;
 use self::map::MapActors;
+use self::missions::MissionSync;
 use self::population::Population;
 use self::puppets::{FxOp, PuppetKey, Puppets};
 use self::spells::SpellFx;
@@ -280,6 +282,8 @@ pub struct UeBridge {
     synthetic_casts: Vec<LocalCast>,
     /// Live-Synchronisation der Welt-Türen & `Alohomora`-Schlösser (`Phoenix.Door` / `Phoenix.Lockable`).
     world_doors: WorldDoorSync,
+    /// v10: Vanilla-Story-Koop (`MissionManager` / `MissionBPLibrary` Gruppenleiter-Sync).
+    missions: Arc< std::sync::Mutex<MissionSync> >,
 }
 
 impl std::fmt::Debug for UeBridge {
@@ -343,6 +347,7 @@ impl UeBridge {
             local_dodge_until: None,
             synthetic_casts: Vec::new(),
             world_doors,
+            missions: Arc::new(std::sync::Mutex::new(MissionSync::default())),
         }
     }
 
@@ -724,9 +729,9 @@ impl UeBridge {
     /// Mundo multiplayer sem a população do modo história (ver `population`): desliga os bichos
     /// do ambiente, esconde guardas, aldeões e companhia, e deixa os vendedores atravessáveis.
     fn clean_world(&mut self) {
-        // Im Host-NPC-Sync-Modus bleiben die normalen Hogwarts-/Hogsmeade-NPCs
-        // komplett lebendig & unangetastet, damit der Host sie an Mitspieler spiegeln kann.
-        if self.population.host_mirror {
+        // Im Host-NPC-Sync-Modus bzw. auf dem Story-Gruppenleiter bleiben die normalen
+        // Hogwarts-/Hogsmeade-NPCs komplett lebendig & unangetastet.
+        if self.population.keeps_full_world() {
             return;
         }
         if !self.population.systems_off {
@@ -1165,6 +1170,60 @@ impl GameBridge for UeBridge {
         self.pending_gender = gender;
     }
 
+    fn set_story_mode(&mut self, mode: arcantia_protocol::StoryMode, is_leader: bool) {
+        let vanilla = mode.is_vanilla();
+        self.population.set_story_mode(vanilla, is_leader);
+        let dropped = self.host_npcs.set_story_leader(vanilla, is_leader);
+        if !dropped.is_empty() {
+            self.pending_host_despawn.extend(dropped);
+        }
+        if let Ok(mut m) = self.missions.lock() {
+            m.set_mode(mode, is_leader);
+        }
+        info!(
+            ?mode,
+            is_leader,
+            keeps_full_world = self.population.keeps_full_world(),
+            "Koop-Story-Modus in UE-Bridge aktualisiert"
+        );
+    }
+
+    fn poll_story_delta(&mut self) -> Option<arcantia_protocol::StoryDelta> {
+        if self.phase != WorldPhase::InWorld || calls::in_fast_travel_window() {
+            return None;
+        }
+        let now = Instant::now();
+        {
+            let Ok(mut m) = self.missions.lock() else {
+                return None;
+            };
+            if !m.ready_for_poll(self.entered_world, now) {
+                return None;
+            }
+            m.mark_polled(now);
+        }
+        let actor = self.find_local_player()?;
+        let missions = Arc::clone(&self.missions);
+        match self.on_game_thread("poll_story_missions", move |engine| {
+            let Ok(mut m) = missions.lock() else {
+                return Ok(None);
+            };
+            m.poll_leader_now(engine, actor)
+        }) {
+            Ok(delta) => delta,
+            Err(e) => {
+                debug!("poll_story_delta fehlgeschlagen: {e:#}");
+                None
+            }
+        }
+    }
+
+    fn apply_story_delta(&mut self, delta: arcantia_protocol::StoryDelta) {
+        if let Ok(mut m) = self.missions.lock() {
+            m.enqueue_delta(delta);
+        }
+    }
+
     fn capture_game_state(&mut self) -> Option<Vec<u8>> {
         use std::io::Write as _;
 
@@ -1225,6 +1284,33 @@ impl GameBridge for UeBridge {
         let context = self.local_player.filter(|p| self.engine.is_live(*p));
         self.puppets.flush(context);
         self.map.flush(context);
+        if self.phase == WorldPhase::InWorld
+            && !calls::in_fast_travel_window()
+            && let Some(actor) = context
+        {
+            let batches = self
+                .missions
+                .lock()
+                .ok()
+                .map(|mut m| m.drain_pending_for_apply(self.entered_world, Instant::now()))
+                .unwrap_or_default();
+            if !batches.is_empty() {
+                let missions_arc = Arc::clone(&self.missions);
+                let clone_for_retry = batches.clone();
+                let applied = self
+                    .on_game_thread("apply_story_missions", move |engine| {
+                        missions::apply_story_deltas_now(engine, actor, &batches)
+                    })
+                    .unwrap_or(false);
+                if !applied
+                    && let Ok(mut m) = missions_arc.lock()
+                {
+                    for d in clone_for_retry {
+                        m.enqueue_delta(d);
+                    }
+                }
+            }
+        }
     }
 
     fn on_world_unloaded(&mut self) {
@@ -1234,6 +1320,9 @@ impl GameBridge for UeBridge {
         self.map.world_unloaded();
         self.spell_fx.clear();
         self.world_doors.clear();
+        if let Ok(mut m) = self.missions.lock() {
+            m.on_world_unloaded();
+        }
         self.synthetic_casts.clear();
         self.local_dodge_until = None;
         self.weather_presets = None;

@@ -1384,3 +1384,181 @@ async fn world_door_dodge_stealth_and_mount_sync_end_to_end() {
         g.visuals
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vanilla_story_leader_syncs_missions_locks_and_stats_end_to_end() {
+    use arcantia_protocol::{MissionEntry, StatEntry, StoryDelta, StoryMode};
+
+    let mut srv_cfg = ServerConfig::default();
+    srv_cfg.gameplay.story_mode = StoryMode::VanillaStory;
+    let content = ContentPack::from_sources([(PathBuf::from("c.toml"), CONTENT)]).unwrap();
+    let server = TestServer::start_with_content(srv_cfg, content)
+        .await
+        .unwrap();
+
+    let token_leader = player_with_look(&server, "StoryLeader").await;
+    let token_member = player_with_look(&server, "StoryPartner").await;
+
+    #[derive(Default)]
+    struct MemberSeen {
+        modes: Vec<(StoryMode, bool)>,
+        deltas: Vec<StoryDelta>,
+    }
+
+    struct LeaderBridge {
+        is_leader: bool,
+        saw_partner: bool,
+        sent_once: bool,
+    }
+
+    impl GameBridge for LeaderBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            Some(PlayerState {
+                position: Vec3::new(100.0, 200.0, 50.0),
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {
+            self.saw_partner = true;
+        }
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, _state: &PlayerState) {
+            self.saw_partner = true;
+        }
+        fn show_message(&mut self, _text: &str) {}
+        fn set_story_mode(&mut self, mode: StoryMode, is_leader: bool) {
+            if mode == StoryMode::VanillaStory {
+                self.is_leader = is_leader;
+            }
+        }
+        fn poll_story_delta(&mut self) -> Option<StoryDelta> {
+            if !self.is_leader || !self.saw_partner || self.sent_once {
+                return None;
+            }
+            self.sent_once = true;
+            Some(StoryDelta {
+                tracked_mission: Some("COM_01".into()),
+                missions: vec![MissionEntry {
+                    mission_id: "COM_01".into(),
+                    title: "Willkommen in Hogsmeade".into(),
+                    step_journal: "Triff deinen Begleiter am Tor".into(),
+                    status: 2,
+                    current_step: "MeetAtGate".into(),
+                    completed_tasks: vec!["AttendClasses".into()],
+                    progress_num: 1,
+                    progress_goal: 2,
+                }],
+                unlocked_locks: vec!["M_COM_01_GateOpen".into()],
+                updated_stats: vec![StatEntry {
+                    key: "M_WEK_01_FieldGuideGiven".into(),
+                    value: 1,
+                }],
+            })
+        }
+    }
+
+    struct MemberBridge {
+        seen: Arc<Mutex<MemberSeen>>,
+    }
+
+    impl GameBridge for MemberBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            Some(PlayerState {
+                position: Vec3::new(120.0, 210.0, 50.0),
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {}
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, _state: &PlayerState) {}
+        fn show_message(&mut self, _text: &str) {}
+        fn set_story_mode(&mut self, mode: StoryMode, is_leader: bool) {
+            self.seen.lock().unwrap().modes.push((mode, is_leader));
+        }
+        fn apply_story_delta(&mut self, delta: StoryDelta) {
+            self.seen.lock().unwrap().deltas.push(delta);
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = ModConfig {
+        sync_rate: 30,
+        interpolation_delay_ms: 50,
+        ..Default::default()
+    };
+    let seen = Arc::new(Mutex::new(MemberSeen::default()));
+
+    let t_leader = {
+        let (stop, config, tk) = (
+            stop.clone(),
+            config.clone(),
+            ticket(&server, "StoryLeader", &token_leader),
+        );
+        std::thread::spawn(move || {
+            let mut bridge = LeaderBridge {
+                is_leader: false,
+                saw_partner: false,
+                sent_once: false,
+            };
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    // Kurz warten, damit StoryLeader sicher zuerst beitritt und die Führung erhält.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let t_member = {
+        let (stop, config, tk, seen) = (
+            stop.clone(),
+            config,
+            ticket(&server, "StoryPartner", &token_member),
+            seen.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut bridge = MemberBridge { seen };
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    let ok = wait_for(|| {
+        let g = seen.lock().unwrap();
+        let mode_ok = g.modes.contains(&(StoryMode::VanillaStory, false));
+        let delta_ok = g.deltas.iter().any(|d| {
+            d.tracked_mission.as_deref() == Some("COM_01")
+                && d.missions.iter().any(|m| {
+                    m.mission_id == "COM_01"
+                        && m.current_step == "MeetAtGate"
+                        && m.completed_tasks == vec!["AttendClasses".to_owned()]
+                })
+                && d.unlocked_locks.contains(&"M_COM_01_GateOpen".to_owned())
+                && d.updated_stats
+                    .iter()
+                    .any(|s| s.key == "M_WEK_01_FieldGuideGiven" && s.value == 1)
+        });
+        mode_ok && delta_ok
+    })
+    .await;
+
+    stop.store(true, Ordering::Relaxed);
+    t_leader.join().unwrap();
+    t_member.join().unwrap();
+    server.shutdown().await;
+
+    let g = seen.lock().unwrap();
+    assert!(
+        ok,
+        "Vanilla-Story-Delta kam nicht beim Mitspieler an: modes={:?}, deltas={:?}",
+        g.modes,
+        g.deltas
+    );
+}

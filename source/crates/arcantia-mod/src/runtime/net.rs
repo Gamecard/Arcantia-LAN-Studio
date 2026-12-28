@@ -163,6 +163,17 @@ impl NetClient {
         }
     }
 
+    /// Sendet ein Vanilla-Story-Koop-Delta vom Gruppenleiter an den Server (v10).
+    pub fn report_story_delta(&self, delta: arcantia_protocol::StoryDelta) {
+        if delta.is_empty() {
+            return;
+        }
+        match validate::story_delta(&delta) {
+            Ok(()) => self.control(ClientMessage::ReportStoryDelta(delta)),
+            Err(why) => warn!(%why, "StoryDelta ungültig, nicht gesendet"),
+        }
+    }
+
     /// Sendet einen zlib-komprimierten Vollspielstand in 64-KiB-Chunks an die Server-DB (v9).
     pub fn send_game_state(&self, transfer_id: u32, compressed: Vec<u8>, sha256: [u8; 32]) {
         use arcantia_protocol::{GAME_STATE_CHUNK_MAX, GAME_STATE_MAX_BYTES};

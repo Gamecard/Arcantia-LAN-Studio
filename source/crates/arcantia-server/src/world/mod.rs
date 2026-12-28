@@ -36,6 +36,7 @@ pub mod persistence;
 pub mod progression;
 pub mod replication;
 pub mod rng;
+pub mod story;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -307,6 +308,15 @@ pub enum WorldCmd {
         reason: String,
         reply: oneshot::Sender<bool>,
     },
+    // --- v10: Vanilla-Story-Koop ---
+    LoadPartyStory(crate::db::StoredPartyStory),
+    ReportStoryDelta {
+        player_id: PlayerId,
+        delta: arcantia_protocol::StoryDelta,
+    },
+    StoryMergeLeader {
+        reply: oneshot::Sender<Option<(AccountId, Option<StoredGameState>)>>,
+    },
 }
 
 /// Métricas do mundo exibidas no painel (apenas locais; sem telemetria).
@@ -395,6 +405,11 @@ pub enum PersistCmd {
         account_id: AccountId,
         state: StoredGameState,
     },
+    /// Gemeinsamer Gruppen-Fortschritt im Vanilla-Story-Koop-Modus geändert (v10).
+    SavePartyStory {
+        story: crate::db::StoredPartyStory,
+        default_mode: arcantia_protocol::StoryMode,
+    },
 }
 
 /// Ligação do mundo com o banco e com os mods.
@@ -437,6 +452,16 @@ impl WorldHandle {
     pub async fn status(&self) -> Result<ServerStatus, WorldClosed> {
         let (reply, rx) = oneshot::channel();
         self.send(WorldCmd::Status { reply }).await?;
+        rx.await.map_err(|_| WorldClosed)
+    }
+
+    /// Liefert im `VanillaStory`-Modus den Gruppenleiter-Account (und seinen aktuellsten
+    /// In-Memory-Spielstand, falls online/im Cache) für den SQLite-Story-Merge beim Login.
+    pub async fn story_merge_leader(
+        &self,
+    ) -> Result<Option<(AccountId, Option<StoredGameState>)>, WorldClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(WorldCmd::StoryMergeLeader { reply }).await?;
         rx.await.map_err(|_| WorldClosed)
     }
 
@@ -603,6 +628,8 @@ pub struct World {
     host_npcs: HashMap<EntityId, arcantia_protocol::EntityInfo>,
     /// Freundschaftliche 1v1-Zauberduelle (`/duell`).
     duels: coop::Duels,
+    /// v10: Vanilla-Story-Koop-Zustand (Gruppenleiter & synchronisierter Missionsstand).
+    story: story::StoryTracker,
 }
 
 /// Inicia o ator do mundo. Ele termina quando `shutdown` virar `true` (salvando as posições).
@@ -712,6 +739,7 @@ impl World {
             host_npc_owner: None,
             host_npcs: HashMap::new(),
             duels: coop::Duels::default(),
+            story: story::StoryTracker::new(config.gameplay.story_mode),
             config,
         }
     }
@@ -874,6 +902,40 @@ impl World {
                     }
                 }
                 let _ = reply.send(kicked);
+            }
+            WorldCmd::LoadPartyStory(stored) => {
+                self.story.load_stored(stored);
+                info!(
+                    mode = ?self.story.mode,
+                    leader_account = ?self.story.leader_account_id,
+                    missions = self.story.missions.len(),
+                    locks = self.story.unlocked_locks.len(),
+                    "persistierter Gruppen-Storystand geladen"
+                );
+            }
+            WorldCmd::ReportStoryDelta { player_id, delta } => {
+                self.report_story_delta(player_id, delta);
+            }
+            WorldCmd::StoryMergeLeader { reply } => {
+                let target = if self.story.mode.is_vanilla() {
+                    let leader_acc = self
+                        .story
+                        .leader_id
+                        .and_then(|pid| self.players.get(&pid).map(|p| p.account_id))
+                        .or(self.story.leader_account_id);
+                    leader_acc.map(|acc| {
+                        let live_gs = self
+                            .players
+                            .values()
+                            .find(|p| p.account_id == acc)
+                            .and_then(|p| p.game_state.clone())
+                            .or_else(|| self.departed.get(&acc).and_then(|d| d.game_state.clone()));
+                        (acc, live_gs)
+                    })
+                } else {
+                    None
+                };
+                let _ = reply.send(target);
             }
         }
         self.flush();
@@ -1179,6 +1241,15 @@ impl World {
             self.players.values().map(|p| p.info.clone()).collect(),
             WELCOME_ROSTER_MAX,
         );
+        let leader_changed = self.story.on_player_joined(player_id, req.account_id);
+        let joining_name = req.username.clone();
+        let party_story = self.story.party_state(|pid| {
+            if pid == player_id {
+                Some(joining_name.as_str())
+            } else {
+                self.players.get(&pid).map(|p| p.info.nickname.as_str())
+            }
+        });
         let welcome = Welcome {
             player_id,
             nickname: req.username,
@@ -1198,6 +1269,7 @@ impl World {
             game_unlocks: self.config.gameplay.game_unlocks.clone(),
             spell_slots: saved_spell_slots.clone(),
             has_game_state,
+            party_story: party_story.clone(),
         };
 
         info!(player_id, account_id = req.account_id, nickname = %info.nickname, client = %req.client_version, "jogador entrou");
@@ -1231,6 +1303,18 @@ impl World {
         }
         if let Some(outfit) = saved_outfit {
             self.send(player_id, ServerMessage::PlayerOutfit { player_id, outfit });
+        }
+        if leader_changed {
+            self.persist_party_story();
+            self.broadcast(
+                ServerMessage::PartyStoryUpdated(party_story),
+                Some(player_id),
+            );
+        }
+        if self.story.mode.is_vanilla() && self.story.leader_id != Some(player_id) {
+            for batch in self.story.catch_up_deltas() {
+                self.send(player_id, ServerMessage::ApplyStoryDelta(batch));
+            }
         }
         if self.host_npc_owner.is_some_and(|owner| owner != player_id) && !self.host_npcs.is_empty()
         {
@@ -1304,6 +1388,16 @@ impl World {
                 },
             );
             self.broadcast(ServerMessage::PlayerLeft { player_id }, None);
+            let remaining: Vec<(PlayerId, AccountId)> = self
+                .players
+                .iter()
+                .map(|(&pid, p)| (pid, p.account_id))
+                .collect();
+            if self.story.on_player_left(player_id, remaining.into_iter()) {
+                self.persist_party_story();
+                let party = self.current_party_story();
+                self.broadcast(ServerMessage::PartyStoryUpdated(party), None);
+            }
         }
     }
 
@@ -1603,7 +1697,220 @@ impl World {
             self.exec_duel_command(player_id, cmd, now);
             return true;
         }
+        if let Some(cmd) = story::parse_story_command(text) {
+            self.exec_story_command(player_id, cmd);
+            return true;
+        }
         false
+    }
+
+    fn current_party_story(&self) -> arcantia_protocol::PartyStoryState {
+        self.story
+            .party_state(|pid| self.players.get(&pid).map(|p| p.info.nickname.as_str()))
+    }
+
+    fn persist_party_story(&self) {
+        self.persist(PersistCmd::SavePartyStory {
+            story: self.story.to_stored(),
+            default_mode: self.config.gameplay.story_mode,
+        });
+    }
+
+    fn report_story_delta(
+        &mut self,
+        player_id: PlayerId,
+        delta: arcantia_protocol::StoryDelta,
+    ) {
+        if !self.story.mode.is_vanilla() || self.story.leader_id != Some(player_id) {
+            return;
+        }
+        let Some(clean) = self.story.apply_leader_delta(delta) else {
+            return;
+        };
+        let party_changed = clean.tracked_mission.is_some() || !clean.missions.is_empty();
+        self.persist_party_story();
+        self.broadcast(ServerMessage::ApplyStoryDelta(clean), Some(player_id));
+        if party_changed {
+            let party = self.current_party_story();
+            self.broadcast(ServerMessage::PartyStoryUpdated(party), None);
+        }
+    }
+
+    fn exec_story_command(&mut self, player_id: PlayerId, cmd: story::StoryCommand) {
+        use arcantia_protocol::StoryMode;
+        use story::StoryCommand;
+
+        match cmd {
+            StoryCommand::Help => {
+                self.send(
+                    player_id,
+                    ServerMessage::Notice {
+                        text: "[Story-Koop] /story (Status) | /story an (Vanilla-Hauptstory) | /story aus (Freier Koop) | /story leader <Spieler> | /story sync :: en: [Story Co-op] /story (status) | /story on (vanilla main story) | /story off (free co-op) | /story leader <player> | /story sync".into(),
+                    },
+                );
+            }
+            StoryCommand::Status => {
+                let mode_de = if self.story.mode.is_vanilla() {
+                    "Vanilla-Hauptstory AKTIV"
+                } else {
+                    "Freier Koop-Modus"
+                };
+                let mode_en = if self.story.mode.is_vanilla() {
+                    "Vanilla Main Story ACTIVE"
+                } else {
+                    "Free Co-op Mode"
+                };
+                let leader = self
+                    .story
+                    .leader_id
+                    .and_then(|id| self.players.get(&id).map(|p| p.info.nickname.as_str()))
+                    .unwrap_or("—");
+                let mission = self.story.tracked_mission.as_deref().unwrap_or("—");
+                let step = self
+                    .story
+                    .tracked_mission
+                    .as_ref()
+                    .and_then(|id| self.story.missions.get(id))
+                    .map(|m| {
+                        if !m.step_journal.is_empty() {
+                            m.step_journal.as_str()
+                        } else if !m.current_step.is_empty() {
+                            m.current_step.as_str()
+                        } else {
+                            "—"
+                        }
+                    })
+                    .unwrap_or("—");
+                self.send(
+                    player_id,
+                    ServerMessage::Notice {
+                        text: format!(
+                            "[Story-Koop] {mode_de} | Gruppenleiter: {leader} | Mission: {mission} ({step}) :: en: [Story Co-op] {mode_en} | Party Leader: {leader} | Mission: {mission} ({step})"
+                        ),
+                    },
+                );
+            }
+            StoryCommand::EnableVanilla => {
+                self.story.mode = StoryMode::VanillaStory;
+                if self.story.leader_id.is_none()
+                    && let Some(p) = self.players.get(&player_id)
+                {
+                    self.story.set_leader(player_id, p.account_id);
+                }
+                self.persist_party_story();
+                let party = self.current_party_story();
+                self.broadcast(ServerMessage::PartyStoryUpdated(party.clone()), None);
+                let pids: Vec<PlayerId> = self.players.keys().copied().collect();
+                let batches = self.story.catch_up_deltas();
+                for pid in pids {
+                    if Some(pid) != self.story.leader_id {
+                        for batch in &batches {
+                            self.send(pid, ServerMessage::ApplyStoryDelta(batch.clone()));
+                        }
+                    }
+                }
+                let leader_name = party.leader_name.as_deref().unwrap_or("Host");
+                self.broadcast(
+                    ServerMessage::Notice {
+                        text: format!(
+                            "[Story-Koop] Vanilla-Hauptstory aktiviert! Gruppenleiter: {leader_name} :: en: [Story Co-op] Vanilla main story enabled! Party Leader: {leader_name}"
+                        ),
+                    },
+                    None,
+                );
+            }
+            StoryCommand::DisableVanilla => {
+                self.story.mode = StoryMode::FreeCoop;
+                self.persist_party_story();
+                let party = self.current_party_story();
+                self.broadcast(ServerMessage::PartyStoryUpdated(party), None);
+                self.broadcast(
+                    ServerMessage::Notice {
+                        text: "[Story-Koop] Freier Koop-Modus aktiviert (Server-Questreihe aktiv). :: en: [Story Co-op] Free co-op mode enabled (server questline active).".into(),
+                    },
+                    None,
+                );
+            }
+            StoryCommand::SetLeader(query) => {
+                let candidates = self
+                    .players
+                    .iter()
+                    .map(|(&pid, p)| (pid, p.info.nickname.as_str()));
+                match coop::resolve_player_name(&query, candidates) {
+                    Ok(target_pid) => {
+                        if let Some(target) = self.players.get(&target_pid) {
+                            let target_acc = target.account_id;
+                            let target_name = target.info.nickname.clone();
+                            self.story.set_leader(target_pid, target_acc);
+                            self.persist_party_story();
+                            let party = self.current_party_story();
+                            self.broadcast(ServerMessage::PartyStoryUpdated(party), None);
+                            self.broadcast(
+                                ServerMessage::Notice {
+                                    text: format!(
+                                        "[Story-Koop] Neuer Gruppenleiter für die Story: {target_name} :: en: [Story Co-op] New story party leader: {target_name}"
+                                    ),
+                                },
+                                None,
+                            );
+                        }
+                    }
+                    Err(coop::ResolveErr::NotFound) => {
+                        self.send(
+                            player_id,
+                            ServerMessage::Notice {
+                                text: format!(
+                                    "[Story-Koop] Spieler „{query}“ nicht gefunden. :: en: [Story Co-op] Player \"{query}\" not found."
+                                ),
+                            },
+                        );
+                    }
+                    Err(coop::ResolveErr::Ambiguous(list)) => {
+                        let names = list.join(", ");
+                        self.send(
+                            player_id,
+                            ServerMessage::Notice {
+                                text: format!(
+                                    "[Story-Koop] Name mehrdeutig ({names}). :: en: [Story Co-op] Ambiguous name ({names})."
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
+            StoryCommand::SyncNow => {
+                if !self.story.mode.is_vanilla() {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Story-Koop] Vanilla-Story ist aktuell aus (/story an). :: en: [Story Co-op] Vanilla story is currently off (/story on).".into(),
+                        },
+                    );
+                    return;
+                }
+                let batches = self.story.catch_up_deltas();
+                if self.story.leader_id == Some(player_id) {
+                    let pids: Vec<PlayerId> = self.players.keys().copied().collect();
+                    for pid in pids {
+                        if pid != player_id {
+                            for b in &batches {
+                                self.send(pid, ServerMessage::ApplyStoryDelta(b.clone()));
+                            }
+                        }
+                    }
+                } else {
+                    for b in batches {
+                        self.send(player_id, ServerMessage::ApplyStoryDelta(b));
+                    }
+                }
+                self.send(
+                    player_id,
+                    ServerMessage::Notice {
+                        text: "[Story-Koop] Missionsstand synchronisiert. :: en: [Story Co-op] Mission progress synchronized.".into(),
+                    },
+                );
+            }
+        }
     }
 
     fn resolve_other_player(
@@ -3543,6 +3850,7 @@ mod tests {
             ],
             spell_slots: Vec::new(),
             has_game_state: false,
+            party_story: arcantia_protocol::PartyStoryState::default(),
         };
         let size = encode_frame(&ServerMessage::Welcome(Box::new(welcome)))
             .unwrap()

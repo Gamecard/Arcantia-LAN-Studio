@@ -379,6 +379,9 @@ pub async fn start(
         },
         shutdown_rx.clone(),
     );
+    if let Some(stored_story) = store.load_party_story().await? {
+        let _ = world.send(world::WorldCmd::LoadPartyStory(stored_story)).await;
+    }
     // Antes de aceitar jogadores: o primeiro a entrar já encontra os mods no lugar.
     let (mods, mods_task) = match (mod_control, mod_events) {
         (Some(control), Some(events)) => {
@@ -697,6 +700,21 @@ async fn persist_loop(store: Store, mut rx: mpsc::Receiver<PersistCmd>) {
                 );
                 if let Err(e) = saved.await {
                     warn!(account_id, "falha ao salvar game_state: {e}");
+                }
+            }
+            PersistCmd::SavePartyStory {
+                story,
+                default_mode,
+            } => {
+                let now = now_unix();
+                let saved = retry(
+                    "o progresso da história em grupo",
+                    PERSIST_RETRY_SECS,
+                    || rx.is_closed(),
+                    || store.save_party_story(&story, default_mode, now),
+                );
+                if let Err(e) = saved.await {
+                    warn!("falha ao salvar party_story_state: {e}");
                 }
             }
         }

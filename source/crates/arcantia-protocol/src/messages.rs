@@ -23,6 +23,7 @@ use crate::gameplay::{
     SpellInfo, Target, Vitals, WorldTime,
 };
 use crate::math::{Rot3, Vec3};
+use crate::story::{PartyStoryState, StoryDelta};
 use crate::world_map::{
     MapObjectId, MapObjectInfo, MapObjectState, NativeObject, NativeRule, WaypointInfo, ZoneInfo,
 };
@@ -99,6 +100,9 @@ pub enum ClientMessage {
         sha256: [u8; 32],
         data: Vec<u8>,
     },
+    // --- v10: Vanilla-Story-Koop (Gruppenleiter-Missions-Sync) ---
+    /// Inkrementelles Missions-, Lock- und Stat-Update vom aktuellen Gruppenleiter.
+    ReportStoryDelta(StoryDelta),
 }
 
 /// Servidor → cliente, no stream de controle.
@@ -252,6 +256,11 @@ pub enum ServerMessage {
         sha256: [u8; 32],
         data: Vec<u8>,
     },
+    // --- v10: Vanilla-Story-Koop ---
+    /// Aktueller Story-Modus, Gruppenleiter und aktive Missionen der Gruppe.
+    PartyStoryUpdated(PartyStoryState),
+    /// Vom Gruppenleiter gemeldetes Story-Delta zum sofortigen Nachziehen auf Mitspielern.
+    ApplyStoryDelta(StoryDelta),
 }
 
 /// Máximo de mensagens em [`ServerMessage::ChatHistory`] (cabe com folga num quadro de controle).
@@ -317,6 +326,9 @@ pub struct Welcome {
     /// `true`, wenn der Server direkt nach `Welcome` einen gespeicherten In-Memory-Spielstand
     /// per [`ServerMessage::GameStateChunk`] nachsendet.
     pub has_game_state: bool,
+    // --- v10 ---
+    /// Aktueller Story-Koop-Zustand der Gruppe (Modus, Gruppenleiter & aktive Missionen).
+    pub party_story: PartyStoryState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

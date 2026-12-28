@@ -303,3 +303,5 @@ O servidor é um **mundo único** (até 1000 jogadores por padrão, configuráve
 | 6 | mapa do servidor: `InteractObject`, `TravelTo`, `MapExport` (cliente); `MapObjectsSpawned`/`Despawned`, `MapObjectChanged`, `NativeRules`, `Waypoints`, `Teleported`, `ZoneChanged`, `MapExportRequest` (servidor); tipos em `world_map` |
 | 7 | Host-NPC-Sync (LAN): `HostNpcsSpawned`/`HostNpcsDespawned` (cliente), `ClientDatagram::HostNpcStates` |
 | 8 | Live-Kleidungs-/Transmog-Sync: `CharacterOutfit` / `OutfitPiece`, `PlayerInfo.outfit`, `ClientMessage::UpdateOutfit`, `ServerMessage::PlayerOutfit` |
+| 9 | Server-DB-Persistenz für Zauber-Slots (`SavedSpellSlot`, `UpdateSpellSlots`) und In-Memory-Vollspielstand (`GameStateChunk`, `Welcome.has_game_state`) |
+| 10 | Vanilla-Story-Koop: `StoryMode`, `PartyStoryState`, `StoryDelta`, `Welcome.party_story`, `ClientMessage::ReportStoryDelta`, `ServerMessage::PartyStoryUpdated`, `ServerMessage::ApplyStoryDelta` |

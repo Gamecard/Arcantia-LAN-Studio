@@ -38,7 +38,7 @@ use arcantia_sdk::types::FVector;
 use arcantia_sdk::{engine, phoenix, utilitiesruntime};
 
 use super::calls::{HIGHEST_VISIBILITY_PRIORITY, cdo, object_name};
-use crate::game::{NativeAction, is_story_prop, native_action, native_decision};
+use crate::game::{NativeAction, is_story_prop_for_mode, native_action, native_decision};
 use crate::sync::map::{any_rule_matches, resolve_rule};
 use crate::ue::memory::read_checked;
 use crate::ue::{Engine, ObjectPtr, RF_ARCHETYPE_OBJECT};
@@ -94,6 +94,10 @@ pub(super) struct Population {
     /// Host-NPC-Sync-Modus: Auf dem Host-PC bleiben normale Welt-NPCs sichtbar & lebendig,
     /// damit sie an die anderen LAN-Spieler gespiegelt werden können.
     pub host_mirror: bool,
+    /// `true` im `VanillaStory`-Modus (lässt auf Mitspielern Story-Barrieren intakt).
+    pub vanilla_story: bool,
+    /// `true`, wenn dieser Client aktuell der aktive Story-Gruppenleiter ist (hält Story-Welt lebendig).
+    pub story_leader: bool,
 }
 
 impl Population {
@@ -102,8 +106,22 @@ impl Population {
         *self = Self {
             rules: Arc::clone(&self.rules),
             host_mirror: self.host_mirror,
+            vanilla_story: self.vanilla_story,
+            story_leader: self.story_leader,
             ..Self::default()
         };
+    }
+
+    pub fn keeps_full_world(&self) -> bool {
+        self.host_mirror || (self.vanilla_story && self.story_leader)
+    }
+
+    pub fn set_story_mode(&mut self, vanilla_story: bool, story_leader: bool) {
+        if self.vanilla_story != vanilla_story || self.story_leader != story_leader {
+            self.vanilla_story = vanilla_story;
+            self.story_leader = story_leader;
+            self.last_sweep = None;
+        }
     }
 
     /// Regras novas do servidor: a próxima varredura começa já, sem esperar o intervalo.
@@ -114,7 +132,7 @@ impl Population {
 
     /// Começa uma varredura se já passou o intervalo e nenhuma está em andamento.
     pub fn start_scan(&mut self, engine: &Arc<Engine>) {
-        if self.host_mirror {
+        if self.keeps_full_world() {
             return;
         }
         if self.scan.is_some()
@@ -129,11 +147,12 @@ impl Population {
         let rules = Arc::clone(&self.rules);
         // Os já tratados são reavaliados: uma regra nova pode devolvê-los ao jogo.
         let revisit: Vec<ObjectPtr> = self.done.keys().copied().collect();
+        let vanilla_story = self.vanilla_story;
         let (tx, rx) = mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
             .name("arcantia-populacao".into())
             .spawn(move || {
-                let _ = tx.send(scan(&engine, &rules, &revisit));
+                let _ = tx.send(scan(&engine, &rules, &revisit, vanilla_story));
             });
         if spawned.is_ok() {
             self.scan = Some(rx);
@@ -233,7 +252,12 @@ fn actor_location(actor: ObjectPtr) -> Option<Vec3> {
 /// Atores nativos e o que fazer com cada um: os personagens vivos, os objetos do modo história
 /// que não são personagens, os atores cujas classes casam com alguma regra do servidor e os já
 /// tratados (`revisit`). Varre o GObjects: chame fora da game thread.
-fn scan(engine: &Engine, rules: &[NativeRule], revisit: &[ObjectPtr]) -> Vec<Native> {
+fn scan(
+    engine: &Engine,
+    rules: &[NativeRule],
+    revisit: &[ObjectPtr],
+    vanilla_story: bool,
+) -> Vec<Native> {
     let (Some(character), Some(actor_class)) = (
         engine.find_class(engine::character::FULL_NAME),
         engine.find_class(engine::actor::FULL_NAME),
@@ -275,7 +299,10 @@ fn scan(engine: &Engine, rules: &[NativeRule], revisit: &[ObjectPtr]) -> Vec<Nat
             chain.first().map_or(NativeAction::Keep, |c| {
                 native_action(c, position, &stations)
             })
-        } else if chain.iter().any(|c| is_story_prop(c)) {
+        } else if chain
+            .iter()
+            .any(|c| is_story_prop_for_mode(c, vanilla_story))
+        {
             NativeAction::Clear
         } else {
             NativeAction::Keep
@@ -290,9 +317,9 @@ fn scan(engine: &Engine, rules: &[NativeRule], revisit: &[ObjectPtr]) -> Vec<Nat
     for actor in engine.instances_of(character) {
         decide(actor, &mut out);
     }
-    for actor in engine
-        .find_objects_by_class_rule(|name| is_story_prop(name) || any_rule_matches(rules, name))
-    {
+    for actor in engine.find_objects_by_class_rule(|name| {
+        is_story_prop_for_mode(name, vanilla_story) || any_rule_matches(rules, name)
+    }) {
         decide(actor, &mut out);
     }
     for actor in revisit {

@@ -31,6 +31,7 @@ crab_nat.workspace = true
 netdev.workspace = true
 tokio-rustls.workspace = true
 sha2.workspace = true
+flate2.workspace = true
 hex.workspace = true
 aws-lc-rs.workspace = true
 tracing.workspace = true

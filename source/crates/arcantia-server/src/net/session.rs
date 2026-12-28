@@ -218,7 +218,7 @@ async fn enter(
             return reject(&connection, &mut control, reason).await;
         }
     };
-    let game_state = match shared.store.load_game_state(account.id).await {
+    let mut game_state = match shared.store.load_game_state(account.id).await {
         Ok(g) => g,
         Err(e) => {
             error!(
@@ -229,6 +229,31 @@ async fn enter(
             return reject(&connection, &mut control, reason).await;
         }
     };
+    if let Some(member_gs) = &game_state
+        && let Ok(Some((leader_acc, leader_live_gs))) = shared.world.story_merge_leader().await
+        && leader_acc != account.id
+    {
+        let leader_gs = match leader_live_gs {
+            Some(gs) => Some(gs),
+            None => shared.store.load_game_state(leader_acc).await.ok().flatten(),
+        };
+        if let Some(lgs) = leader_gs
+            && let Ok(Some(merged)) =
+                crate::db::story_merge::merge_compressed_story_tables(&lgs, member_gs).await
+        {
+            info!(
+                account_id = account.id,
+                leader_account_id = leader_acc,
+                bytes = merged.data.len(),
+                "Story-Tabellen des Gruppenleiters in Spielstand des Mitspielers gemergt"
+            );
+            let _ = shared
+                .store
+                .save_game_state(account.id, &merged, crate::now_unix())
+                .await;
+            game_state = Some(merged);
+        }
+    }
     let request = JoinRequest {
         account_id: account.id,
         username: account.username.clone(),
@@ -652,6 +677,21 @@ async fn read_inbound(connection: &Connection, recv: ControlRecv, ctx: &PlayerCt
                         debug!(player_id, why, "ungültiger GameStateChunk verworfen");
                     }
                 },
+                Ok(ClientMessage::ReportStoryDelta(delta)) => {
+                    match validate::story_delta(&delta) {
+                        Ok(()) => {
+                            if !delta.is_empty() {
+                                let cmd = WorldCmd::ReportStoryDelta { player_id, delta };
+                                if world.send(cmd).await.is_err() {
+                                    return "world closed";
+                                }
+                            }
+                        }
+                        Err(why) => {
+                            debug!(player_id, why, "ungültiges StoryDelta verworfen");
+                        }
+                    }
+                }
                 Ok(other) => {
                     warn!(?other, "mensagem fora de contexto");
                     return "protocol violation";
