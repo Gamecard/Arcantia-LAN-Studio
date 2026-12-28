@@ -88,6 +88,7 @@ fn join(
             outfit: None,
             spell_slots: Vec::new(),
             game_state: None,
+            game_state_merged: false,
             client_version: "teste".into(),
             connection: link.connection.clone(),
             outbound,

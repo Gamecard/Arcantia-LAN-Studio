@@ -45,9 +45,12 @@ const BOLD_FONT: &str = "Font RobotoDistanceField.RobotoDistanceField";
 /// Altura de linha (px, escala 1) se a medição falhar.
 const FALLBACK_HEIGHT: [f32; 2] = [16.0, 48.0];
 
+#[derive(Clone, Copy)]
 struct FontChoice {
     /// `[regular, bold]`.
     fonts: [ObjectPtr; 2],
+    /// `FName`-Identität `(comparison_index, number)` jedes gewählten `UFont*` gegen GC-Recycling.
+    font_names: [(u32, u32); 2],
     line_height: [f32; 2],
     /// `true`, wenn der Bold-Font `RobotoDistanceField` ist (nur Latin-1-Glyphen).
     bold_latin1_only: bool,
@@ -88,16 +91,16 @@ struct Overlay {
     draw_texture: Option<CallFrame>,
     tex_size_x: Option<CallFrame>,
     tex_size_y: Option<CallFrame>,
-    /// Priorisierte Font-Kandidaten `(ptr, name, latin1_only)` – echte Spiel-Serifenschriften
-    /// zuerst, `Roboto` als sicheres Fallback am Ende.
-    font_candidates: Vec<(ObjectPtr, String, bool)>,
-    fallback_fonts: [ObjectPtr; 2],
+    /// Gecachte `Engine.Font`-`UClass*` inkl. `FName`-Identität für O(1)-Validierung pro Frame.
+    font_class: Mutex<Option<(ObjectPtr, (u32, u32))>>,
 }
 
 static OVERLAY: OnceLock<Overlay> = OnceLock::new();
 static FRAME: Mutex<Option<Arc<HudFrame>>> = Mutex::new(None);
-/// Aktiv gewählte und gemessene Spiel-Schriftarten.
-static ACTIVE_FONTS: OnceLock<FontChoice> = OnceLock::new();
+/// Aktiv gewählte und gemessene Spiel-Schriftarten (wird nach Levelwechsel/GC bei Bedarf frisch aufgelöst).
+static ACTIVE_FONTS: Mutex<Option<FontChoice>> = Mutex::new(None);
+/// Drosselung für Font-Neuauflösung während eines laufenden Levelwechsels (ms seit Start).
+static LAST_FONT_RESOLVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Gecachte Blattgold-Ornament-Texturen (über Game-Thread lazy-aufgelöst, ohne Vollscan).
 static ORNAMENTS: Mutex<OrnamentTextures> = Mutex::new(OrnamentTextures {
     curl: None,
@@ -181,48 +184,22 @@ pub fn install(engine: Arc<Engine>) -> Result<()> {
         return Ok(());
     }
     let receive = engine.frame(&hud::functions::RECEIVE_DRAW_HUD)?;
-    let roboto_reg = engine
+    let _roboto_check = engine
         .find_object(REGULAR_FONT)
         .or_else(|| engine.find_object(BOLD_FONT))
         .context("fonte da engine não encontrada")?;
-    let roboto_bold = engine.find_object(BOLD_FONT).unwrap_or(roboto_reg);
 
-    // Alle geladenen `Engine.Font`-Assets aus dem Spiel einsammeln, damit das HUD die echte
-    // Hogwarts-Legacy-Serifenschrift statt `Roboto` nutzen kann.
-    let mut scored: Vec<(i32, ObjectPtr, String)> = Vec::new();
-    let mut all_names: Vec<String> = Vec::new();
-    if let Some(font_class) = engine.find_class("Engine.Font") {
-        for ptr in engine.instances_of(font_class) {
-            // SAFETY: `ptr` stammt direkt aus GObjects; `name_of` prüft jede Adresse.
-            let Some(name) = (unsafe { engine.name_of(ptr) }) else {
-                continue;
-            };
-            all_names.push(name.clone());
-            if let Some(s) = font_preference(&name) {
-                scored.push((s, ptr, name));
-            }
-        }
-    }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
-    tracing::info!(
-        anzahl = all_names.len(),
-        namen = ?all_names.iter().take(25).collect::<Vec<_>>(),
-        "geladene Spiel-Schriften (UFont)"
-    );
-    let mut font_candidates: Vec<(ObjectPtr, String, bool)> = scored
-        .into_iter()
-        .take(8)
-        .map(|(_, ptr, name)| {
-            let latin1 = name.to_ascii_lowercase().contains("distancefield");
-            (ptr, name, latin1)
-        })
-        .collect();
-    font_candidates.push((roboto_reg, "Roboto".to_owned(), false));
-    font_candidates.push((roboto_bold, "RobotoDistanceField".to_owned(), true));
+    let initial_font_class = engine.find_class("Engine.Font").and_then(|cls| {
+        // SAFETY: `cls` stammt frisch aus `find_class`.
+        let h = unsafe { engine.header(cls) }?;
+        Some((
+            cls,
+            (h.name_private.comparison_index, h.name_private.number),
+        ))
+    });
 
     let overlay = Overlay {
-        font_candidates,
-        fallback_fonts: [roboto_reg, roboto_bold],
+        font_class: Mutex::new(initial_font_class),
         size_x: receive.offset_of("SizeX")?,
         size_y: receive.offset_of("SizeY")?,
         draw_rect: engine.frame(&hud::functions::DRAW_RECT)?,
@@ -273,6 +250,84 @@ struct Target<'a> {
     fonts: &'a FontChoice,
 }
 
+/// Prüft in O(1), ob `ptr` noch eine lebende `UFont`-Instanz mit identischer `FName`-Identität ist.
+fn font_ptr_valid(
+    engine: &Engine,
+    ptr: ObjectPtr,
+    expected_name: (u32, u32),
+    font_class: ObjectPtr,
+) -> bool {
+    if ptr == 0 || font_class == 0 || !engine.is_live(ptr) {
+        return false;
+    }
+    // SAFETY: `ptr` ist als live geprüft; `header` nutzt `read_checked`.
+    let Some(h) = (unsafe { engine.header(ptr) }) else {
+        return false;
+    };
+    if (h.name_private.comparison_index, h.name_private.number) != expected_name {
+        return false;
+    }
+    // SAFETY: `ptr` ist live mit identischem FName; `font_class` stammt aus GObjects.
+    unsafe { engine.is_a(ptr, font_class) }
+}
+
+fn resolve_font_class(o: &Overlay) -> Option<ObjectPtr> {
+    if let Ok(guard) = o.font_class.lock()
+        && let Some((cls, saved_name)) = *guard
+        && o.engine.is_live(cls)
+        // SAFETY: `cls` ist live; `header` nutzt `read_checked`.
+        && unsafe { o.engine.header(cls) }.is_some_and(|h| {
+            (h.name_private.comparison_index, h.name_private.number) == saved_name
+        })
+    {
+        return Some(cls);
+    }
+    let cls = o.engine.find_class("Engine.Font")?;
+    // SAFETY: `cls` wurde gerade aus `find_class` aufgelöst.
+    if let Some(h) = unsafe { o.engine.header(cls) }
+        && let Ok(mut guard) = o.font_class.lock()
+    {
+        *guard = Some((cls, (h.name_private.comparison_index, h.name_private.number)));
+    }
+    Some(cls)
+}
+
+fn ensure_active_fonts(o: &Overlay, canvas: ObjectPtr) -> Option<FontChoice> {
+    use std::sync::atomic::Ordering;
+
+    let font_class = resolve_font_class(o)?;
+    if let Ok(mut guard) = ACTIVE_FONTS.try_lock() {
+        if let Some(choice) = *guard {
+            let reg_ok = font_ptr_valid(&o.engine, choice.fonts[0], choice.font_names[0], font_class);
+            let bold_ok =
+                font_ptr_valid(&o.engine, choice.fonts[1], choice.font_names[1], font_class);
+            if reg_ok && bold_ok {
+                return Some(choice);
+            }
+            tracing::info!(
+                reg_ok,
+                bold_ok,
+                "HUD-Font-Cache nach Levelwechsel/GC invalidiert — löse Schriften frisch auf"
+            );
+            *guard = None;
+        }
+        let now_ms = START_TIME
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64;
+        let last_ms = LAST_FONT_RESOLVE_MS.load(Ordering::Relaxed);
+        if last_ms != 0 && now_ms.saturating_sub(last_ms) < 500 {
+            return None;
+        }
+        LAST_FONT_RESOLVE_MS.store(now_ms.max(1), Ordering::Relaxed);
+        let fresh = measure_fonts(o, canvas, font_class)?;
+        *guard = Some(fresh);
+        Some(fresh)
+    } else {
+        None
+    }
+}
+
 /// Observador pós-`ReceiveDrawHUD` (game thread, canvas válido).
 fn on_draw_hud(hud_actor: usize, params: usize) {
     let Some(o) = OVERLAY.get() else {
@@ -297,14 +352,16 @@ fn on_draw_hud(hud_actor: usize, params: usize) {
     if width < 1.0 || height < 1.0 || canvas == 0 {
         return;
     }
-    let fonts = ACTIVE_FONTS.get_or_init(|| measure_fonts(o, canvas));
+    let Some(fonts) = ensure_active_fonts(o, canvas) else {
+        return;
+    };
     let t = Target {
         o,
         hud: hud_actor,
         canvas,
         width,
         height,
-        fonts,
+        fonts: &fonts,
     };
     for cmd in frame.commands.iter().take(MAX_COMMANDS) {
         if let Err(e) = draw(&t, cmd) {
@@ -324,15 +381,70 @@ const UFONT_CACHE_TYPE_OFFSET: usize = 0x30;
 const UFONT_LEGACY_SIZE_OFFSET: usize = 0x13c;
 const FONT_CACHE_RUNTIME: u8 = 1;
 
-/// Misst alle Kandidaten und wählt ausschließlich **scharfe** Fonts:
-/// - Bei `UI_FNT_Header` & `UI_FNT_Body` (`FontCacheType == Runtime`) heben wir einmalig
-///   `LegacyFontSize` von 9–12 pt auf 36 pt, damit `UCanvas::K2_DrawText` die echte
-///   Hogwarts-Legacy-Serifenschrift direkt in gestochen scharfer 4K-Auflösung rastert!
-/// - Nur Fonts mit gemessener Basisgröße `>= 24 px` (oder DistanceField) werden zugelassen.
-fn measure_fonts(o: &Overlay, canvas: ObjectPtr) -> FontChoice {
-    let mut measured: Vec<(ObjectPtr, String, f32, bool)> = Vec::new();
-    for (ptr, name, latin1) in &o.font_candidates {
-        if !o.engine.is_live(*ptr) {
+/// Löst lebende `UFont`-Kandidaten frisch aus der Engine auf, misst ihre Höhe und wählt
+/// ausschließlich **scharfe** Fonts inkl. gespeicherter `(u32, u32)`-`FName`-Identität.
+fn measure_fonts(o: &Overlay, canvas: ObjectPtr, font_class: ObjectPtr) -> Option<FontChoice> {
+    let fname_of = |ptr: ObjectPtr| -> Option<(u32, u32)> {
+        // SAFETY: `header` nutzt `read_checked`.
+        let h = unsafe { o.engine.header(ptr) }?;
+        Some((h.name_private.comparison_index, h.name_private.number))
+    };
+
+    let roboto_reg = o
+        .engine
+        .find_object(REGULAR_FONT)
+        .or_else(|| o.engine.find_object(BOLD_FONT))
+        .filter(|&p| {
+            o.engine.is_live(p)
+                // SAFETY: `p` ist live; `font_class` stammt aus `resolve_font_class`.
+                && unsafe { o.engine.is_a(p, font_class) }
+        });
+    let roboto_bold = o
+        .engine
+        .find_object(BOLD_FONT)
+        .filter(|&p| {
+            o.engine.is_live(p)
+                // SAFETY: `p` ist live; `font_class` stammt aus `resolve_font_class`.
+                && unsafe { o.engine.is_a(p, font_class) }
+        })
+        .or(roboto_reg);
+
+    let mut scored: Vec<(i32, ObjectPtr, String)> = Vec::new();
+    for ptr in o.engine.instances_of(font_class) {
+        // SAFETY: `ptr` stammt aus `instances_of` (geprüft ohne PendingKill/Unreachable).
+        let Some(h) = (unsafe { o.engine.header(ptr) }) else {
+            continue;
+        };
+        let Some(name) = o.engine.names.resolve_checked(h.name_private) else {
+            continue;
+        };
+        if let Some(s) = font_preference(&name) {
+            scored.push((s, ptr, name));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+
+    let mut candidates: Vec<(ObjectPtr, String, bool)> = scored
+        .into_iter()
+        .take(8)
+        .map(|(_, ptr, name)| {
+            let latin1 = name.to_ascii_lowercase().contains("distancefield");
+            (ptr, name, latin1)
+        })
+        .collect();
+    if let Some(reg) = roboto_reg {
+        candidates.push((reg, "Roboto".to_owned(), false));
+    }
+    if let Some(bold) = roboto_bold {
+        candidates.push((bold, "RobotoDistanceField".to_owned(), true));
+    }
+
+    let mut measured: Vec<(ObjectPtr, (u32, u32), String, f32, bool)> = Vec::new();
+    for (ptr, name, latin1) in &candidates {
+        let Some(fn_id) = fname_of(*ptr) else {
+            continue;
+        };
+        if !font_ptr_valid(&o.engine, *ptr, fn_id, font_class) {
             continue;
         }
         let lower = name.to_ascii_lowercase();
@@ -358,52 +470,58 @@ fn measure_fonts(o: &Overlay, canvas: ObjectPtr) -> FontChoice {
             && sz.y > 2.0
             && sz.y < 400.0
         {
-            measured.push((*ptr, name.clone(), sz.y, *latin1));
+            measured.push((*ptr, fn_id, name.clone(), sz.y, *latin1));
         }
     }
     tracing::info!(
-        kandidaten = ?measured.iter().map(|(_, n, h, _)| format!("{n}={h:.1}px")).collect::<Vec<_>>(),
+        kandidaten = ?measured.iter().map(|(_, _, n, h, _)| format!("{n}={h:.1}px")).collect::<Vec<_>>(),
         "gemessene Spiel-Schriften"
     );
 
     let is_roboto = |n: &str| {
         n.eq_ignore_ascii_case("Roboto") || n.eq_ignore_ascii_case("RobotoDistanceField")
     };
-    // Scharfe echte Spiel-Schrift (keine 14-px-Bitmap, die auf 4K verwaschen wird!)
-    let sharp_game_header = measured
-        .iter()
-        .find(|(_, n, h, _)| !is_roboto(n) && (*h >= 24.0 || n.to_ascii_lowercase().contains("distancefield")));
+    let sharp_game_header = measured.iter().find(|(_, _, n, h, _)| {
+        !is_roboto(n) && (*h >= 24.0 || n.to_ascii_lowercase().contains("distancefield"))
+    });
     let sharp_game_body = measured
         .iter()
-        .find(|(_, n, h, _)| {
+        .find(|(_, _, n, h, _)| {
             !is_roboto(n)
                 && n.to_ascii_lowercase().contains("body")
                 && (*h >= 20.0 || n.to_ascii_lowercase().contains("distancefield"))
         })
         .or(sharp_game_header);
 
-    let roboto_reg = measured
+    let roboto_reg_hit = measured
         .iter()
-        .find(|(_, n, _, _)| n.eq_ignore_ascii_case("Roboto"));
-    let roboto_sdf = measured
+        .find(|(_, _, n, _, _)| n.eq_ignore_ascii_case("Roboto"));
+    let roboto_sdf_hit = measured
         .iter()
-        .find(|(_, n, _, _)| n.eq_ignore_ascii_case("RobotoDistanceField"));
+        .find(|(_, _, n, _, _)| n.eq_ignore_ascii_case("RobotoDistanceField"));
 
-    let (bold_ptr, bold_h, bold_name, bold_latin1_only) = sharp_game_header
-        .or(roboto_sdf)
-        .or(roboto_reg)
-        .map(|(p, n, h, l)| (*p, *h, n.clone(), *l))
-        .unwrap_or((
-            o.fallback_fonts[1],
-            FALLBACK_HEIGHT[1],
-            "RobotoDistanceField".into(),
-            true,
-        ));
-    let (reg_ptr, reg_h, reg_name) = sharp_game_body
-        .or(roboto_reg)
-        .or(roboto_sdf)
-        .map(|(p, n, h, _)| (*p, *h, n.clone()))
-        .unwrap_or((o.fallback_fonts[0], FALLBACK_HEIGHT[0], "Roboto".into()));
+    let (bold_ptr, bold_fn, bold_h, bold_name, bold_latin1_only) = sharp_game_header
+        .or(roboto_sdf_hit)
+        .or(roboto_reg_hit)
+        .map(|(p, f, n, h, l)| (*p, *f, *h, n.clone(), *l))
+        .or_else(|| {
+            let fb = roboto_bold?;
+            Some((
+                fb,
+                fname_of(fb)?,
+                FALLBACK_HEIGHT[1],
+                "RobotoDistanceField".into(),
+                true,
+            ))
+        })?;
+    let (reg_ptr, reg_fn, reg_h, reg_name) = sharp_game_body
+        .or(roboto_reg_hit)
+        .or(roboto_sdf_hit)
+        .map(|(p, f, n, h, _)| (*p, *f, *h, n.clone()))
+        .or_else(|| {
+            let fb = roboto_reg?;
+            Some((fb, fname_of(fb)?, FALLBACK_HEIGHT[0], "Roboto".into()))
+        })?;
 
     tracing::info!(
         regular = %reg_name,
@@ -412,11 +530,12 @@ fn measure_fonts(o: &Overlay, canvas: ObjectPtr) -> FontChoice {
         bold_px = bold_h,
         "aktive HUD-Schriftart gewählt"
     );
-    FontChoice {
+    Some(FontChoice {
         fonts: [reg_ptr, bold_ptr],
+        font_names: [reg_fn, bold_fn],
         line_height: [reg_h, bold_h],
         bold_latin1_only,
-    }
+    })
 }
 
 fn draw(t: &Target<'_>, cmd: &DrawCmd) -> Result<()> {

@@ -39,7 +39,8 @@ pub use codec::{CodecError, MAX_FRAME_SIZE};
 pub use gameplay::{
     Actor, DamageEvent, Dialogue, Disposition, EntityAction, EntityId, EntityInfo, EntityKind,
     EntitySnapshot, EntityState, HOST_NPC_ID_BASE, HOST_NPC_MAX, Inventory, ItemInfo, ItemStack,
-    ShopOffer, SpellInfo, SpellKind, Target, Vitals, Weather, WorldTime,
+    MAP_ENTITY_BASE, MOD_ENTITY_BASE, ShopOffer, SpellInfo, SpellKind, Target, Vitals, Weather,
+    WorldTime, is_host_npc_id,
 };
 pub use math::{Rot3, Vec3};
 pub use messages::*;

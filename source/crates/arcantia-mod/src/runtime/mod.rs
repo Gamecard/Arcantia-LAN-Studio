@@ -605,6 +605,9 @@ impl<'a> Client<'a> {
             for actor in self.map.clear() {
                 self.bridge.destroy_map_actor(actor);
             }
+            self.bridge.reset_reconnect_caches();
+            self.last_game_state_sha = None;
+            self.last_outfit = None;
             self.hud.set_destinations(Vec::new());
             self.teleport_hold = None;
             self.hud.system(
@@ -990,6 +993,9 @@ impl<'a> Client<'a> {
                     .map(|k| format!(" {} {}", crate::lang::t("durch", "by"), self.actor_name(k)))
                     .unwrap_or_default();
                 if self.is_local(actor) {
+                    if self.native_dialogue.take().is_some() {
+                        self.bridge.close_native_popup();
+                    }
                     self.hud.set_dead(true);
                     self.hud
                         .notify(crate::lang::fmt_you_defeated(&by), NoticeKind::Bad, now);
@@ -1116,7 +1122,7 @@ impl<'a> Client<'a> {
                 total_price,
             } => {
                 let name = self.hud.item_name(&item);
-                let msg = crate::lang::fmt_purchased(quantity, &name, total_price);
+                let msg = crate::lang::fmt_purchased(quantity, name, total_price);
                 self.hud.notify(msg, NoticeKind::Good, now);
                 if let Some(dialogue) = self.native_dialogue.as_mut() {
                     for offer in &mut dialogue.shop {
@@ -1262,6 +1268,9 @@ impl<'a> Client<'a> {
 
     fn apply_vitals(&mut self, actor: Actor, vitals: Vitals) {
         if self.is_local(actor) {
+            if vitals.is_dead() && self.native_dialogue.take().is_some() {
+                self.bridge.close_native_popup();
+            }
             self.vitals = Some(vitals);
             self.hud.set_vitals(vitals);
             self.bridge.set_local_vitals(vitals);
@@ -1281,8 +1290,14 @@ impl<'a> Client<'a> {
         if self.loadout_at.is_none_or(|at| now < at) {
             return;
         }
+        let vanilla = self.party_story.mode.is_vanilla();
+        let effective_unlocks: std::borrow::Cow<'_, [String]> = if vanilla {
+            std::borrow::Cow::Owned(loadout::filter_vanilla_story_unlocks(&self.game_unlocks))
+        } else {
+            std::borrow::Cow::Borrowed(&self.game_unlocks)
+        };
         let locks = self.bridge.game_locks();
-        if locks.is_empty() && self.game_unlocks.iter().any(|u| u == "*") {
+        if locks.is_empty() && effective_unlocks.iter().any(|u| u == "*") {
             self.loadout_at = Some(now + LOADOUT_RETRY);
             return;
         }
@@ -1291,10 +1306,12 @@ impl<'a> Client<'a> {
                 self.known_game_spells.insert(spell.to_owned());
             }
         }
+        let empty_spells = SpellBook::default();
+        let loadout_spells = if vanilla { &empty_spells } else { &self.spells };
         let mut loadout = loadout::build(
-            &self.spells,
+            loadout_spells,
             self.level,
-            &self.game_unlocks,
+            &effective_unlocks,
             &locks,
             self.equipped,
         );
@@ -1441,9 +1458,10 @@ impl<'a> Client<'a> {
 
     /// Feitiços do jogador local → servidor (#19).
     fn report_local_casts(&mut self, now: Instant) {
+        let online = self.net.is_connected();
         let loading = self.ignore_casts_until.is_some_and(|until| now < until);
         for cast in self.bridge.poll_local_casts() {
-            if !self.config.report_spells || loading {
+            if !self.config.report_spells || loading || !online {
                 continue;
             }
             // 1) Bekannter Server-Zauber (mit Schaden/Heilung), sofern Stufe ausreicht.
@@ -1514,7 +1532,7 @@ impl<'a> Client<'a> {
                         .position(id)
                         .map_or(Target::Caster, Target::Point),
                     CastTarget::Entity(id) => self.entities.get(id).map_or(Target::Caster, |e| {
-                        if id >= arcantia_protocol::HOST_NPC_ID_BASE
+                        if arcantia_protocol::is_host_npc_id(id)
                             && e.info.attackable
                             && !e.is_dead()
                         {
@@ -1530,7 +1548,7 @@ impl<'a> Client<'a> {
                                 .entities
                                 .iter()
                                 .filter(|e| {
-                                    e.info.entity >= arcantia_protocol::HOST_NPC_ID_BASE
+                                    arcantia_protocol::is_host_npc_id(e.info.entity)
                                         && e.info.attackable
                                         && !e.is_dead()
                                 })
@@ -1549,7 +1567,7 @@ impl<'a> Client<'a> {
                                     .entities
                                     .iter()
                                     .filter(|e| {
-                                        e.info.entity >= arcantia_protocol::HOST_NPC_ID_BASE
+                                        arcantia_protocol::is_host_npc_id(e.info.entity)
                                             && e.info.attackable
                                             && !e.is_dead()
                                     })
@@ -1710,12 +1728,17 @@ impl<'a> Client<'a> {
     }
 
     fn apply_party_story(&mut self, state: arcantia_protocol::PartyStoryState) {
+        let was_vanilla = self.party_story.mode.is_vanilla();
         let is_leader = self.local_id.is_some() && state.leader_id == self.local_id;
         self.bridge.set_story_mode(state.mode, is_leader);
         if state.mode.is_vanilla() {
             self.refresh_vanilla_story_hud(&state);
-        } else if self.party_story.mode.is_vanilla() {
+        } else if was_vanilla {
             self.hud.clear_quest();
+            if self.saved_slots.is_empty() {
+                self.equipped = 0;
+            }
+            self.loadout_at = Some(Instant::now());
         }
         self.party_story = state;
     }
@@ -1896,6 +1919,12 @@ impl<'a> Client<'a> {
         match transition {
             WorldTransition::Unloaded => {
                 info!("mundo descarregado: bonecos serão recriados no próximo mapa");
+                self.native_dialogue = None;
+                self.hud.on_world_unloaded();
+                self.capture = false;
+                self.digit_capture = false;
+                self.bridge.set_text_capture(false);
+                self.bridge.set_digit_capture(false);
                 self.bridge.on_world_unloaded();
                 self.map.world_unloaded();
                 self.save_protected = false;
@@ -1937,15 +1966,18 @@ impl<'a> Client<'a> {
 
     /// Sincronização por tick, depois que o personagem do servidor foi aplicado.
     fn sync_playing(&mut self, now: Instant) {
+        let net_online = self.net.is_connected();
         if let Some(mut state) = self.bridge.local_state() {
             let holding = self.teleport_hold.is_some_and(|(target, since)| {
                 !map::teleport_settled(target, Some(state.position), since, now)
             });
             if !holding {
                 self.teleport_hold = None;
-                self.seq = self.seq.wrapping_add(1);
-                state.seq = self.seq;
-                self.net.send_state(state);
+                if net_online {
+                    self.seq = self.seq.wrapping_add(1);
+                    state.seq = self.seq;
+                    self.net.send_state(state);
+                }
             }
             self.last_local = Some(state);
             self.boot.set_position(SavedTransform {
@@ -1978,16 +2010,21 @@ impl<'a> Client<'a> {
             self.bridge.apply_entity(*id, state);
         }
         self.sync_loadout(now);
-        self.poll_and_save_spell_slots(now);
-        self.sync_local_outfit(now);
-        self.sync_story_missions(now);
-        self.sync_game_state(now);
+        if net_online {
+            self.poll_and_save_spell_slots(now);
+            self.sync_local_outfit(now);
+            self.sync_story_missions(now);
+            self.sync_game_state(now);
+        }
         self.report_local_casts(now);
         self.sync_world_time(now);
         self.sync_map_objects();
 
-        // v7/v10/v11: Host- bzw. Story-Gruppenleiter-NPC-Sync — nur scannen, wenn ein Mitspieler online ist.
-        if (self.config.host_npc_sync || self.is_story_leader()) && !self.remotes.ids().is_empty() {
+        // v7/v10/v11: Host- bzw. Story-Gruppenleiter-NPC-Sync — nur scannen & senden, wenn verbunden und ein Mitspieler online ist.
+        if net_online
+            && (self.config.host_npc_sync || self.is_story_leader())
+            && !self.remotes.ids().is_empty()
+        {
             let delta = self.bridge.poll_host_npcs();
             if !delta.despawned.is_empty() {
                 self.net.send_host_npcs_despawned(delta.despawned);
@@ -2007,7 +2044,7 @@ impl<'a> Client<'a> {
         }
 
         // v11: Hermes-Rätsel- & Welt-SceneRig-Trigger im Vanilla-Story-Koop spiegeln.
-        if self.party_story.mode.is_vanilla() && !self.remotes.ids().is_empty() {
+        if net_online && self.party_story.mode.is_vanilla() && !self.remotes.ids().is_empty() {
             for ev in self.bridge.poll_hermes_events() {
                 self.net.report_hermes_event(ev);
             }
@@ -2066,7 +2103,7 @@ impl<'a> Client<'a> {
                 }
                 // Host-gespiegelte Hintergrund-NPCs (Schüler/Dorfbewohner) ohne Monster-Plakette
                 // anzeigen; angreifbare Story-Gegner (`attackable == true`) erhalten Lebensbalken!
-                if *id >= arcantia_protocol::HOST_NPC_ID_BASE
+                if arcantia_protocol::is_host_npc_id(*id)
                     && !self.entities.get(*id).is_some_and(|e| e.info.attackable)
                 {
                     continue;

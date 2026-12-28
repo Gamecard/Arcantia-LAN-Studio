@@ -67,7 +67,7 @@ const ZONE_HZ: u64 = 5;
 const OBJECT_HZ: u64 = 4;
 /// Primeiro id das criaturas/NPCs colocados pelo mapa (`[[spawn]]` de `mapa/`). Os de `content/`
 /// começam em 1 e os de mods em [`super::mods::MOD_ENTITY_BASE`].
-pub const MAP_ENTITY_BASE: EntityId = 2_000_000_000;
+pub const MAP_ENTITY_BASE: EntityId = arcantia_protocol::MAP_ENTITY_BASE;
 
 /// Quantas entradas de cada tipo um mapa publicado tem.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -135,6 +135,7 @@ pub(super) struct PendingExport {
 #[derive(Debug, Clone)]
 struct MapSpawn {
     def: SpawnDef,
+    invulnerable: Option<bool>,
     entities: Vec<EntityId>,
 }
 
@@ -451,7 +452,11 @@ impl World {
             .map
             .spawns
             .iter()
-            .filter(|(id, s)| wanted.get(id.as_str()).is_none_or(|d| **d != s.def))
+            .filter(|(id, s)| {
+                wanted
+                    .get(id.as_str())
+                    .is_none_or(|d| **d != s.def || d.invulnerable_override() != s.invulnerable)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in stale {
@@ -478,6 +483,7 @@ impl World {
                 id.clone(),
                 MapSpawn {
                     def: def.clone(),
+                    invulnerable: def.invulnerable_override(),
                     entities: Vec::new(),
                 },
             );
@@ -1187,6 +1193,7 @@ impl World {
         state.rotation.yaw = yaw;
         state.velocity = Vec3::ZERO;
         self.map.start_grace(player_id, position, now);
+        self.story.note_server_teleport(player_id, position);
         info!(player_id, ?position, reason, "jogador teleportado");
         self.send(
             player_id,

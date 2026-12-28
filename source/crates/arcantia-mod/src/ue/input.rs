@@ -104,22 +104,27 @@ fn push(event: InputEvent) {
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let mut pid = 0u32;
-    // SAFETY: chamadas de consulta sobre um HWND entregue pelo próprio EnumWindows.
-    unsafe {
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != GetCurrentProcessId() || IsWindowVisible(hwnd) == 0 {
-            return 1;
+    std::panic::catch_unwind(|| {
+        let mut pid = 0u32;
+        // SAFETY: chamadas de consulta sobre um HWND entregue pelo próprio EnumWindows;
+        // `lparam` aponta para `found: HWND` válido na pilha de `game_window`.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() || IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let len = usize::try_from(n).unwrap_or(0).min(buf.len());
+            let class = String::from_utf16_lossy(&buf[..len]);
+            if class == UNREAL_WINDOW_CLASS && lparam != 0 {
+                *(lparam as *mut HWND) = hwnd;
+                return 0; // para a enumeração
+            }
         }
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        let class = String::from_utf16_lossy(&buf[..usize::try_from(n).unwrap_or(0)]);
-        if class == UNREAL_WINDOW_CLASS {
-            *(lparam as *mut HWND) = hwnd;
-            return 0; // para a enumeração
-        }
-    }
-    1
+        1
+    })
+    .unwrap_or(1)
 }
 
 /// Decide se a mensagem fica com o HUD (`true` = não repassar ao jogo).

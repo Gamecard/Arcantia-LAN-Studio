@@ -7,6 +7,7 @@ const STRINGS = {
     navServers: "Server",
     navHost: "LAN-Server",
     refresh: "Aktualisieren",
+    logout: "Abmelden",
     certChangedTitle: "Server-Zertifikat hat sich geändert",
     trustCert: "Neuem Zertifikat vertrauen",
     signIn: "Anmelden",
@@ -115,6 +116,7 @@ const STRINGS = {
     navServers: "Servers",
     navHost: "LAN Server",
     refresh: "Refresh",
+    logout: "Sign out",
     certChangedTitle: "Server certificate has changed",
     trustCert: "Trust new certificate",
     signIn: "Sign In",
@@ -223,6 +225,7 @@ const STRINGS = {
     navServers: "Serveurs",
     navHost: "Serveur LAN",
     refresh: "Actualiser",
+    logout: "Déconnexion",
     certChangedTitle: "Le certificat du serveur a changé",
     trustCert: "Faire confiance au nouveau certificat",
     signIn: "Connexion",
@@ -331,6 +334,7 @@ const STRINGS = {
     navServers: "Servidores",
     navHost: "Servidor LAN",
     refresh: "Actualizar",
+    logout: "Cerrar sesión",
     certChangedTitle: "El certificado del servidor ha cambiado",
     trustCert: "Confiar en el nuevo certificado",
     signIn: "Iniciar sesión",
@@ -439,6 +443,7 @@ const STRINGS = {
     navServers: "Servidores",
     navHost: "Servidor LAN",
     refresh: "Atualizar",
+    logout: "Sair",
     certChangedTitle: "O certificado do servidor mudou",
     trustCert: "Confiar no novo certificado",
     signIn: "Entrar",
@@ -547,6 +552,7 @@ const STRINGS = {
     navServers: "Server",
     navHost: "Server LAN",
     refresh: "Aggiorna",
+    logout: "Esci",
     certChangedTitle: "Il certificato del server è cambiato",
     trustCert: "Fidati del nuovo certificato",
     signIn: "Accedi",
@@ -667,7 +673,7 @@ let state = {
   gameFound: false,
   os: "Linux",
   protocolVersion: 11,
-  appVersion: "1.5.1",
+  appVersion: "1.5.2",
   updateInfo: null,
   updating: false,
   authMode: "login",
@@ -677,7 +683,10 @@ let state = {
   hostStatus: null,
   adminPlayers: [],
   launching: false,
+  modWasActive: false,
 };
+
+let resumeBackdropAnimation = () => {};
 
 const $ = (id) => document.getElementById(id);
 const SUPPORTED_ISO_TAGS = new Set([
@@ -741,11 +750,18 @@ function applyI18n() {
     const key = el.getAttribute("data-i18n");
     el.textContent = t(key);
   });
+  const logoutBtn = $("btn-logout-mini");
+  if (logoutBtn) logoutBtn.title = t("logout");
+  const refreshBtn = $("btn-refresh-hero");
+  if (refreshBtn) refreshBtn.title = t("refresh");
   const sel = $("lang-select");
   if (sel && sel.value !== state.lang) {
     sel.value = state.lang;
   }
   renderAll();
+  if (state.adminPlayers.length) {
+    renderAdminPlayers();
+  }
 }
 
 function switchView(view) {
@@ -879,14 +895,13 @@ function renderAll() {
     $("meta-rates").textContent = (probe && probe.rates) || "1x";
   }
 
-  // Play Button enabled?
-  const canPlay = !!(hasChar && probe && probe.status === "online" && probe.compatible);
+  // Play Button enabled? (während des Starts gegen Doppelklicks sperren)
+  const canPlay = !!(hasChar && probe && probe.status === "online" && probe.compatible && !state.launching);
   $("btn-play").disabled = !canPlay;
 
   // Render Servers List
   renderServerList();
   renderHostPanel();
-  if (state.adminPlayers.length) renderAdminPlayers();
 }
 
 function renderServerList() {
@@ -911,7 +926,7 @@ function renderServerList() {
       <div class="srv-right">
         <span class="pulse-dot ${dotCls}"></span>
         <span>${escapeHtml(statusText)}</span>
-        ${state.config.servers.length > 1 ? `<button class="ghost-btn small btn-del" data-del="${i}">${t("remove")}</button>` : ""}
+        ${state.config.servers.length > 1 ? `<button class="ghost-btn small btn-del" data-del="${i}">${escapeHtml(t("remove"))}</button>` : ""}
       </div>
     `;
     row.addEventListener("click", async (e) => {
@@ -1016,21 +1031,21 @@ function renderAdminPlayers() {
         <div class="admin-player-sub">${escapeHtml(p.house)} · ${escapeHtml(statusLabel)}</div>
       </div>
       <label class="admin-field">
-        <span>${t("adminLevel")}</span>
-        <input type="number" min="1" max="40" value="${p.level}" class="inp-lvl" />
+        <span>${escapeHtml(t("adminLevel"))}</span>
+        <input type="number" min="1" max="1000" value="${escapeHtml(p.level)}" class="inp-lvl" />
       </label>
       <label class="admin-field">
-        <span>${t("adminXp")}</span>
-        <input type="number" min="0" value="${p.experience}" class="inp-xp" />
+        <span>${escapeHtml(t("adminXp"))}</span>
+        <input type="number" min="0" value="${escapeHtml(p.experience)}" class="inp-xp" />
       </label>
       <label class="admin-field">
-        <span>${t("adminGold")}</span>
-        <input type="number" min="0" value="${p.gold}" class="inp-gold" />
+        <span>${escapeHtml(t("adminGold"))}</span>
+        <input type="number" min="0" value="${escapeHtml(p.gold)}" class="inp-gold" />
       </label>
       <div class="admin-actions">
         <button type="button" class="quick-chip btn-add-gold" title="+500 Gold">+500G</button>
         <button type="button" class="quick-chip btn-add-xp" title="+500 XP">+500XP</button>
-        <button type="button" class="btn-gold small btn-save-stats">${t("save")}</button>
+        <button type="button" class="btn-gold small btn-save-stats">${escapeHtml(t("save"))}</button>
         <button type="button" class="btn-del-char" title="${escapeHtml(t("adminDelChar"))}">${escapeHtml(t("adminDelChar"))}</button>
         <button type="button" class="btn-del-acc" title="${escapeHtml(t("adminDelAccTip"))}">✕</button>
       </div>
@@ -1142,7 +1157,7 @@ async function probeAll() {
 }
 
 async function pollHost() {
-  if (!state.canHost) return;
+  if (!state.canHost || document.hidden) return;
   try {
     const prevReady = state.hostStatus && state.hostStatus.ready;
     state.hostStatus = await invoke("server_status");
@@ -1158,24 +1173,62 @@ async function pollModStatus() {
   if (!state.launching) return;
   try {
     const st = await invoke("get_mod_status");
+    if (st.active) {
+      state.modWasActive = true;
+    }
+    const isFinished = st.stage === "Finished";
     const box = $("launch-progress");
     box.classList.remove("hidden");
     const row = $("steps-row");
     row.innerHTML = "";
-    const labels = t("steps");
+    const rawSteps = t("steps");
+    const labels = Array.isArray(rawSteps) ? rawSteps : STRINGS.de.steps;
     labels.forEach((lbl, i) => {
       const num = i + 1;
       const div = document.createElement("div");
-      div.className = "step-pill" + (st.step >= num ? " done" : st.step + 1 === num ? " active" : "");
-      div.textContent = lbl;
+      if (isFinished) {
+        div.className = "step-pill done";
+      } else if (st.is_error) {
+        div.className = "step-pill" + (st.step >= num ? " done" : "");
+      } else {
+        div.className = "step-pill" + (st.step >= num ? " done" : st.step + 1 === num ? " active" : "");
+      }
+      div.textContent = String(lbl);
       row.appendChild(div);
     });
-    $("launch-msg").textContent = st.message || "";
+    if (st.message || st.stage !== "waiting") {
+      $("launch-msg").textContent = st.message || "";
+    }
     if (st.is_error) {
       showToast(st.message, true);
       state.launching = false;
+      state.modWasActive = false;
+      renderAll();
+      resumeBackdropAnimation();
+    } else if (isFinished || (state.modWasActive && !st.active)) {
+      state.launching = false;
+      state.modWasActive = false;
+      renderAll();
+      resumeBackdropAnimation();
     }
   } catch (_) {}
+}
+
+function sanitizeCustomLocaleStrings(rawStrings) {
+  const clean = {};
+  if (!rawStrings || typeof rawStrings !== "object" || Array.isArray(rawStrings)) {
+    return clean;
+  }
+  for (const [key, val] of Object.entries(rawStrings)) {
+    if (key === "steps") {
+      if (Array.isArray(val) && val.length > 0 && val.every((item) => typeof item === "string")) {
+        clean.steps = val.slice(0, 5);
+      }
+    } else if (typeof val === "string") {
+      clean[key] = val;
+    }
+  }
+  return clean;
 }
 
 async function init() {
@@ -1184,12 +1237,16 @@ async function init() {
   if (data.custom_locales && typeof data.custom_locales === "object") {
     const sel = $("lang-select");
     for (const [code, entry] of Object.entries(data.custom_locales)) {
-      if (entry && typeof entry.strings === "object") {
-        STRINGS[code] = Object.assign({}, STRINGS.en, STRINGS[code] || {}, entry.strings);
-        if (sel && !sel.querySelector(`option[value="${code}"]`)) {
+      if (entry && entry.strings && typeof entry.strings === "object" && !Array.isArray(entry.strings)) {
+        const safeStrings = sanitizeCustomLocaleStrings(entry.strings);
+        STRINGS[code] = Object.assign({}, STRINGS.en, STRINGS[code] || {}, safeStrings);
+        if (sel && !Array.from(sel.options).some((opt) => opt.value === code)) {
           const opt = document.createElement("option");
           opt.value = code;
-          opt.textContent = entry.label || `${code.toUpperCase()} · ${code}`;
+          opt.textContent =
+            typeof entry.label === "string" && entry.label.trim()
+              ? entry.label.trim()
+              : `${code.toUpperCase()} · ${code}`;
           sel.appendChild(opt);
         }
       }
@@ -1203,7 +1260,7 @@ async function init() {
   state.gameFound = data.game_found;
   state.os = data.os;
   state.protocolVersion = data.protocol_version;
-  state.appVersion = data.app_version || "1.3.1";
+  state.appVersion = data.app_version || "1.5.2";
 
   syncAuthInputs();
 
@@ -1457,20 +1514,29 @@ $("btn-logout-mini").addEventListener("click", async () => {
   await invoke("logout");
   state.session = null;
   state.launching = false;
+  state.modWasActive = false;
   $("launch-progress").classList.add("hidden");
   syncAuthInputs();
   renderAll();
+  resumeBackdropAnimation();
 });
 
 $("btn-play").addEventListener("click", async () => {
+  if (state.launching) return;
+  state.launching = true;
+  state.modWasActive = false;
+  $("btn-play").disabled = true;
   try {
     const msg = await invoke("launch_game");
-    state.launching = true;
     $("launch-progress").classList.remove("hidden");
     $("launch-msg").textContent = msg;
     showToast(msg);
     pollModStatus();
   } catch (err) {
+    state.launching = false;
+    state.modWasActive = false;
+    renderAll();
+    resumeBackdropAnimation();
     showToast(String(err), true);
   }
 });
@@ -1918,7 +1984,12 @@ function initAnimatedBackdrop() {
   document.addEventListener("visibilitychange", () => {
     if (shouldAnimate()) startLoop();
     else stopLoop();
+    if (!document.hidden) pollHost();
   });
+
+  resumeBackdropAnimation = () => {
+    startLoop();
+  };
 
   startLoop();
 }

@@ -304,11 +304,10 @@ impl WorldDoorSync {
         if let Some(entry) = self.tracked.get_mut(&door_actor) {
             entry.suppress_until = Some(now + ECHO_SUPPRESS);
             match action {
-                DoorRemoteAction::Unlock => {
+                DoorRemoteAction::Unlock | DoorRemoteAction::Open => {
                     entry.locked = false;
                     entry.open = true;
                 }
-                DoorRemoteAction::Open => entry.open = true,
                 DoorRemoteAction::Close => entry.open = false,
             }
         }

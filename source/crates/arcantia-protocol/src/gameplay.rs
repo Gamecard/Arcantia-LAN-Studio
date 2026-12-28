@@ -13,9 +13,21 @@ use crate::math::Vec3;
 /// Identificador de uma entidade do servidor (criatura ou NPC), atribuído ao subir o mundo.
 pub type EntityId = u32;
 
+/// Ab dieser Entity-ID beginnen dynamische Mod-Entitäten (`1_000_000..1_000_000_000`).
+pub const MOD_ENTITY_BASE: EntityId = 1_000_000;
+
 /// Ab dieser Entity-ID werden Host-gespiegelte Welt-NPCs (LAN-Koop) getrennt von festen
-/// Server-Entitäten verwaltet.
+/// Server-Entitäten verwaltet (`1_000_000_000..2_000_000_000`).
 pub const HOST_NPC_ID_BASE: EntityId = 1_000_000_000;
+
+/// Ab dieser Entity-ID beginnen Entitäten aus Server-Karten (`server/mapa/*.toml`).
+pub const MAP_ENTITY_BASE: EntityId = 2_000_000_000;
+
+/// Prüft, ob `id` in den reservierten ID-Bereich für Host-gespiegelte Welt-NPCs fällt.
+#[inline]
+pub const fn is_host_npc_id(id: EntityId) -> bool {
+    id >= HOST_NPC_ID_BASE && id < MAP_ENTITY_BASE
+}
 
 /// Maximal gleichzeitig vom Host gespiegelte Welt-NPCs (Schutz für Netzwerk & Performance).
 pub const HOST_NPC_MAX: usize = 32;

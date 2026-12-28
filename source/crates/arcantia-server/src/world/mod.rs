@@ -45,7 +45,7 @@ use arcantia_protocol::{
     Actor, Character, CharacterLook, ChatEntry, DamageEvent, Dialogue, ENTITY_BATCH_MAX, EntityId,
     EntitySnapshot, Gender, Inventory, PROTOCOL_VERSION, PlayerId, PlayerInfo, PlayerState,
     RejectReason, SavedTransform, ServerDatagram, ServerMessage, ServerStatus, ShopOffer, Snapshot,
-    SpellInfo, SpellKind, Target, Vec3, Welcome, validate,
+    SpellInfo, SpellKind, Target, Vec3, Welcome, is_host_npc_id, validate,
 };
 use quinn::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -75,8 +75,15 @@ pub const OUTBOUND_CAPACITY: usize = 512;
 
 /// Jogadores enviados dentro do [`Welcome`]. O restante da lista segue logo depois, como
 /// `PlayerJoined`, escrito pela própria sessão: assim o `Welcome` cabe num quadro de controle
-/// (256 KiB) mesmo com 1000 jogadores, e a fila de saída (limitada) não enche na entrada.
-pub const WELCOME_ROSTER_MAX: usize = 100;
+/// (256 KiB) mesmo com trajes completos, slots de feitiço e estado de história no pior caso.
+pub const WELCOME_ROSTER_MAX: usize = 20;
+
+const OUTFIT_UPDATE_MIN_INTERVAL_SECS: f64 = 0.40;
+const SPELL_SLOTS_UPDATE_MIN_INTERVAL_SECS: f64 = 0.40;
+const STORY_DELTA_MAX_PER_SEC: u32 = 6;
+const LEVEL_CHANGE_COOLDOWN_SECS: f64 = 2.0;
+const HOST_NPC_REWARD_WINDOW_SECS: f64 = 60.0;
+const HOST_NPC_REWARD_MAX_PER_WINDOW: usize = 15;
 
 /// Recálculos por segundo de quais criaturas/NPCs cada jogador vê.
 const VISIBILITY_HZ: u16 = 4;
@@ -127,9 +134,20 @@ pub struct JoinRequest {
     pub spell_slots: Vec<arcantia_protocol::SavedSpellSlot>,
     /// Kompletter komprimierter Hogwarts-Legacy-In-Memory-Spielstand aus der DB (v9).
     pub game_state: Option<StoredGameState>,
+    /// `true`, wenn `game_state` beim Login frisch mit dem Story-Stand des Gruppenleiters gemergt
+    /// wurde und deshalb nicht durch einen älteren `departed`-Eintrag überschrieben werden darf.
+    pub game_state_merged: bool,
     pub client_version: String,
     pub connection: Connection,
     pub outbound: mpsc::Sender<ServerMessage>,
+}
+
+/// Kontext für den SQLite-Story-Merge beim Login eines Mitspielers im `VanillaStory`-Modus.
+#[derive(Debug, Clone)]
+pub struct StoryMergeContext {
+    pub leader_account_id: AccountId,
+    pub leader_live_state: Option<StoredGameState>,
+    pub member_departed_state: Option<StoredGameState>,
 }
 
 #[derive(Debug)]
@@ -276,6 +294,7 @@ pub enum WorldCmd {
     },
     HostNpcStates {
         player_id: PlayerId,
+        tick: u64,
         states: Vec<arcantia_protocol::EntityState>,
     },
     // --- v8: Live-Synchronisation getragener Kleidung / Outfits / Transmog ---
@@ -315,7 +334,8 @@ pub enum WorldCmd {
         delta: arcantia_protocol::StoryDelta,
     },
     StoryMergeLeader {
-        reply: oneshot::Sender<Option<(AccountId, Option<StoredGameState>)>>,
+        requester_account_id: AccountId,
+        reply: oneshot::Sender<Option<StoryMergeContext>>,
     },
     // --- v11: Vanilla-Story-Koop Stufe 2 & 3 (Story-Gegner, Hermes, SceneRig & Dungeon-Sync) ---
     UpdateHostNpcVitals {
@@ -475,12 +495,18 @@ impl WorldHandle {
     }
 
     /// Liefert im `VanillaStory`-Modus den Gruppenleiter-Account (und seinen aktuellsten
-    /// In-Memory-Spielstand, falls online/im Cache) für den SQLite-Story-Merge beim Login.
+    /// In-Memory-Spielstand, falls online/im Cache) sowie einen eventuellen `departed`-Stand des
+    /// sich einloggenden Accounts für den SQLite-Story-Merge beim Login.
     pub async fn story_merge_leader(
         &self,
-    ) -> Result<Option<(AccountId, Option<StoredGameState>)>, WorldClosed> {
+        requester_account_id: AccountId,
+    ) -> Result<Option<StoryMergeContext>, WorldClosed> {
         let (reply, rx) = oneshot::channel();
-        self.send(WorldCmd::StoryMergeLeader { reply }).await?;
+        self.send(WorldCmd::StoryMergeLeader {
+            requester_account_id,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| WorldClosed)
     }
 
@@ -533,6 +559,8 @@ struct Player {
     inventory: Inventory,
     /// Entidades que este jogador conhece (recebeu `EntitiesSpawned`).
     known: BTreeSet<EntityId>,
+    /// Host-gespiegelte NPCs/Story-Gegner, die dieser Spieler aktuell sieht (`EntitiesSpawned`).
+    known_host_npcs: BTreeSet<EntityId>,
     /// Ganhou ou gastou algo nesta sessão: XP e inventário vão junto nos saves (cobre uma gravação
     /// na hora que tenha falhado).
     touched: bool,
@@ -542,6 +570,16 @@ struct Player {
     spell_slots: Vec<arcantia_protocol::SavedSpellSlot>,
     /// Zuletzt bekannter komprimierter Spielstand-Snapshot (v9).
     game_state: Option<StoredGameState>,
+    /// `true`, wenn ein Outfit-Update gedrosselt wurde und noch nicht in MySQL persistiert ist.
+    outfit_dirty: bool,
+    /// `true`, wenn ein Zauber-Slot-Update gedrosselt wurde und noch nicht in MySQL persistiert ist.
+    slots_dirty: bool,
+    /// `true`, wenn ein Spielstand-Snapshot im RAM neuer ist als der zuletzt persistierte Stand.
+    game_state_dirty: bool,
+    last_outfit_at: f64,
+    last_slots_at: f64,
+    story_delta_window: (f64, u32),
+    last_level_change_at: f64,
 }
 
 /// Estado de quem saiu há pouco. Quem volta continua daqui, e não do banco: a gravação pode ainda
@@ -651,11 +689,14 @@ pub struct World {
     map: map::MapWorld,
     /// v7/v11: Host-gespiegelte Welt-NPCs & Story-Gegner (besessen vom Host/Gruppenleiter).
     host_npc_owner: Option<PlayerId>,
+    host_npc_last_tick: Option<u64>,
     host_npcs: HashMap<EntityId, arcantia_protocol::EntityInfo>,
     /// Zuletzt von einem Mitspieler auf einem Host-Gegner verursachter Treffer `(attacker, spell_id, now)`.
     host_npc_last_hit: HashMap<EntityId, (PlayerId, String, f64)>,
     /// Bereits mit Koop-XP/Gold belohnte besiegte Story-Gegner (`EntityId`).
     host_npc_rewarded: HashSet<EntityId>,
+    /// Zeitstempel (`now_secs`) der zuletzt vergebenen Story-Gegner-Belohnungen (max. 15 / 60 s).
+    host_npc_reward_timestamps: VecDeque<f64>,
     /// Freundschaftliche 1v1-Zauberduelle (`/duell`).
     duels: coop::Duels,
     /// v10: Vanilla-Story-Koop-Zustand (Gruppenleiter & synchronisierter Missionsstand).
@@ -733,6 +774,9 @@ impl World {
             .map(|s| f64::from(s.cooldown_secs))
             .fold(f64::from(config.gameplay.respawn_secs), f64::max)
             .max(DEPARTED_MIN_SECS);
+        if let Some(mods) = &io.mods {
+            mods.set_paused(config.gameplay.story_mode.is_vanilla());
+        }
         Self {
             policy,
             spells,
@@ -767,9 +811,11 @@ impl World {
             metrics: MetricsAcc::default(),
             map: map::MapWorld::default(),
             host_npc_owner: None,
+            host_npc_last_tick: None,
             host_npcs: HashMap::new(),
             host_npc_last_hit: HashMap::new(),
             host_npc_rewarded: HashSet::new(),
+            host_npc_reward_timestamps: VecDeque::new(),
             duels: coop::Duels::default(),
             story: story::StoryTracker::new(config.gameplay.story_mode),
             config,
@@ -779,6 +825,31 @@ impl World {
     /// Segundos desde que o mundo subiu.
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+
+    fn sync_mods_paused(&self) {
+        if let Some(mods) = &self.mods {
+            mods.set_paused(self.story.mode.is_vanilla());
+        }
+    }
+
+    /// Liefert die für den aktuellen Koop-Modus gültigen Spiel-Freischaltungen (`Welcome::game_unlocks`).
+    /// Im `VanillaStory`-Modus wird nur die minimale Intro-Grundausstattung vergeben, damit alle
+    /// Missionen, Schnellreisen, Besen & Zauber regulär über die Hauptstory freigeschaltet werden.
+    pub(crate) fn effective_game_unlocks(&self) -> Vec<String> {
+        if self.story.mode.is_vanilla() {
+            vec![
+                "Spell_AimMode".into(),
+                "Spell_Lumos".into(),
+                "Spell_Revelio".into(),
+            ]
+        } else {
+            self.config.gameplay.game_unlocks.clone()
+        }
+    }
+
+    fn host_npc_broadcast_radius(&self) -> f32 {
+        (self.config.gameplay.view_distance * 1.5).max(20_000.0)
     }
 
     fn entity_index(&self, id: EntityId) -> Option<usize> {
@@ -883,8 +954,12 @@ impl World {
             WorldCmd::HostNpcsDespawned { player_id, ids } => {
                 self.host_npcs_despawned(player_id, ids);
             }
-            WorldCmd::HostNpcStates { player_id, states } => {
-                self.host_npc_states(player_id, states);
+            WorldCmd::HostNpcStates {
+                player_id,
+                tick,
+                states,
+            } => {
+                self.host_npc_states(player_id, tick, states);
             }
             WorldCmd::UpdateOutfit { player_id, outfit } => {
                 self.update_outfit(player_id, outfit);
@@ -925,18 +1000,32 @@ impl World {
                 reason,
                 reply,
             } => {
-                self.departed.remove(&account_id);
-                let mut kicked = false;
-                for p in self.players.values() {
-                    if p.account_id == account_id {
+                let pids: Vec<PlayerId> = self
+                    .players
+                    .iter()
+                    .filter(|(_, p)| p.account_id == account_id)
+                    .map(|(&pid, _)| pid)
+                    .collect();
+                let kicked = !pids.is_empty();
+                for pid in pids {
+                    if let Some(p) = self.players.get(&pid) {
                         p.kick(&reason);
-                        kicked = true;
                     }
+                    self.leave(pid);
+                }
+                self.departed.remove(&account_id);
+                if self.story.leader_account_id == Some(account_id) {
+                    self.story.leader_account_id = None;
+                    self.persist_party_story();
                 }
                 let _ = reply.send(kicked);
             }
             WorldCmd::LoadPartyStory(stored) => {
                 self.story.load_stored(stored);
+                self.sync_mods_paused();
+                if self.story.mode.is_vanilla() {
+                    self.despawn_sandbox_entities_for_all();
+                }
                 info!(
                     mode = ?self.story.mode,
                     leader_account = ?self.story.leader_account_id,
@@ -948,24 +1037,48 @@ impl World {
             WorldCmd::ReportStoryDelta { player_id, delta } => {
                 self.report_story_delta(player_id, delta);
             }
-            WorldCmd::StoryMergeLeader { reply } => {
-                let target = if self.story.mode.is_vanilla() {
-                    let leader_acc = self
-                        .story
-                        .leader_id
-                        .and_then(|pid| self.players.get(&pid).map(|p| p.account_id))
-                        .or(self.story.leader_account_id);
-                    leader_acc.map(|acc| {
-                        let live_gs = self
-                            .players
-                            .values()
-                            .find(|p| p.account_id == acc)
-                            .and_then(|p| p.game_state.clone())
-                            .or_else(|| self.departed.get(&acc).and_then(|d| d.game_state.clone()));
-                        (acc, live_gs)
-                    })
-                } else {
+            WorldCmd::StoryMergeLeader {
+                requester_account_id,
+                reply,
+            } => {
+                let target = if !self.story.mode.is_vanilla()
+                    || self.story.leader_account_id == Some(requester_account_id)
+                {
                     None
+                } else {
+                    let leader_acc = self.story.leader_account_id.or_else(|| {
+                        self.story
+                            .leader_id
+                            .and_then(|pid| self.players.get(&pid).map(|p| p.account_id))
+                    });
+                    match leader_acc {
+                        Some(acc) if acc != requester_account_id => {
+                            let leader_live_state = self
+                                .players
+                                .values()
+                                .find(|p| p.account_id == acc)
+                                .and_then(|p| p.game_state.clone())
+                                .or_else(|| {
+                                    self.departed.get(&acc).and_then(|d| d.game_state.clone())
+                                });
+                            let member_departed_state = self
+                                .players
+                                .values()
+                                .find(|p| p.account_id == requester_account_id)
+                                .and_then(|p| p.game_state.clone())
+                                .or_else(|| {
+                                    self.departed
+                                        .get(&requester_account_id)
+                                        .and_then(|d| d.game_state.clone())
+                                });
+                            Some(StoryMergeContext {
+                                leader_account_id: acc,
+                                leader_live_state,
+                                member_departed_state,
+                            })
+                        }
+                        _ => None,
+                    }
                 };
                 let _ = reply.send(target);
             }
@@ -1017,7 +1130,9 @@ impl World {
         };
         let max_hp = combat::max_health(&self.config.gameplay, lvl);
         let (inv_clone, vitals) = {
-            let p = self.players.get_mut(&pid).unwrap();
+            let Some(p) = self.players.get_mut(&pid) else {
+                return false;
+            };
             p.progress.level = lvl;
             p.progress.experience = experience;
             p.inventory.gold = gold;
@@ -1051,17 +1166,95 @@ impl World {
         true
     }
 
+    fn despawn_sandbox_entities_for_all(&mut self) {
+        for (&pid, p) in &mut self.players {
+            let gone: Vec<EntityId> = p
+                .known
+                .iter()
+                .copied()
+                .filter(|&id| !is_host_npc_id(id))
+                .collect();
+            if gone.is_empty() {
+                continue;
+            }
+            for id in &gone {
+                p.known.remove(id);
+            }
+            for chunk in gone.chunks(ENTITY_BATCH_MAX) {
+                self.outbox
+                    .push((pid, ServerMessage::EntitiesDespawned(chunk.to_vec())));
+            }
+        }
+    }
+
+    fn sync_host_npcs_for_player(&mut self, pid: PlayerId) {
+        if self.host_npc_owner == Some(pid) || self.host_npcs.is_empty() {
+            return;
+        }
+        let r_in = self.host_npc_broadcast_radius();
+        let r_out = r_in * 1.1;
+        let Some(p) = self.players.get_mut(&pid) else {
+            return;
+        };
+        let Some(pos) = p.position().or(p.spawn.map(|s| s.position)) else {
+            return;
+        };
+        let mut to_spawn = Vec::new();
+        let mut to_despawn = Vec::new();
+        for (&id, info) in &self.host_npcs {
+            let dist = info.position.distance(pos);
+            if p.known_host_npcs.contains(&id) {
+                if dist > r_out {
+                    to_despawn.push(id);
+                }
+            } else if dist <= r_in {
+                to_spawn.push(info.clone());
+            }
+        }
+        for id in &to_despawn {
+            p.known_host_npcs.remove(id);
+        }
+        for info in &to_spawn {
+            p.known_host_npcs.insert(info.entity);
+        }
+        for chunk in to_despawn.chunks(ENTITY_BATCH_MAX) {
+            self.outbox
+                .push((pid, ServerMessage::EntitiesDespawned(chunk.to_vec())));
+        }
+        for chunk in to_spawn.chunks(ENTITY_BATCH_MAX) {
+            self.outbox
+                .push((pid, ServerMessage::EntitiesSpawned(chunk.to_vec())));
+        }
+    }
+
+    fn sync_host_npcs_for_all(&mut self) {
+        if self.host_npcs.is_empty() {
+            return;
+        }
+        let pids: Vec<PlayerId> = self.players.keys().copied().collect();
+        for pid in pids {
+            self.sync_host_npcs_for_player(pid);
+        }
+    }
+
     fn clear_host_npcs(&mut self, except_broadcast: Option<PlayerId>) {
         self.host_npc_owner = None;
+        self.host_npc_last_tick = None;
         self.host_npc_last_hit.clear();
         self.host_npc_rewarded.clear();
-        let gone: Vec<EntityId> = self.host_npcs.drain().map(|(id, _)| id).collect();
-        if !gone.is_empty() {
-            for chunk in gone.chunks(ENTITY_BATCH_MAX) {
-                self.broadcast(
-                    ServerMessage::EntitiesDespawned(chunk.to_vec()),
-                    except_broadcast,
-                );
+        let all_gone: Vec<EntityId> = self.host_npcs.drain().map(|(id, _)| id).collect();
+        if all_gone.is_empty() {
+            return;
+        }
+        for (&pid, p) in &mut self.players {
+            let player_gone: Vec<EntityId> = p.known_host_npcs.iter().copied().collect();
+            p.known_host_npcs.clear();
+            if Some(pid) == except_broadcast || player_gone.is_empty() {
+                continue;
+            }
+            for chunk in player_gone.chunks(ENTITY_BATCH_MAX) {
+                self.outbox
+                    .push((pid, ServerMessage::EntitiesDespawned(chunk.to_vec())));
             }
         }
     }
@@ -1086,16 +1279,13 @@ impl World {
         {
             return;
         }
-        self.host_npc_owner = Some(player_id);
+        if self.host_npc_owner != Some(player_id) {
+            self.host_npc_owner = Some(player_id);
+            self.host_npc_last_tick = None;
+        }
         let mut accepted = Vec::new();
         for mut info in npcs {
-            if info.entity < arcantia_protocol::HOST_NPC_ID_BASE
-                || info.entity >= map::MAP_ENTITY_BASE
-                || !info.position.is_finite()
-                || !info.yaw.is_finite()
-                || info.archetype.is_empty()
-                || info.archetype.len() > 128
-            {
+            if validate::host_npc_info(&info).is_err() {
                 continue;
             }
             if !self.host_npcs.contains_key(&info.entity)
@@ -1104,25 +1294,13 @@ impl World {
                 continue;
             }
             info.interactive = false;
-            info.scale = if info.scale.is_finite() {
-                info.scale.clamp(0.25, 4.0)
-            } else {
-                1.0
-            };
+            info.scale = info.scale.clamp(0.25, 4.0);
             if info.attackable {
                 info.kind = arcantia_protocol::EntityKind::Creature;
                 info.disposition = arcantia_protocol::Disposition::Hostile;
                 info.level = info.level.clamp(1, 50);
-                let max_hp = if info.vitals.max_health.is_finite() && info.vitals.max_health > 0.0 {
-                    info.vitals.max_health.clamp(1.0, 5_000_000.0)
-                } else {
-                    150.0
-                };
-                let cur_hp = if info.vitals.health.is_finite() {
-                    info.vitals.health.clamp(0.0, max_hp)
-                } else {
-                    max_hp
-                };
+                let max_hp = info.vitals.max_health.clamp(1.0, 5_000_000.0);
+                let cur_hp = info.vitals.health.clamp(0.0, max_hp);
                 info.vitals = arcantia_protocol::Vitals {
                     health: cur_hp,
                     max_health: max_hp,
@@ -1150,11 +1328,26 @@ impl World {
             accepted.push(info);
         }
         if !accepted.is_empty() {
-            for chunk in accepted.chunks(ENTITY_BATCH_MAX) {
-                self.broadcast(
-                    ServerMessage::EntitiesSpawned(chunk.to_vec()),
-                    Some(player_id),
-                );
+            let radius = self.host_npc_broadcast_radius();
+            for (&pid, p) in &mut self.players {
+                if pid == player_id {
+                    continue;
+                }
+                let Some(p_pos) = p.position().or(p.spawn.map(|s| s.position)) else {
+                    continue;
+                };
+                let nearby: Vec<arcantia_protocol::EntityInfo> = accepted
+                    .iter()
+                    .filter(|info| info.position.distance(p_pos) <= radius)
+                    .cloned()
+                    .collect();
+                for info in &nearby {
+                    p.known_host_npcs.insert(info.entity);
+                }
+                for chunk in nearby.chunks(ENTITY_BATCH_MAX) {
+                    self.outbox
+                        .push((pid, ServerMessage::EntitiesSpawned(chunk.to_vec())));
+                }
             }
         }
     }
@@ -1165,20 +1358,43 @@ impl World {
         }
         let mut removed = Vec::new();
         for id in ids {
-            if self.host_npcs.remove(&id).is_some() {
+            if is_host_npc_id(id) && self.host_npcs.remove(&id).is_some() {
                 self.host_npc_last_hit.remove(&id);
                 self.host_npc_rewarded.remove(&id);
                 removed.push(id);
             }
         }
         if !removed.is_empty() {
-            for chunk in removed.chunks(ENTITY_BATCH_MAX) {
-                self.broadcast(
-                    ServerMessage::EntitiesDespawned(chunk.to_vec()),
-                    Some(player_id),
-                );
+            for (&pid, p) in &mut self.players {
+                if pid == player_id {
+                    continue;
+                }
+                let player_removed: Vec<EntityId> = removed
+                    .iter()
+                    .copied()
+                    .filter(|id| p.known_host_npcs.remove(id))
+                    .collect();
+                for chunk in player_removed.chunks(ENTITY_BATCH_MAX) {
+                    self.outbox
+                        .push((pid, ServerMessage::EntitiesDespawned(chunk.to_vec())));
+                }
             }
         }
+    }
+
+    fn host_npc_watchers(&self, owner: PlayerId, entity: EntityId, pos: Vec3) -> Vec<PlayerId> {
+        let radius = self.host_npc_broadcast_radius();
+        self.players
+            .iter()
+            .filter_map(|(&pid, p)| {
+                (pid != owner
+                    && (p.known_host_npcs.contains(&entity)
+                        || p.position()
+                            .or(p.spawn.map(|s| s.position))
+                            .is_some_and(|p_pos| p_pos.distance(pos) <= radius)))
+                .then_some(pid)
+            })
+            .collect()
     }
 
     fn host_npc_vitals_updated(
@@ -1218,6 +1434,7 @@ impl World {
             let enemy_level = info.level.max(1);
             let is_attackable = info.attackable;
 
+            let watchers = self.host_npc_watchers(player_id, upd.entity, death_pos);
             let recent_hit = self
                 .host_npc_last_hit
                 .get(&upd.entity)
@@ -1226,32 +1443,32 @@ impl World {
 
             if prev_hp - cur_hp > 0.5 {
                 if let Some((attacker, spell_id)) = &recent_hit {
-                    self.broadcast(
-                        ServerMessage::Damaged(DamageEvent {
+                    self.send_to_all(
+                        &watchers,
+                        &ServerMessage::Damaged(DamageEvent {
                             source: Some(Actor::Player(*attacker)),
                             target: Actor::Entity(upd.entity),
                             spell: Some(spell_id.clone()),
                             amount: (prev_hp - cur_hp).max(1.0),
                             vitals: clean_vitals,
                         }),
-                        Some(player_id),
                     );
                 } else {
-                    self.broadcast(
-                        ServerMessage::VitalsChanged {
+                    self.send_to_all(
+                        &watchers,
+                        &ServerMessage::VitalsChanged {
                             actor: Actor::Entity(upd.entity),
                             vitals: clean_vitals,
                         },
-                        Some(player_id),
                     );
                 }
             } else if (cur_hp - prev_hp).abs() > 0.5 {
-                self.broadcast(
-                    ServerMessage::VitalsChanged {
+                self.send_to_all(
+                    &watchers,
+                    &ServerMessage::VitalsChanged {
                         actor: Actor::Entity(upd.entity),
                         vitals: clean_vitals,
                     },
-                    Some(player_id),
                 );
             }
 
@@ -1262,21 +1479,24 @@ impl World {
                     .filter(|(_, _, ts)| now - *ts <= 10.0)
                     .map(|(att, _, _)| *att)
                     .unwrap_or(player_id);
-                self.broadcast(
-                    ServerMessage::Died {
+                self.send_to_all(
+                    &watchers,
+                    &ServerMessage::Died {
                         actor: Actor::Entity(upd.entity),
                         killer: Some(Actor::Player(killer_pid)),
                     },
-                    Some(player_id),
                 );
-                if is_attackable && self.host_npc_rewarded.insert(upd.entity) {
+                if self.story.mode.is_vanilla()
+                    && is_attackable
+                    && self.host_npc_rewarded.insert(upd.entity)
+                {
                     rewards.push((killer_pid, death_pos, enemy_name, enemy_level));
                 }
             }
         }
 
         for (killer_pid, death_pos, enemy_name, enemy_level) in rewards {
-            self.reward_coop_story_enemy(killer_pid, death_pos, &enemy_name, enemy_level);
+            self.reward_coop_story_enemy(killer_pid, death_pos, &enemy_name, enemy_level, now);
         }
     }
 
@@ -1329,12 +1549,32 @@ impl World {
         if !self.story.mode.is_vanilla() || self.story.leader_id != Some(player_id) {
             return;
         }
+        if position.distance(Vec3::ZERO) < 500.0 {
+            debug!(
+                player_id,
+                ?position,
+                "ReportLevelChange nahe Ursprung/Mocap verworfen"
+            );
+            return;
+        }
         let same_level = self.story.current_level.eq_ignore_ascii_case(&level_name);
-        self.story.current_level = level_name.clone();
-        self.story.reset_leader_motion();
         if same_level {
             return;
         }
+        let now = self.now();
+        if let Some(p) = self.players.get_mut(&player_id) {
+            if now - p.last_level_change_at < LEVEL_CHANGE_COOLDOWN_SECS {
+                debug!(
+                    player_id,
+                    level = %level_name,
+                    "ReportLevelChange gedrosselt (Cooldown 2,0 s)"
+                );
+                return;
+            }
+            p.last_level_change_at = now;
+        }
+        self.story.current_level = level_name.clone();
+        self.story.reset_leader_motion();
         info!(
             leader = player_id,
             level = %level_name,
@@ -1344,10 +1584,21 @@ impl World {
         let reason = format!(
             "[Story-Koop] Folge Gruppenleiter nach {level_name} … :: en: [Story Co-op] Following party leader to {level_name} …"
         );
-        let pids: Vec<PlayerId> = self.players.keys().copied().collect();
-        for (idx, pid) in pids.into_iter().filter(|&p| p != player_id).enumerate() {
+        let members: Vec<(PlayerId, bool, bool)> = self
+            .players
+            .iter()
+            .filter(|(pid, _)| **pid != player_id)
+            .map(|(&pid, p)| (pid, p.life.is_dead(), p.in_cinematic()))
+            .collect();
+        for (idx, (pid, dead, in_cinematic)) in members.into_iter().enumerate() {
+            if dead {
+                continue;
+            }
             let dest = story::offset_around_leader(position, yaw, idx);
-            let now = self.now();
+            if in_cinematic {
+                self.story.defer_member_tether(pid, dest, yaw);
+                continue;
+            }
             self.map.start_grace(pid, dest, now);
             self.send(
                 pid,
@@ -1395,7 +1646,7 @@ impl World {
             }
             let dest = story::offset_around_leader(leader_pos, leader_yaw, slot);
             slot += 1;
-            if in_cinematic && !force_all {
+            if in_cinematic {
                 self.story.defer_member_tether(pid, dest, leader_yaw);
                 continue;
             }
@@ -1406,14 +1657,20 @@ impl World {
     fn host_npc_states(
         &mut self,
         player_id: PlayerId,
+        tick: u64,
         states: Vec<arcantia_protocol::EntityState>,
     ) {
         if self.host_npc_owner != Some(player_id) {
             return;
         }
+        if self.host_npc_last_tick.is_some_and(|prev| tick <= prev) {
+            return;
+        }
+        self.host_npc_last_tick = Some(tick);
+
         let mut valid = Vec::with_capacity(states.len());
         for st in states {
-            if !st.position.is_finite() || !st.yaw.is_finite() {
+            if !validate::host_npc_state(&st) {
                 continue;
             }
             if let Some(info) = self.host_npcs.get_mut(&st.entity) {
@@ -1425,14 +1682,26 @@ impl World {
         if valid.is_empty() {
             return;
         }
-        let dg = ServerDatagram::Entities(EntitySnapshot {
-            tick: self.tick,
-            entities: valid,
-        });
+        let radius = self.host_npc_broadcast_radius();
         for (&pid, p) in &self.players {
             if pid == player_id {
                 continue;
             }
+            let Some(p_pos) = p.position().or(p.spawn.map(|s| s.position)) else {
+                continue;
+            };
+            let nearby: Vec<arcantia_protocol::EntityState> = valid
+                .iter()
+                .copied()
+                .filter(|st| st.position.distance(p_pos) <= radius)
+                .collect();
+            if nearby.is_empty() {
+                continue;
+            }
+            let dg = ServerDatagram::Entities(EntitySnapshot {
+                tick: self.tick,
+                entities: nearby,
+            });
             match arcantia_net::client::send_datagram(&p.connection, &dg) {
                 Ok(()) => self.metrics.datagrams += 1,
                 Err(e) => debug!(player_id = pid, error = %e, "host-npc datagram failed"),
@@ -1525,10 +1794,10 @@ impl World {
             if let Some(outfit) = &d.outfit {
                 req.outfit = Some(outfit.clone());
             }
-            if !d.spell_slots.is_empty() {
-                req.spell_slots = d.spell_slots.clone();
-            }
-            if let Some(state) = &d.game_state {
+            req.spell_slots = d.spell_slots.clone();
+            if !req.game_state_merged
+                && let Some(state) = &d.game_state
+            {
                 req.game_state = Some(state.clone());
             }
             req.character.spawn = d.transform.or(req.character.spawn);
@@ -1605,7 +1874,7 @@ impl World {
             spells: self.spells.clone(),
             world_time: self.clock.at(self.now()),
             items: self.items.clone(),
-            game_unlocks: self.config.gameplay.game_unlocks.clone(),
+            game_unlocks: self.effective_game_unlocks(),
             spell_slots: saved_spell_slots.clone(),
             has_game_state,
             party_story: party_story.clone(),
@@ -1630,10 +1899,18 @@ impl World {
                 cooldowns,
                 inventory: req.inventory,
                 known: BTreeSet::new(),
+                known_host_npcs: BTreeSet::new(),
                 touched,
                 spawn,
                 spell_slots: saved_spell_slots,
                 game_state: saved_game_state.clone(),
+                outfit_dirty: false,
+                slots_dirty: false,
+                game_state_dirty: false,
+                last_outfit_at: -10.0,
+                last_slots_at: -10.0,
+                story_delta_window: (-10.0, 0),
+                last_level_change_at: -10.0,
             },
         );
         self.map_join(player_id, req.account_id, req.waypoints);
@@ -1664,10 +1941,7 @@ impl World {
         }
         if self.host_npc_owner.is_some_and(|owner| owner != player_id) && !self.host_npcs.is_empty()
         {
-            let all: Vec<_> = self.host_npcs.values().cloned().collect();
-            for chunk in all.chunks(ENTITY_BATCH_MAX) {
-                self.send(player_id, ServerMessage::EntitiesSpawned(chunk.to_vec()));
-            }
+            self.sync_host_npcs_for_player(player_id);
         }
         if defeated {
             // Voltou ainda derrotado: o cliente mostra a derrota e pede para reaparecer.
@@ -1764,12 +2038,20 @@ impl World {
     /// Aktualisiert die aktuell getragene Kleidung (inkl. Transmog & Kapuze) eines Spielers,
     /// speichert sie dauerhaft in der Datenbank und verteilt Änderungen an alle anderen Spieler.
     fn update_outfit(&mut self, player_id: PlayerId, outfit: arcantia_protocol::CharacterOutfit) {
+        let now = self.now();
         let Some(player) = self.players.get_mut(&player_id) else {
             return;
         };
         if player.info.outfit.as_ref() == Some(&outfit) {
             return;
         }
+        player.info.outfit = Some(outfit.clone());
+        if now - player.last_outfit_at < OUTFIT_UPDATE_MIN_INTERVAL_SECS {
+            player.outfit_dirty = true;
+            return;
+        }
+        player.last_outfit_at = now;
+        player.outfit_dirty = false;
         let account_id = player.account_id;
         let active = outfit.pieces.iter().filter(|p| !p.piece.is_empty()).count();
         info!(
@@ -1779,7 +2061,6 @@ impl World {
             active,
             "Spieler-Outfit aktualisiert und gespeichert"
         );
-        player.info.outfit = Some(outfit.clone());
         self.persist(PersistCmd::SaveOutfit {
             account_id,
             outfit: outfit.clone(),
@@ -1796,6 +2077,7 @@ impl World {
         player_id: PlayerId,
         mut slots: Vec<arcantia_protocol::SavedSpellSlot>,
     ) {
+        let now = self.now();
         let Some(player) = self.players.get_mut(&player_id) else {
             return;
         };
@@ -1803,6 +2085,13 @@ impl World {
         if player.spell_slots == slots {
             return;
         }
+        player.spell_slots = slots.clone();
+        if now - player.last_slots_at < SPELL_SLOTS_UPDATE_MIN_INTERVAL_SECS {
+            player.slots_dirty = true;
+            return;
+        }
+        player.last_slots_at = now;
+        player.slots_dirty = false;
         let account_id = player.account_id;
         info!(
             player_id,
@@ -1810,7 +2099,6 @@ impl World {
             count = slots.len(),
             "Spieler-Zauber-Slots in Server-DB gespeichert"
         );
-        player.spell_slots = slots.clone();
         self.persist(PersistCmd::SaveSpellSlots { account_id, slots });
     }
 
@@ -1834,6 +2122,7 @@ impl World {
             "Spieler-Vollspielstand in Server-DB gespeichert"
         );
         player.game_state = Some(state.clone());
+        player.game_state_dirty = false;
         self.persist(PersistCmd::SaveGameState { account_id, state });
     }
 
@@ -1903,19 +2192,23 @@ impl World {
         if player.touched {
             self.persist_gains(player.account_id, player.progress, &player.inventory);
         }
-        if let Some(outfit) = &player.info.outfit {
+        if player.outfit_dirty
+            && let Some(outfit) = &player.info.outfit
+        {
             self.persist(PersistCmd::SaveOutfit {
                 account_id: player.account_id,
                 outfit: outfit.clone(),
             });
         }
-        if !player.spell_slots.is_empty() {
+        if player.slots_dirty {
             self.persist(PersistCmd::SaveSpellSlots {
                 account_id: player.account_id,
                 slots: player.spell_slots.clone(),
             });
         }
-        if let Some(state) = &player.game_state {
+        if player.game_state_dirty
+            && let Some(state) = &player.game_state
+        {
             self.persist(PersistCmd::SaveGameState {
                 account_id: player.account_id,
                 state: state.clone(),
@@ -1940,7 +2233,7 @@ impl World {
         });
     }
 
-    fn save_all(&self, reason: SaveReason) {
+    fn save_all(&mut self, reason: SaveReason) {
         // Posições primeiro: XP e itens já foram gravados na hora em que mudaram, e o desligamento
         // tem prazo.
         for player in self.players.values() {
@@ -1948,6 +2241,36 @@ impl World {
         }
         for p in self.players.values().filter(|p| p.touched) {
             self.persist_gains(p.account_id, p.progress, &p.inventory);
+        }
+        let mut dirty_outfits = Vec::new();
+        let mut dirty_slots = Vec::new();
+        let mut dirty_states = Vec::new();
+        for p in self.players.values_mut() {
+            if p.outfit_dirty {
+                p.outfit_dirty = false;
+                if let Some(outfit) = &p.info.outfit {
+                    dirty_outfits.push((p.account_id, outfit.clone()));
+                }
+            }
+            if p.slots_dirty {
+                p.slots_dirty = false;
+                dirty_slots.push((p.account_id, p.spell_slots.clone()));
+            }
+            if p.game_state_dirty {
+                p.game_state_dirty = false;
+                if let Some(state) = &p.game_state {
+                    dirty_states.push((p.account_id, state.clone()));
+                }
+            }
+        }
+        for (account_id, outfit) in dirty_outfits {
+            self.persist(PersistCmd::SaveOutfit { account_id, outfit });
+        }
+        for (account_id, slots) in dirty_slots {
+            self.persist(PersistCmd::SaveSpellSlots { account_id, slots });
+        }
+        for (account_id, state) in dirty_states {
+            self.persist(PersistCmd::SaveGameState { account_id, state });
         }
         if reason == SaveReason::Shutdown {
             for (&account_id, d) in self.departed.iter().filter(|(_, d)| d.touched) {
@@ -1982,6 +2305,7 @@ impl World {
             debug!(player_id, "estado de antes do teleporte descartado");
             return;
         }
+        let had_state = player.state.is_some();
         let in_cinematic =
             state.flags & arcantia_protocol::state_flags::IN_CINEMATIC != 0;
         let pos = state.position;
@@ -1992,6 +2316,9 @@ impl World {
             if let Some(player) = self.players.get(&player_id) {
                 self.persist_player(player, SaveReason::Login);
             }
+        }
+        if !had_state {
+            self.sync_host_npcs_for_player(player_id);
         }
         match self
             .story
@@ -2087,6 +2414,17 @@ impl World {
         if !self.story.mode.is_vanilla() || self.story.leader_id != Some(player_id) {
             return;
         }
+        let now = self.now();
+        if let Some(p) = self.players.get_mut(&player_id) {
+            if now - p.story_delta_window.0 >= 1.0 {
+                p.story_delta_window = (now, 0);
+            }
+            if p.story_delta_window.1 >= STORY_DELTA_MAX_PER_SEC {
+                debug!(player_id, "ReportStoryDelta gedrosselt (max. 6/s)");
+                return;
+            }
+            p.story_delta_window.1 += 1;
+        }
         let Some(clean) = self.story.apply_leader_delta(delta) else {
             return;
         };
@@ -2097,6 +2435,17 @@ impl World {
             let party = self.current_party_story();
             self.broadcast(ServerMessage::PartyStoryUpdated(party), None);
         }
+    }
+
+    fn can_manage_story(&self, player_id: PlayerId) -> bool {
+        let Some(player) = self.players.get(&player_id) else {
+            return false;
+        };
+        player.role == Role::Admin
+            || self.config.mods.is_admin(&player.info.nickname)
+            || self.story.leader_id.is_none()
+            || self.story.leader_id == Some(player_id)
+            || self.story.leader_account_id == Some(player.account_id)
     }
 
     fn exec_story_command(&mut self, player_id: PlayerId, cmd: story::StoryCommand) {
@@ -2154,12 +2503,27 @@ impl World {
                 );
             }
             StoryCommand::EnableVanilla => {
+                if !self.can_manage_story(player_id) {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Story-Koop] Nur der Gruppenleiter oder ein Server-Admin darf den Story-Modus ändern. :: en: [Story Co-op] Only the party leader or a server admin can change the story mode.".into(),
+                        },
+                    );
+                    return;
+                }
                 self.story.mode = StoryMode::VanillaStory;
+                self.sync_mods_paused();
                 if self.story.leader_id.is_none()
                     && let Some(p) = self.players.get(&player_id)
                 {
                     self.story.set_leader(player_id, p.account_id);
                 }
+                if self.host_npc_owner.is_some() && self.host_npc_owner != self.story.leader_id {
+                    let prev = self.host_npc_owner;
+                    self.clear_host_npcs(prev);
+                }
+                self.despawn_sandbox_entities_for_all();
                 self.persist_party_story();
                 let party = self.current_party_story();
                 self.broadcast(ServerMessage::PartyStoryUpdated(party.clone()), None);
@@ -2183,7 +2547,23 @@ impl World {
                 );
             }
             StoryCommand::DisableVanilla => {
+                if !self.can_manage_story(player_id) {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Story-Koop] Nur der Gruppenleiter oder ein Server-Admin darf den Story-Modus ändern. :: en: [Story Co-op] Only the party leader or a server admin can change the story mode.".into(),
+                        },
+                    );
+                    return;
+                }
                 self.story.mode = StoryMode::FreeCoop;
+                self.sync_mods_paused();
+                if self.host_npc_owner.is_some() {
+                    let prev = self.host_npc_owner;
+                    self.clear_host_npcs(prev);
+                }
+                let now = self.now();
+                self.update_visibility(now);
                 self.persist_party_story();
                 let party = self.current_party_story();
                 self.broadcast(ServerMessage::PartyStoryUpdated(party), None);
@@ -2195,6 +2575,15 @@ impl World {
                 );
             }
             StoryCommand::SetLeader(query) => {
+                if !self.can_manage_story(player_id) {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Story-Koop] Nur der Gruppenleiter oder ein Server-Admin darf den Gruppenleiter wechseln. :: en: [Story Co-op] Only the party leader or a server admin can change the party leader.".into(),
+                        },
+                    );
+                    return;
+                }
                 let candidates = self
                     .players
                     .iter()
@@ -2292,15 +2681,36 @@ impl World {
                 let Some(leader_id) = self.story.leader_id else {
                     return;
                 };
-                let Some((l_pos, l_yaw)) = self
-                    .players
-                    .get(&leader_id)
-                    .and_then(|p| p.state.map(|s| (s.position, s.rotation.yaw)))
+                let Some(leader) = self.players.get(&leader_id) else {
+                    return;
+                };
+                if leader.life.is_dead() {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Story-Koop] Gruppenleiter ist besiegt — Sammeln aktuell nicht möglich. :: en: [Story Co-op] Party leader is defeated — cannot gather right now.".into(),
+                        },
+                    );
+                    return;
+                }
+                if leader.in_cinematic() {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Story-Koop] Gruppenleiter schaut gerade eine Zwischensequenz — bitte kurz warten. :: en: [Story Co-op] Party leader is in a cutscene — please wait a moment.".into(),
+                        },
+                    );
+                    return;
+                }
+                let Some((l_pos, l_yaw)) = leader
+                    .state
+                    .map(|s| (s.position, s.rotation.yaw))
+                    .filter(|(pos, _)| pos.distance(Vec3::ZERO) >= 500.0)
                 else {
                     self.send(
                         player_id,
                         ServerMessage::Notice {
-                            text: "[Story-Koop] Position des Gruppenleiters noch nicht verfügbar. :: en: [Story Co-op] Party leader position not available yet.".into(),
+                            text: "[Story-Koop] Gültige Position des Gruppenleiters noch nicht verfügbar. :: en: [Story Co-op] Valid party leader position not available yet.".into(),
                         },
                     );
                     return;
@@ -2309,12 +2719,22 @@ impl World {
                     self.tether_party_to_leader(l_pos, l_yaw, true);
                 } else {
                     let dest = story::offset_around_leader(l_pos, l_yaw, player_id as usize);
-                    let _ = self.teleport_player(
-                        player_id,
-                        dest,
-                        l_yaw,
-                        "[Story-Koop] Zum Gruppenleiter aufgeschlossen :: en: [Story Co-op] Gathered at party leader",
-                    );
+                    if self.players.get(&player_id).is_some_and(Player::in_cinematic) {
+                        self.story.defer_member_tether(player_id, dest, l_yaw);
+                        self.send(
+                            player_id,
+                            ServerMessage::Notice {
+                                text: "[Story-Koop] Nachzug vorgemerkt (wird nach deiner Zwischensequenz ausgeführt). :: en: [Story Co-op] Gather queued (will run after your cutscene).".into(),
+                            },
+                        );
+                    } else {
+                        let _ = self.teleport_player(
+                            player_id,
+                            dest,
+                            l_yaw,
+                            "[Story-Koop] Zum Gruppenleiter aufgeschlossen :: en: [Story Co-op] Gathered at party leader",
+                        );
+                    }
                 }
             }
         }
@@ -3127,11 +3547,52 @@ impl World {
         for id in respawns {
             self.respawn(id, now);
         }
+        if second {
+            self.flush_throttled_player_updates(now);
+        }
+    }
+
+    fn flush_throttled_player_updates(&mut self, now: f64) {
+        let mut outfits = Vec::new();
+        let mut slots = Vec::new();
+        for (&pid, p) in &mut self.players {
+            if p.outfit_dirty && now - p.last_outfit_at >= OUTFIT_UPDATE_MIN_INTERVAL_SECS {
+                p.outfit_dirty = false;
+                p.last_outfit_at = now;
+                if let Some(outfit) = &p.info.outfit {
+                    outfits.push((pid, p.account_id, outfit.clone()));
+                }
+            }
+            if p.slots_dirty && now - p.last_slots_at >= SPELL_SLOTS_UPDATE_MIN_INTERVAL_SECS {
+                p.slots_dirty = false;
+                p.last_slots_at = now;
+                slots.push((p.account_id, p.spell_slots.clone()));
+            }
+        }
+        for (pid, account_id, outfit) in outfits {
+            self.persist(PersistCmd::SaveOutfit {
+                account_id,
+                outfit: outfit.clone(),
+            });
+            self.broadcast(
+                ServerMessage::PlayerOutfit {
+                    player_id: pid,
+                    outfit,
+                },
+                Some(pid),
+            );
+        }
+        for (account_id, slots) in slots {
+            self.persist(PersistCmd::SaveSpellSlots { account_id, slots });
+        }
     }
 
     /// IA das criaturas. Só quem tem jogador por perto (ou está perseguindo/voltando) gasta
     /// mais que uma consulta à grade.
     fn update_entities(&mut self, now: f64, dt: f32) {
+        if self.story.mode.is_vanilla() {
+            return;
+        }
         let simulate = self.config.gameplay.simulate_creatures;
         let mut attacks: Vec<(usize, Attack)> = Vec::new();
         let mut vitals_changed: Vec<usize> = Vec::new();
@@ -3213,6 +3674,11 @@ impl World {
     /// Recalcula o que cada jogador vê: `EntitiesSpawned` para quem entrou no raio,
     /// `EntitiesDespawned` para quem saiu (ou sumiu do mundo).
     fn update_visibility(&mut self, now: f64) {
+        self.sync_host_npcs_for_all();
+        if self.story.mode.is_vanilla() {
+            self.despawn_sandbox_entities_for_all();
+            return;
+        }
         let g = &self.config.gameplay;
         let radius = g.view_distance;
         let cap = usize::from(g.max_visible_entities);
@@ -3312,6 +3778,9 @@ impl World {
     /// (escalonado), com no máximo `ENTITY_DATAGRAMS_PER_TICK` datagramas por jogador por tick
     /// (ver [`replication`]).
     fn send_entity_states(&mut self) {
+        if self.story.mode.is_vanilla() {
+            return;
+        }
         let tick = self.tick;
         let tick_rate = u64::from(self.config.tick_rate.max(1));
         let (ents, mod_ents) = (&self.entities, &self.mod_entities);
@@ -3533,7 +4002,9 @@ impl World {
             }
             Target::Entity(_) if heal => return Err(CastError::InvalidTarget),
             Target::Entity(id) => {
-                if let Some(idx) = self.entity_index(id) {
+                if !self.story.mode.is_vanilla()
+                    && let Some(idx) = self.entity_index(id)
+                {
                     let e = &self.entities[idx];
                     if !e.alive() {
                         return Err(CastError::TargetDead);
@@ -3829,8 +4300,28 @@ impl World {
         death_pos: Vec3,
         enemy_name: &str,
         enemy_level: u32,
+        now: f64,
     ) {
         const COOP_REWARD_RADIUS: f32 = 5_000.0;
+        if !self.story.mode.is_vanilla() {
+            return;
+        }
+        while self
+            .host_npc_reward_timestamps
+            .front()
+            .is_some_and(|&ts| now - ts >= HOST_NPC_REWARD_WINDOW_SECS)
+        {
+            self.host_npc_reward_timestamps.pop_front();
+        }
+        if self.host_npc_reward_timestamps.len() >= HOST_NPC_REWARD_MAX_PER_WINDOW {
+            debug!(
+                killer,
+                enemy = enemy_name,
+                "Host-NPC-Kill-Belohnung gedrosselt (max. 15 pro 60 s)"
+            );
+            return;
+        }
+        self.host_npc_reward_timestamps.push_back(now);
         let candidates: Vec<(PlayerId, Vec3, bool)> = self
             .players
             .iter()
@@ -4066,6 +4557,7 @@ impl World {
             state.velocity = Vec3::ZERO;
         }
         self.map.start_grace(player_id, position, now);
+        self.story.note_server_teleport(player_id, position);
         p.death_position = None;
         let vitals = p.life.vitals;
         info!(player_id, "jogador reapareceu");
@@ -4161,6 +4653,9 @@ impl World {
     // -----------------------------------------------------------------------------------
 
     fn npc_in_reach(&self, player_id: PlayerId, entity: EntityId) -> Result<usize, PurchaseError> {
+        if self.story.mode.is_vanilla() {
+            return Err(PurchaseError::NpcGone);
+        }
         let p = self.players.get(&player_id).ok_or(PurchaseError::Dead)?;
         if p.life.is_dead() {
             return Err(PurchaseError::Dead);
@@ -4349,16 +4844,24 @@ fn coop_reward_recipients(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use arcantia_net::{CertVerification, ServerIdentity};
     use arcantia_protocol::codec::{MAX_FRAME_SIZE, encode_frame};
     use arcantia_protocol::validate::{NICKNAME_MAX, PRESET_NAME_MAX};
     use arcantia_protocol::{
-        Appearance, AvatarPreset, AvatarSlot, House, ItemStack, ServerMessage, ServerRules,
+        Appearance, AvatarPreset, AvatarSlot, CharacterOutfit, Disposition, EntityAction,
+        EntityInfo, EntityKind, EntityState, HOST_NPC_ID_BASE, House, ItemStack, MAX_OUTFIT_SLOTS,
+        MAX_SPELL_SLOTS, MissionEntry, OUTFIT_PIECE_MAX, OUTFIT_SLOT_MAX, OutfitPiece,
+        PartyStoryState, Rot3, SPELL_SLOT_NAME_MAX, STORY_MISSION_ID_MAX, STORY_MISSIONS_MAX,
+        STORY_STEP_NAME_MAX, STORY_TEXT_MAX, SavedSpellSlot, ServerMessage, ServerRules, StoryMode,
+        Vitals, state_flags,
     };
 
+    use super::mods::ModSinkControl;
     use super::*;
 
-    /// Jogador com o maior visual que a validação aceita.
+    /// Jogador com o maior visual e traje completo que a validação aceita.
     fn heavy_player(player_id: PlayerId) -> PlayerInfo {
         PlayerInfo {
             player_id,
@@ -4376,12 +4879,20 @@ mod tests {
                     })
                     .collect(),
             }),
-            outfit: None,
+            outfit: Some(CharacterOutfit {
+                pieces: (0..MAX_OUTFIT_SLOTS)
+                    .map(|i| OutfitPiece {
+                        slot: format!("{i:0>OUTFIT_SLOT_MAX$}"),
+                        piece: "P".repeat(OUTFIT_PIECE_MAX),
+                    })
+                    .collect(),
+            }),
         }
     }
 
     #[test]
     fn roster_split_keeps_order_and_limit() {
+        assert_eq!(WELCOME_ROSTER_MAX, 20);
         let roster: Vec<_> = (1..=250).map(heavy_player).collect();
         let (welcome, rest) = split_roster(roster.clone(), WELCOME_ROSTER_MAX);
         assert_eq!(welcome.len(), WELCOME_ROSTER_MAX);
@@ -4419,12 +4930,15 @@ mod tests {
                 name: "N".repeat(NICKNAME_MAX),
                 appearance: Appearance::default(),
                 look: heavy_player(1).look,
-                spawn: None,
+                spawn: Some(SavedTransform {
+                    position: Vec3::new(357_102.0, -455_967.0, -78_069.0),
+                    yaw: 180.0,
+                }),
             },
             rules: ServerRules::default(),
-            vitals: arcantia_protocol::Vitals::full(500.0),
-            level: 1,
-            experience: 0,
+            vitals: Vitals::full(500.0),
+            level: 40,
+            experience: u64::MAX,
             inventory: Inventory {
                 gold: u64::MAX,
                 items: (0..economy::MAX_INVENTORY_STACKS)
@@ -4446,15 +4960,41 @@ mod tests {
                 "U".repeat(arcantia_protocol::validate::GAME_UNLOCK_MAX);
                 arcantia_protocol::validate::GAME_UNLOCKS_MAX
             ],
-            spell_slots: Vec::new(),
-            has_game_state: false,
-            party_story: arcantia_protocol::PartyStoryState::default(),
+            spell_slots: (0..MAX_SPELL_SLOTS)
+                .map(|i| SavedSpellSlot {
+                    group: (i / 16) as u8,
+                    slot: ((i / 4) % 4) as u8,
+                    action: (i % 4) as u8,
+                    spell: "S".repeat(SPELL_SLOT_NAME_MAX),
+                })
+                .collect(),
+            has_game_state: true,
+            party_story: PartyStoryState {
+                mode: StoryMode::VanillaStory,
+                leader_id: Some(u32::MAX),
+                leader_name: Some("L".repeat(NICKNAME_MAX)),
+                tracked_mission: Some("M".repeat(STORY_MISSION_ID_MAX)),
+                active_missions: (0..STORY_MISSIONS_MAX)
+                    .map(|i| MissionEntry {
+                        mission_id: format!("{i:0>STORY_MISSION_ID_MAX$}"),
+                        title: "T".repeat(STORY_TEXT_MAX),
+                        step_journal: "J".repeat(STORY_TEXT_MAX),
+                        status: 2,
+                        current_step: "C".repeat(STORY_STEP_NAME_MAX),
+                        completed_tasks: Vec::new(),
+                        progress_num: 999_999,
+                        progress_goal: 1_000_000,
+                    })
+                    .collect(),
+            },
         };
         let size = encode_frame(&ServerMessage::Welcome(Box::new(welcome)))
             .unwrap()
             .len();
-        // Pior caso irreal (todos os textos no limite): ainda com 1/4 do quadro de folga.
-        assert!(size < MAX_FRAME_SIZE * 3 / 4, "Welcome com {size} bytes");
+        assert!(
+            size < MAX_FRAME_SIZE,
+            "Welcome mit {size} Bytes überschreitet MAX_FRAME_SIZE ({MAX_FRAME_SIZE})"
+        );
     }
 
     #[test]
@@ -4483,5 +5023,517 @@ mod tests {
         ];
         let got = coop_reward_recipients(1, death, players, 5_000.0);
         assert_eq!(got, vec![(1, true), (2, false)]);
+    }
+
+    struct TestLink {
+        _server: quinn::Endpoint,
+        _client: quinn::Endpoint,
+        _accepted: Connection,
+        connection: Connection,
+    }
+
+    async fn test_link() -> TestLink {
+        let identity = ServerIdentity::generate().unwrap();
+        let server = arcantia_net::endpoint::server(([127, 0, 0, 1], 0).into(), &identity).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = arcantia_net::endpoint::client(
+            CertVerification::Pinned(identity.fingerprint()),
+            addr,
+        )
+        .unwrap();
+        let accepting = server.clone();
+        let accept = tokio::spawn(async move { accepting.accept().await.unwrap().await.unwrap() });
+        let connection = client
+            .connect(addr, arcantia_protocol::TLS_SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        TestLink {
+            _accepted: accept.await.unwrap(),
+            _server: server,
+            _client: client,
+            connection,
+        }
+    }
+
+    fn drain_messages(rx: &mut mpsc::Receiver<ServerMessage>) -> Vec<ServerMessage> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            out.push(m);
+        }
+        out
+    }
+
+    fn join_test_player(
+        w: &mut World,
+        link: &TestLink,
+        account_id: AccountId,
+        name: &str,
+        role: Role,
+    ) -> (Joined, mpsc::Receiver<ServerMessage>) {
+        let (outbound, rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        let joined = w
+            .join(JoinRequest {
+                account_id,
+                username: name.into(),
+                role,
+                character: Character {
+                    name: name.into(),
+                    appearance: Appearance::default(),
+                    look: None,
+                    spawn: None,
+                },
+                progress: Progress {
+                    level: 1,
+                    ..Progress::default()
+                },
+                inventory: Inventory::default(),
+                waypoints: BTreeSet::new(),
+                outfit: None,
+                spell_slots: Vec::new(),
+                game_state: None,
+                game_state_merged: false,
+                client_version: "test".into(),
+                connection: link.connection.clone(),
+                outbound,
+            })
+            .unwrap();
+        w.flush();
+        (joined, rx)
+    }
+
+    #[tokio::test]
+    async fn story_mode_switch_pauses_sandbox_entities_and_mods_and_checks_permissions() {
+        let content_src = r#"
+            [[creature]]
+            id = "wolf"
+            name = "Wolf"
+            archetype = "BP_Wolf_C"
+            level = 2
+            health = 50.0
+            damage = { min = 5.0, max = 5.0 }
+            [[spawn]]
+            id = "wolf_spawn"
+            entity = "wolf"
+            position = [5000.0, 5000.0, 0.0]
+            count = 1
+        "#;
+        let content = ContentPack::from_sources([("t.toml".into(), content_src)]).unwrap();
+        let (persist_tx, _persist_rx) = mpsc::channel(64);
+        let (chat_tx, _chat_rx) = mpsc::channel(64);
+        let (mod_sink, _mod_rx) = ModSink::channel();
+        let sink_ctrl = ModSinkControl::of(&mod_sink);
+        let mut w = World::new(
+            ServerConfig::default(),
+            content,
+            7777,
+            WorldIo {
+                persist: persist_tx,
+                chat: chat_tx,
+                recent_chat: Vec::new(),
+                mods: Some(mod_sink),
+            },
+            Rng::new(1),
+        );
+        let link = test_link().await;
+
+        let (j_leader, mut rx_leader) = join_test_player(&mut w, &link, 10, "Leader", Role::Player);
+        let (j_member, mut rx_member) = join_test_player(&mut w, &link, 20, "Member", Role::Player);
+        let p_leader = j_leader.welcome.player_id;
+        let p_member = j_member.welcome.player_id;
+        assert!(j_leader.welcome.game_unlocks.len() > 3);
+        assert!(!sink_ctrl.is_paused());
+
+        let near = Vec3::new(5050.0, 5000.0, 0.0);
+        for (pid, seq) in [(p_leader, 1), (p_member, 1)] {
+            w.handle(WorldCmd::State {
+                player_id: pid,
+                state: PlayerState {
+                    seq,
+                    position: near,
+                    ..PlayerState::default()
+                },
+            });
+        }
+        w.update_visibility(1.0);
+        w.flush();
+        assert!(!w.players[&p_leader].known.is_empty());
+        assert!(!w.players[&p_member].known.is_empty());
+        drain_messages(&mut rx_leader);
+        drain_messages(&mut rx_member);
+
+        // Nicht-Leader / Nicht-Admin darf `/story an` nicht ausführen:
+        w.handle(WorldCmd::Chat {
+            player_id: p_member,
+            text: "/story an".into(),
+        });
+        assert_eq!(w.story.mode, StoryMode::FreeCoop);
+        let member_msgs = drain_messages(&mut rx_member);
+        assert!(member_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::Notice { text } if text.contains("Nur der Gruppenleiter")
+        )));
+
+        // Leader schaltet auf VanillaStory um -> Sandbox-Entitäten despawnen, Mods pausiert, minimale Unlocks:
+        w.handle(WorldCmd::Chat {
+            player_id: p_leader,
+            text: "/story an".into(),
+        });
+        assert_eq!(w.story.mode, StoryMode::VanillaStory);
+        assert!(sink_ctrl.is_paused());
+        assert_eq!(
+            w.effective_game_unlocks(),
+            vec!["Spell_AimMode", "Spell_Lumos", "Spell_Revelio"]
+        );
+        assert!(w.players[&p_leader].known.is_empty());
+        assert!(w.players[&p_member].known.is_empty());
+        let despawned_msgs = drain_messages(&mut rx_member);
+        assert!(despawned_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::EntitiesDespawned(ids) if ids.contains(&1)
+        )));
+
+        // Zurück zu FreeCoop -> Mods laufen wieder und Sandbox-Entitäten spawnen automatisch wieder:
+        w.handle(WorldCmd::Chat {
+            player_id: p_leader,
+            text: "/story aus".into(),
+        });
+        assert_eq!(w.story.mode, StoryMode::FreeCoop);
+        assert!(!sink_ctrl.is_paused());
+        assert!(!w.players[&p_member].known.is_empty());
+        let respawned_msgs = drain_messages(&mut rx_member);
+        assert!(respawned_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::EntitiesSpawned(list) if list.iter().any(|e| e.entity == 1)
+        )));
+    }
+
+    #[tokio::test]
+    async fn host_npcs_enforce_monotonic_tick_distance_filter_and_reward_rate_limit() {
+        let (persist_tx, _persist_rx) = mpsc::channel(256);
+        let (chat_tx, _chat_rx) = mpsc::channel(64);
+        let mut cfg = ServerConfig::default();
+        cfg.gameplay.story_mode = StoryMode::VanillaStory;
+        cfg.gameplay.view_distance = 20_000.0; // Radius = 30.000 cm (300 m)
+        let mut w = World::new(
+            cfg,
+            ContentPack::default(),
+            7777,
+            WorldIo {
+                persist: persist_tx,
+                chat: chat_tx,
+                recent_chat: Vec::new(),
+                mods: None,
+            },
+            Rng::new(2),
+        );
+        let link = test_link().await;
+        let (j_host, _rx_host) = join_test_player(&mut w, &link, 1, "Host", Role::Player);
+        let (j_near, mut rx_near) = join_test_player(&mut w, &link, 2, "Near", Role::Player);
+        let (j_far, mut rx_far) = join_test_player(&mut w, &link, 3, "Far", Role::Player);
+        let (p_host, p_near, p_far) = (
+            j_host.welcome.player_id,
+            j_near.welcome.player_id,
+            j_far.welcome.player_id,
+        );
+
+        let combat_pos = Vec3::new(10_000.0, 10_000.0, 0.0);
+        w.handle(WorldCmd::State {
+            player_id: p_host,
+            state: PlayerState {
+                seq: 1,
+                position: combat_pos,
+                ..PlayerState::default()
+            },
+        });
+        w.handle(WorldCmd::State {
+            player_id: p_near,
+            state: PlayerState {
+                seq: 1,
+                position: Vec3::new(11_000.0, 10_000.0, 0.0),
+                ..PlayerState::default()
+            },
+        });
+        w.handle(WorldCmd::State {
+            player_id: p_far,
+            state: PlayerState {
+                seq: 1,
+                position: Vec3::new(90_000.0, 90_000.0, 0.0),
+                ..PlayerState::default()
+            },
+        });
+        drain_messages(&mut rx_near);
+        drain_messages(&mut rx_far);
+
+        let npc_id = HOST_NPC_ID_BASE + 7;
+        w.handle(WorldCmd::HostNpcsSpawned {
+            player_id: p_host,
+            npcs: vec![EntityInfo {
+                entity: npc_id,
+                kind: EntityKind::Creature,
+                name: "Kobold".into(),
+                archetype: "BP_Goblin_C".into(),
+                level: 5,
+                scale: 1.0,
+                disposition: Disposition::Hostile,
+                vitals: Vitals::full(200.0),
+                position: combat_pos,
+                yaw: 0.0,
+                interactive: false,
+                attackable: true,
+            }],
+        });
+
+        assert!(
+            drain_messages(&mut rx_near)
+                .iter()
+                .any(|m| matches!(m, ServerMessage::EntitiesSpawned(_))),
+            "Naher Mitspieler muss Host-NPC erhalten"
+        );
+        assert!(
+            !drain_messages(&mut rx_far)
+                .iter()
+                .any(|m| matches!(m, ServerMessage::EntitiesSpawned(_))),
+            "Weit entfernter Mitspieler (> view_distance * 1.5) darf Host-NPC nicht erhalten"
+        );
+
+        // Monotones `tick` bei HostNpcStates:
+        let moved_a = Vec3::new(10_500.0, 10_000.0, 0.0);
+        let moved_b = Vec3::new(10_900.0, 10_000.0, 0.0);
+        w.handle(WorldCmd::HostNpcStates {
+            player_id: p_host,
+            tick: 10,
+            states: vec![EntityState {
+                entity: npc_id,
+                position: moved_a,
+                yaw: 45.0,
+                action: EntityAction::Move,
+            }],
+        });
+        assert_eq!(w.host_npcs[&npc_id].position, moved_a);
+        // Älterer/gleicher Tick 10 wird verworfen:
+        w.handle(WorldCmd::HostNpcStates {
+            player_id: p_host,
+            tick: 10,
+            states: vec![EntityState {
+                entity: npc_id,
+                position: moved_b,
+                yaw: 90.0,
+                action: EntityAction::Move,
+            }],
+        });
+        assert_eq!(w.host_npcs[&npc_id].position, moved_a);
+
+        // Rate-Limit max. 15 belohnte Host-NPC-Kills pro 60 s:
+        let xp_before = w.players[&p_host].progress.experience;
+        for _ in 0..15 {
+            w.reward_coop_story_enemy(p_host, combat_pos, "Kobold", 5, 10.0);
+        }
+        let xp_after_15 = w.players[&p_host].progress.experience;
+        assert!(xp_after_15 > xp_before);
+        w.reward_coop_story_enemy(p_host, combat_pos, "Kobold", 5, 10.5);
+        assert_eq!(
+            w.players[&p_host].progress.experience, xp_after_15,
+            "16. Kill innerhalb von 60 s muss gedrosselt werden"
+        );
+        w.reward_coop_story_enemy(p_host, combat_pos, "Kobold", 5, 71.0);
+        assert!(
+            w.players[&p_host].progress.experience > xp_after_15,
+            "Nach Ablauf des 60-s-Fensters greift die Belohnung wieder"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_blobs_are_not_rewritten_on_login_logout_and_admin_kick_purges_departed_and_leader()
+    {
+        let (persist_tx, mut persist_rx) = mpsc::channel(128);
+        let (chat_tx, _chat_rx) = mpsc::channel(64);
+        let mut cfg = ServerConfig::default();
+        cfg.gameplay.story_mode = StoryMode::VanillaStory;
+        let mut w = World::new(
+            cfg,
+            ContentPack::default(),
+            7777,
+            WorldIo {
+                persist: persist_tx,
+                chat: chat_tx,
+                recent_chat: Vec::new(),
+                mods: None,
+            },
+            Rng::new(3),
+        );
+        let link = test_link().await;
+        let (outbound, _rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        let joined = w
+            .join(JoinRequest {
+                account_id: 77,
+                username: "Alice".into(),
+                role: Role::Player,
+                character: Character {
+                    name: "Alice".into(),
+                    appearance: Appearance::default(),
+                    look: None,
+                    spawn: None,
+                },
+                progress: Progress {
+                    level: 1,
+                    ..Progress::default()
+                },
+                inventory: Inventory::default(),
+                waypoints: BTreeSet::new(),
+                outfit: Some(CharacterOutfit {
+                    pieces: vec![OutfitPiece {
+                        slot: "Robe".into(),
+                        piece: "Robe_01".into(),
+                    }],
+                }),
+                spell_slots: vec![SavedSpellSlot {
+                    group: 0,
+                    slot: 0,
+                    action: 0,
+                    spell: "Lumos".into(),
+                }],
+                game_state: Some(StoredGameState {
+                    data: vec![1, 2, 3, 4],
+                    sha256: [0xAB; 32],
+                }),
+                game_state_merged: false,
+                client_version: "test".into(),
+                connection: link.connection.clone(),
+                outbound,
+            })
+            .unwrap();
+        let pid = joined.welcome.player_id;
+        assert_eq!(w.story.leader_account_id, Some(77));
+
+        // Login-Save beim ersten PlayerState:
+        w.handle(WorldCmd::State {
+            player_id: pid,
+            state: PlayerState {
+                seq: 1,
+                position: Vec3::new(5_000.0, 5_000.0, 0.0),
+                ..PlayerState::default()
+            },
+        });
+        // AdminKickAccount kickt sofort, ruft leave() auf (Logout-Save), löscht departed & setzt leader_account_id = None:
+        let (kick_tx, kick_rx) = oneshot::channel();
+        w.handle(WorldCmd::AdminKickAccount {
+            account_id: 77,
+            reason: "reset".into(),
+            reply: kick_tx,
+        });
+        assert!(kick_rx.await.unwrap());
+        assert!(!w.players.contains_key(&pid));
+        assert!(!w.departed.contains_key(&77));
+        assert_eq!(w.story.leader_account_id, None);
+
+        let mut persisted = Vec::new();
+        while let Ok(cmd) = persist_rx.try_recv() {
+            persisted.push(cmd);
+        }
+        assert!(
+            !persisted.iter().any(|c| matches!(
+                c,
+                PersistCmd::SaveOutfit { .. }
+                    | PersistCmd::SaveSpellSlots { .. }
+                    | PersistCmd::SaveGameState { .. }
+            )),
+            "Unveränderte Outfit-/Slot-/GameState-Blobs dürfen bei Login/Logout nicht erneut geschrieben werden: {persisted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gather_party_protects_dead_or_cinematic_leader_and_defers_cinematic_members() {
+        let (persist_tx, _persist_rx) = mpsc::channel(64);
+        let (chat_tx, _chat_rx) = mpsc::channel(64);
+        let mut cfg = ServerConfig::default();
+        cfg.gameplay.story_mode = StoryMode::VanillaStory;
+        let mut w = World::new(
+            cfg,
+            ContentPack::default(),
+            7777,
+            WorldIo {
+                persist: persist_tx,
+                chat: chat_tx,
+                recent_chat: Vec::new(),
+                mods: None,
+            },
+            Rng::new(4),
+        );
+        let link = test_link().await;
+        let (j_leader, mut rx_leader) = join_test_player(&mut w, &link, 1, "Leader", Role::Player);
+        let (j_member, mut rx_member) = join_test_player(&mut w, &link, 2, "Member", Role::Player);
+        let (p_leader, p_member) = (j_leader.welcome.player_id, j_member.welcome.player_id);
+
+        // 1. Leader in Cutscene -> GatherParty wird mit Notice abgelehnt:
+        w.handle(WorldCmd::State {
+            player_id: p_leader,
+            state: PlayerState {
+                seq: 1,
+                position: Vec3::new(20_000.0, 20_000.0, 0.0),
+                rotation: Rot3::default(),
+                flags: state_flags::IN_CINEMATIC,
+                ..PlayerState::default()
+            },
+        });
+        w.handle(WorldCmd::State {
+            player_id: p_member,
+            state: PlayerState {
+                seq: 1,
+                position: Vec3::new(5_000.0, 5_000.0, 0.0),
+                flags: state_flags::IN_CINEMATIC,
+                ..PlayerState::default()
+            },
+        });
+        drain_messages(&mut rx_leader);
+        drain_messages(&mut rx_member);
+
+        w.handle(WorldCmd::Chat {
+            player_id: p_leader,
+            text: "/story sammeln".into(),
+        });
+        assert!(drain_messages(&mut rx_leader).iter().any(|m| matches!(
+            m,
+            ServerMessage::Notice { text } if text.contains("Zwischensequenz")
+        )));
+        assert!(drain_messages(&mut rx_member).is_empty());
+
+        // 2. Leader frei, aber Member noch in Cutscene -> Member wird NICHT sofort teleportiert, sondern vorgemerkt:
+        w.handle(WorldCmd::State {
+            player_id: p_leader,
+            state: PlayerState {
+                seq: 2,
+                position: Vec3::new(20_000.0, 20_000.0, 0.0),
+                flags: 0,
+                ..PlayerState::default()
+            },
+        });
+        w.handle(WorldCmd::Chat {
+            player_id: p_leader,
+            text: "/story sammeln".into(),
+        });
+        assert!(
+            !drain_messages(&mut rx_member)
+                .iter()
+                .any(|m| matches!(m, ServerMessage::Teleported { .. })),
+            "Mitspieler in Cutscene darf nicht sofort teleportiert werden"
+        );
+
+        // Sobald Member seine Cutscene beendet, zieht der vorgemerkte Tether ihn automatisch nach:
+        w.handle(WorldCmd::State {
+            player_id: p_member,
+            state: PlayerState {
+                seq: 2,
+                position: Vec3::new(5_000.0, 5_000.0, 0.0),
+                flags: 0,
+                ..PlayerState::default()
+            },
+        });
+        assert!(
+            drain_messages(&mut rx_member)
+                .iter()
+                .any(|m| matches!(m, ServerMessage::Teleported { .. })),
+            "Nach Ende der Cutscene muss der aufgeschobene Nachzug feuern"
+        );
     }
 }

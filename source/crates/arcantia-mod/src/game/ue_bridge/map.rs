@@ -181,6 +181,14 @@ pub(super) struct MapActors {
     scan: Option<mpsc::Receiver<ScanResult>>,
 }
 
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl MapActors {
     pub fn new(engine: Arc<Engine>) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -309,6 +317,9 @@ impl MapActors {
     /// Troca de mapa: os atores sumiram com o mundo (nada a destruir).
     pub fn world_unloaded(&mut self) {
         self.ops.clear();
+        if let Ok(mut def) = self.deferred.lock() {
+            def.clear();
+        }
         self.scan = None;
         self.known = None;
         with_owned(|owned| owned.retain(|_, o| o.source == Source::Dev));
@@ -381,8 +392,8 @@ impl MapActors {
         let in_flight = Arc::clone(&self.in_flight);
         in_flight.fetch_add(1, Ordering::AcqRel);
         hooks::run_on_game_thread(move || {
+            let _guard = InFlightGuard(in_flight);
             execute(&engine, world_context, known, ops, &tx, &deferred);
-            in_flight.fetch_sub(1, Ordering::AcqRel);
         });
     }
 
@@ -656,7 +667,18 @@ fn spawn_actor_now(
     if finished == 0 {
         bail!("FinishSpawningActor devolveu nulo");
     }
+    let pawn_class = (known.pawn != 0)
+        .then_some(known.pawn)
+        .or_else(|| engine.find_class(engine::pawn::FULL_NAME));
+    let is_pawn = pawn_class.is_some_and(|p| {
+        engine.class_is_child_of(class, p)
+            // SAFETY: `finished` é a instância viva recém-retornada por FinishSpawningActor; `p` é UClass do GObjects.
+            || unsafe { engine.is_a(finished, p) }
+    });
     calls::set_collision_now(engine, finished, collision)?;
+    if is_pawn {
+        calls::stop_physics_now(engine, finished)?;
+    }
     Ok(finished)
 }
 

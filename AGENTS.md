@@ -4,7 +4,7 @@ Technische Referenz für Mitwirkende und KI-Coding-Assistenten bei der Arbeit am
 
 ---
 
-## 1. Projektstruktur & Crate-Grenzen (Stand `v1.5.1`, `PROTOCOL_VERSION = 11`)
+## 1. Projektstruktur & Crate-Grenzen (Stand `v1.5.2`, `PROTOCOL_VERSION = 11`)
 
 Alle Pfade verstehen sich relativ zum Repository-Wurzelverzeichnis (`<repo-root>`):
 

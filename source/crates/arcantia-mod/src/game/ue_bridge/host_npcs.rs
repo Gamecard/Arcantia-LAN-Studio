@@ -201,7 +201,7 @@ impl HostNpcMirror {
     {
         let mut delta = HostNpcDelta::default();
         if !self.immediate_vitals.is_empty() {
-            delta.vitals.extend(self.immediate_vitals.drain(..));
+            delta.vitals.append(&mut self.immediate_vitals);
         }
         if !self.is_enabled() {
             return delta;

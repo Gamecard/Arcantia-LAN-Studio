@@ -7,7 +7,7 @@
 //! Dieses Modul spiegelt solche Nicht-Ambient-Welt-Sequenzen mit RAII-Loop-Schutz im 55-m-Umkreis.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,15 @@ struct RawSceneRig {
     actor_fname: FName,
     class_fname: FName,
     position: Option<Vec3>,
+    immediate: bool,
+}
+
+/// Außerhalb der Game-Thread voraufgelöstes Ziel für [`trigger_prepared_events_now`].
+#[derive(Debug, Clone)]
+pub(super) struct PreparedSceneRig {
+    pub event: SceneRigEvent,
+    pub target: (ObjectPtr, (u32, u32)),
+    pub sr_class: ObjectPtr,
 }
 
 #[derive(Debug, Default)]
@@ -77,6 +86,8 @@ struct OutboundGate {
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static APPLYING_REMOTE: AtomicBool = AtomicBool::new(false);
+static PLAY_CALLS: AtomicU64 = AtomicU64::new(0);
+static PLAY_IMMEDIATE_CALLS: AtomicU64 = AtomicU64::new(0);
 static QUEUE: Mutex<Vec<RawSceneRig>> = Mutex::new(Vec::new());
 static GATE: OnceLock<Mutex<OutboundGate>> = OnceLock::new();
 
@@ -126,12 +137,29 @@ pub(super) fn install(engine: &Engine) -> Result<()> {
         .context("watch SceneRigActor.Play")?;
 
     if let Ok(f_imm) = engine.frame(&SCENERIG_ACTOR_PLAY_IMMEDIATE) {
-        let _ = hooks::watch(f_imm.function, on_scenerig_play, hooks::Phase::Pre);
+        let _ = hooks::watch(
+            f_imm.function,
+            on_scenerig_play_immediate,
+            hooks::Phase::Pre,
+        );
     }
     Ok(())
 }
 
+#[inline(never)]
 fn on_scenerig_play(this: usize, _params: usize) {
+    PLAY_CALLS.fetch_add(1, Ordering::Relaxed);
+    record_scenerig_play(this, false);
+}
+
+#[inline(never)]
+fn on_scenerig_play_immediate(this: usize, _params: usize) {
+    PLAY_IMMEDIATE_CALLS.fetch_add(1, Ordering::Relaxed);
+    record_scenerig_play(this, true);
+}
+
+#[inline(never)]
+fn record_scenerig_play(this: usize, immediate: bool) {
     if this == 0
         || !ENABLED.load(Ordering::Relaxed)
         || APPLYING_REMOTE.load(Ordering::Acquire)
@@ -154,6 +182,7 @@ fn on_scenerig_play(this: usize, _params: usize) {
             actor_fname: hdr.name_private,
             class_fname: cls_hdr.name_private,
             position,
+            immediate,
         });
     }
 }
@@ -256,6 +285,12 @@ pub(super) fn drain_events(engine: &Engine, local_player: Option<ObjectPtr>) -> 
         }
         gate.recent.insert(key, now);
         gate.count_in_window += 1;
+        debug!(
+            actor = %actor_name,
+            class = %class_name,
+            immediate = item.immediate,
+            "lokales Welt-SceneRig für Koop-Sync erfasst"
+        );
         let ev = SceneRigEvent {
             actor_name,
             class_name,
@@ -268,43 +303,40 @@ pub(super) fn drain_events(engine: &Engine, local_player: Option<ObjectPtr>) -> 
     out
 }
 
-pub(super) fn trigger_events_now(
+/// Löst die Ziel-`ASceneRigActor`s für eingehende [`SceneRigEvent`]s **außerhalb** der Game-Thread
+/// zu verifizierten `(ObjectPtr, (u32, u32))`-Paaren auf (0 `GObjects`-Scans auf der Game-Thread!).
+pub(super) fn prepare_remote_events(
     engine: &Engine,
     local_player: ObjectPtr,
     events: &[SceneRigEvent],
-) {
+) -> Vec<PreparedSceneRig> {
     if events.is_empty() || calls::in_fast_travel_window() || !engine.is_live(local_player) {
-        return;
+        return Vec::new();
     }
-    // Während der lokale Spieler selbst eine Cutscene schaut, keine fremden SceneRigs einmischen.
     if read_checked::<u8>(local_player + phoenix::biped_player::offsets::IN_CINEMATIC).unwrap_or(0)
         != 0
     {
-        return;
+        return Vec::new();
     }
     let Some(sr_class) = engine.find_class(SCENERIG_ACTOR_CLASS) else {
-        return;
+        return Vec::new();
     };
-    let (Ok(mut f_playing), Ok(mut f_repeat), Ok(mut f_play_imm)) = (
-        engine.frame(&SCENERIG_ACTOR_IS_PLAYING),
-        engine.frame(&SCENERIG_ACTOR_PLAYING_ON_REPEAT),
-        engine.frame(&SCENERIG_ACTOR_PLAY_IMMEDIATE),
-    ) else {
-        return;
-    };
-
-    let _guard = RemoteSceneRigGuard::enter();
+    let candidates = engine.instances_of(sr_class);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     let local_pos = actor_world_pos(local_player);
+    let mut out = Vec::with_capacity(events.len());
 
     for ev in events {
         let origin = ev.position.or(local_pos);
-        let mut best: Option<(f32, ObjectPtr)> = None;
+        let mut best: Option<(f32, ObjectPtr, (u32, u32))> = None;
 
-        for actor in engine.instances_of(sr_class) {
+        for &actor in &candidates {
             if !engine.is_live(actor) {
                 continue;
             }
-            // SAFETY: geprüfte Header-Lesung.
+            // SAFETY: geprüfte Header-Lesung via `read_checked`.
             let Some(hdr) = (unsafe { engine.header(actor) }) else {
                 continue;
             };
@@ -333,31 +365,80 @@ pub(super) fn trigger_events_now(
                 _ => continue,
             };
             let score = if exact_name { dist } else { dist + 500.0 };
-            if best.is_none_or(|(b_score, _)| score < b_score) {
-                best = Some((score, actor));
+            if best.is_none_or(|(b_score, _, _)| score < b_score) {
+                best = Some((
+                    score,
+                    actor,
+                    (hdr.name_private.comparison_index, hdr.name_private.number),
+                ));
             }
         }
 
-        if let Some((_, target)) = best {
-            f_playing.reset();
-            f_repeat.reset();
-            // SAFETY: Game-Thread, `target` ist lebender `ASceneRigActor`.
-            unsafe {
-                engine.invoke(target, &mut f_playing);
-                engine.invoke(target, &mut f_repeat);
-            }
-            let already_playing = f_playing.get_bool("ReturnValue").unwrap_or(false);
-            let on_repeat = f_repeat.get_bool("ReturnValue").unwrap_or(false);
-            if !already_playing && !on_repeat {
-                f_play_imm.reset();
-                // SAFETY: Game-Thread, `target` geprüft live, RemoteSceneRigGuard aktiv.
-                unsafe { engine.invoke(target, &mut f_play_imm) };
-                debug!(
-                    actor = %ev.actor_name,
-                    class = %ev.class_name,
-                    "Remote-Welt-SceneRig lokal gestartet"
-                );
-            }
+        if let Some((_, target_ptr, target_fname)) = best {
+            out.push(PreparedSceneRig {
+                event: ev.clone(),
+                target: (target_ptr, target_fname),
+                sr_class,
+            });
+        }
+    }
+    out
+}
+
+/// Startet vorab aufgelöste Welt-`ASceneRigActor`s auf der Game-Thread mit reiner O(1)-Validierung
+/// (`is_live` + `object_name` + `is_a`), ohne `GObjects`-Suche.
+pub(super) fn trigger_prepared_events_now(
+    engine: &Engine,
+    local_player: ObjectPtr,
+    prepared: &[PreparedSceneRig],
+) {
+    if prepared.is_empty() || calls::in_fast_travel_window() || !engine.is_live(local_player) {
+        return;
+    }
+    // Während der lokale Spieler selbst eine Cutscene schaut, keine fremden SceneRigs einmischen.
+    if read_checked::<u8>(local_player + phoenix::biped_player::offsets::IN_CINEMATIC).unwrap_or(0)
+        != 0
+    {
+        return;
+    }
+    let (Ok(mut f_playing), Ok(mut f_repeat), Ok(mut f_play_imm)) = (
+        engine.frame(&SCENERIG_ACTOR_IS_PLAYING),
+        engine.frame(&SCENERIG_ACTOR_PLAYING_ON_REPEAT),
+        engine.frame(&SCENERIG_ACTOR_PLAY_IMMEDIATE),
+    ) else {
+        return;
+    };
+
+    let _guard = RemoteSceneRigGuard::enter();
+
+    for item in prepared {
+        let (target, expected_name) = item.target;
+        if !engine.is_live(target)
+            || calls::object_name(target) != Some(expected_name)
+            || !engine.is_live(item.sr_class)
+            // SAFETY: `target` und `item.sr_class` sind geprüft lebendig.
+            || !unsafe { engine.is_a(target, item.sr_class) }
+        {
+            continue;
+        }
+        f_playing.reset();
+        f_repeat.reset();
+        // SAFETY: Game-Thread, `target` ist verifizierter lebender `ASceneRigActor`.
+        unsafe {
+            engine.invoke(target, &mut f_playing);
+            engine.invoke(target, &mut f_repeat);
+        }
+        let already_playing = f_playing.get_bool("ReturnValue").unwrap_or(false);
+        let on_repeat = f_repeat.get_bool("ReturnValue").unwrap_or(false);
+        if !already_playing && !on_repeat {
+            f_play_imm.reset();
+            // SAFETY: Game-Thread, `target` geprüft live, RemoteSceneRigGuard aktiv.
+            unsafe { engine.invoke(target, &mut f_play_imm) };
+            debug!(
+                actor = %item.event.actor_name,
+                class = %item.event.class_name,
+                "Remote-Welt-SceneRig lokal gestartet"
+            );
         }
     }
 }

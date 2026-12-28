@@ -214,6 +214,15 @@ async fn exercise(store: Store) {
     };
     store.save_outfit(id, &outfit2, 26).await.unwrap();
     assert_eq!(store.load_outfit(id).await.unwrap(), Some(outfit2));
+    store
+        .save_outfit(id, &CharacterOutfit::default(), 27)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.load_outfit(id).await.unwrap(),
+        None,
+        "geleertes Outfit muss aus DB gelöscht werden"
+    );
 
     // Zauber-Slots & Vollspielstand (v9)
     use arcantia_protocol::SavedSpellSlot;
@@ -414,6 +423,83 @@ async fn exercise(store: Store) {
         store.active_ban(id, 600).await.unwrap().is_none(),
         "ban temporário vence"
     );
+
+    // Admin-Operationen: Stats nur mit Charakter, Charakter-/Account-Löschung räumt auch
+    // Transforms, Sessions und party_story_state.leader_account_id auf.
+    let no_char_name = format!("semchar{suffix}{nonce}");
+    let no_char_id = store
+        .create_account(&no_char_name, &no_char_name.to_lowercase(), "hash", 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.admin_update_stats(no_char_id, 10, 500, 999, 700).await,
+        Err(StoreError::NoCharacter)
+    ));
+    store
+        .admin_update_stats(victim, 12, 15_000, 777, 700)
+        .await
+        .unwrap();
+    assert_eq!(store.progress(victim).await.unwrap().level, 12);
+    assert_eq!(store.inventory(victim, 100).await.unwrap().gold, 777);
+
+    store
+        .save_transform(victim, t, SaveReason::Logout, 701)
+        .await
+        .unwrap();
+    let (_, victim_session_hash) = crate::security::auth::new_session_token().unwrap();
+    store
+        .create_session(NewSession {
+            token_hash: victim_session_hash,
+            account_id: victim,
+            created_at: 700,
+            expires_at: 999_999,
+            client_version: None,
+            ip_enc: None,
+        })
+        .await
+        .unwrap();
+    store
+        .save_party_story(
+            &StoredPartyStory {
+                mode: Some(arcantia_protocol::StoryMode::VanillaStory),
+                leader_account_id: Some(victim),
+                ..StoredPartyStory::default()
+            },
+            arcantia_protocol::StoryMode::FreeCoop,
+            702,
+        )
+        .await
+        .unwrap();
+    store.admin_delete_character(victim).await.unwrap();
+    assert!(store.character(victim).await.unwrap().is_none());
+    assert!(store.load_transform(victim).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .load_party_story()
+            .await
+            .unwrap()
+            .unwrap()
+            .leader_account_id,
+        None
+    );
+    assert!(
+        store
+            .session_account(victim_session_hash, 800)
+            .await
+            .unwrap()
+            .is_some(),
+        "Charakter-Reset behält Account-Session"
+    );
+    store.admin_delete_account(victim).await.unwrap();
+    assert!(
+        store
+            .session_account(victim_session_hash, 800)
+            .await
+            .unwrap()
+            .is_none(),
+        "Account-Löschung entfernt auch Sessions"
+    );
+    let _ = store.admin_delete_account(no_char_id).await;
 }
 
 #[tokio::test]

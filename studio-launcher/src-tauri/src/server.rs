@@ -1,10 +1,13 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
 
 use serde::Serialize;
 
@@ -29,13 +32,20 @@ struct SharedState {
 
 pub struct ManagedServer {
     child: Option<Child>,
+    server_dir: Option<PathBuf>,
     shared: Arc<Mutex<SharedState>>,
 }
 
 impl ManagedServer {
-    pub fn new() -> Self {
+    pub fn new(initial_server_dir: &str) -> Self {
+        let dir = initial_server_dir.trim();
         Self {
             child: None,
+            server_dir: if dir.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(dir))
+            },
             shared: Arc::new(Mutex::new(SharedState {
                 ready: false,
                 fingerprint: None,
@@ -44,40 +54,54 @@ impl ManagedServer {
         }
     }
 
+    pub fn set_server_dir(&mut self, server_dir: &str) {
+        let trimmed = server_dir.trim();
+        if !trimmed.is_empty() {
+            self.server_dir = Some(PathBuf::from(trimmed));
+        }
+    }
+
     pub fn poll_exit(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            if let Ok(Some(st)) = child.try_wait() {
-                self.child = None;
-                if let Ok(mut s) = self.shared.lock() {
-                    s.ready = false;
-                    push(&mut s.logs, format!("__LAUNCHER_EXIT__{st}"));
-                }
+        if let Some(child) = self.child.as_mut()
+            && let Ok(Some(st)) = child.try_wait()
+        {
+            self.child = None;
+            if let Ok(mut s) = self.shared.lock() {
+                s.ready = false;
+                push(&mut s.logs, format!("__LAUNCHER_EXIT__{st}"));
             }
         }
     }
 
     pub fn is_running(&mut self) -> bool {
         self.poll_exit();
-        if self.child.is_some() {
-            return true;
+        #[cfg(windows)]
+        {
+            self.child.is_some()
         }
         #[cfg(not(windows))]
         {
-            Command::new("pgrep")
-                .args(["-x", "arcantia-server"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            self.child.is_some() || pgrep_exact_user("arcantia-server")
         }
-        #[cfg(windows)]
-        {
-            false
+    }
+
+    #[cfg(not(windows))]
+    fn is_mysqld_running(&self) -> bool {
+        if let Some(ref dir) = self.server_dir {
+            let mysqld_path = dir.join("mysql/bin/mysqld");
+            if proc_has_user_exe(&mysqld_path) {
+                return true;
+            }
+            let escaped = escape_ere(&mysqld_path.to_string_lossy());
+            pgrep_pattern_user(&escaped)
+        } else {
+            pgrep_pattern_user("mysql/bin/mysqld")
         }
     }
 
     pub fn snapshot(&mut self, lan_ip: &str, lang: &str) -> ServerUiStatus {
         let running = self.is_running();
+        let external_ready = running && self.child.is_none() && is_local_server_listening();
         let s = self.shared.lock().unwrap();
         let logs = s
             .logs
@@ -86,7 +110,7 @@ impl ManagedServer {
             .collect();
         ServerUiStatus {
             running,
-            ready: running && (s.ready || self.child.is_none()),
+            ready: running && (s.ready || external_ready),
             fingerprint: s.fingerprint.clone(),
             address: format!("{lan_ip}:{}", arcantia_protocol::DEFAULT_PORT),
             logs,
@@ -94,15 +118,25 @@ impl ManagedServer {
     }
 
     pub fn start(&mut self, server_dir: &str, lang: &str) -> Result<(), String> {
+        self.set_server_dir(server_dir);
         if self.is_running() {
-            return Err(i18n::tr(lang, "Der LAN-Server läuft bereits.", "The LAN server is already running.").into());
+            return Err(i18n::tr(
+                lang,
+                "Der LAN-Server läuft bereits.",
+                "The LAN server is already running.",
+            )
+            .into());
         }
         let dir = Path::new(server_dir.trim());
         let bin = crate::config::server_bin_in(server_dir);
         if !bin.is_file() {
             return Err(format!(
                 "{}: {}",
-                i18n::tr(lang, "arcantia-server nicht gefunden", "arcantia-server not found"),
+                i18n::tr(
+                    lang,
+                    "arcantia-server nicht gefunden",
+                    "arcantia-server not found"
+                ),
                 bin.display()
             ));
         }
@@ -124,7 +158,14 @@ impl ManagedServer {
         }
 
         let mut child = cmd.spawn().map_err(|e| {
-            format!("{}: {e}", i18n::tr(lang, "Server konnte nicht gestartet werden", "Could not start server"))
+            format!(
+                "{}: {e}",
+                i18n::tr(
+                    lang,
+                    "Server konnte nicht gestartet werden",
+                    "Could not start server"
+                )
+            )
         })?;
 
         let stdout = child.stdout.take();
@@ -156,7 +197,7 @@ impl ManagedServer {
                 let pid = child.id().to_string();
                 let _ = Command::new("kill").args(["-TERM", &pid]).status();
             } else {
-                let _ = Command::new("pkill").args(["-TERM", "-x", "arcantia-server"]).status();
+                pkill_exact_user("-TERM", "arcantia-server");
             }
         }
         #[cfg(windows)]
@@ -173,46 +214,225 @@ impl ManagedServer {
         Ok(())
     }
 
-    pub fn stop_on_exit(&mut self) {
-        if self.child.is_some() {
+    /// Stoppt den LAN-Server und wartet aktiv (bis `timeout`), bis sowohl `arcantia-server`
+    /// als auch das zugehörige portable `mysqld` vollständig beendet sind.
+    pub fn stop_and_wait(&mut self, timeout: Duration) {
+        self.poll_exit();
+
+        #[cfg(windows)]
+        {
+            let _ = timeout;
             let _ = self.stop();
-            for _ in 0..25 {
-                self.poll_exit();
-                if self.child.is_none() {
+        }
+
+        #[cfg(not(windows))]
+        {
+            let srv_running = self.is_running();
+            let sql_running = self.is_mysqld_running();
+            if !srv_running && !sql_running {
+                return;
+            }
+            if srv_running {
+                let _ = self.stop();
+            }
+
+            let start = Instant::now();
+            let deadline = start + timeout;
+            let mut sent_mysqld_term = false;
+            let mysqld_pattern = self
+                .server_dir
+                .as_ref()
+                .map(|d| escape_ere(&d.join("mysql/bin/mysqld").to_string_lossy()))
+                .unwrap_or_else(|| "mysql/bin/mysqld".to_owned());
+
+            if !srv_running && sql_running {
+                pkill_pattern_user("-TERM", &mysqld_pattern);
+                sent_mysqld_term = true;
+            }
+
+            while Instant::now() < deadline {
+                let srv_alive = self.is_running();
+                let sql_alive = self.is_mysqld_running();
+                if !srv_alive && !sql_alive {
                     return;
                 }
-                thread::sleep(Duration::from_millis(120));
+                if !srv_alive && sql_alive && !sent_mysqld_term && start.elapsed() >= Duration::from_millis(1200) {
+                    pkill_pattern_user("-TERM", &mysqld_pattern);
+                    sent_mysqld_term = true;
+                }
+                thread::sleep(Duration::from_millis(100));
             }
+
+            // Timeout erreicht: hängende Prozesse hart beenden, damit kein Binary gesperrt bleibt.
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            } else if self.is_running() {
+                pkill_exact_user("-KILL", "arcantia-server");
+            }
+            if self.is_mysqld_running() {
+                if !sent_mysqld_term {
+                    pkill_pattern_user("-TERM", &mysqld_pattern);
+                    thread::sleep(Duration::from_millis(400));
+                }
+                if self.is_mysqld_running() {
+                    pkill_pattern_user("-KILL", &mysqld_pattern);
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+
+    pub fn stop_on_exit(&mut self) {
+        if self.child.is_some() {
+            self.stop_and_wait(Duration::from_secs(5));
         }
     }
 }
 
+fn is_local_server_listening() -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], arcantia_protocol::DEFAULT_PORT).into();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok()
+}
+
 #[cfg(not(windows))]
-fn cleanup_orphan_mysqld(server_dir: &Path) {
-    let pattern = server_dir.join("mysql/bin/mysqld").to_string_lossy().into_owned();
-    let has_orphan = Command::new("pgrep")
-        .args(["-f", &pattern])
+pub(crate) fn current_uid_str() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        return Some(meta.uid().to_string());
+    }
+    let out = Command::new("id").arg("-u").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn escape_ere(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn proc_has_user_exe(target_exe: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(self_meta) = std::fs::metadata("/proc/self") else {
+        return false;
+    };
+    let uid = self_meta.uid();
+    let target_canon = std::fs::canonicalize(target_exe).unwrap_or_else(|_| target_exe.to_path_buf());
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(meta) = std::fs::metadata(&proc_dir) else {
+            continue;
+        };
+        if meta.uid() != uid {
+            continue;
+        }
+        if let Ok(exe) = std::fs::read_link(proc_dir.join("exe")) {
+            let clean = exe
+                .to_str()
+                .and_then(|x| x.strip_suffix(" (deleted)"))
+                .map(PathBuf::from)
+                .unwrap_or(exe);
+            if clean == target_canon || clean == target_exe {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn pgrep_exact_user(proc_name: &str) -> bool {
+    let mut cmd = Command::new("pgrep");
+    if let Some(uid) = current_uid_str() {
+        cmd.args(["-u", &uid]);
+    }
+    cmd.args(["-x", proc_name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success());
-    if !has_orphan {
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+fn pkill_exact_user(sig_flag: &str, proc_name: &str) {
+    let mut cmd = Command::new("pkill");
+    cmd.arg(sig_flag);
+    if let Some(uid) = current_uid_str() {
+        cmd.args(["-u", &uid]);
+    }
+    let _ = cmd
+        .args(["-x", proc_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(windows))]
+fn pgrep_pattern_user(escaped_pattern: &str) -> bool {
+    let mut cmd = Command::new("pgrep");
+    if let Some(uid) = current_uid_str() {
+        cmd.args(["-u", &uid]);
+    }
+    cmd.args(["-f", escaped_pattern])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+fn pkill_pattern_user(sig_flag: &str, escaped_pattern: &str) {
+    let mut cmd = Command::new("pkill");
+    cmd.arg(sig_flag);
+    if let Some(uid) = current_uid_str() {
+        cmd.args(["-u", &uid]);
+    }
+    let _ = cmd
+        .args(["-f", escaped_pattern])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(windows))]
+fn cleanup_orphan_mysqld(server_dir: &Path) {
+    let mysqld_path = server_dir.join("mysql/bin/mysqld");
+    let escaped = escape_ere(&mysqld_path.to_string_lossy());
+    if !proc_has_user_exe(&mysqld_path) && !pgrep_pattern_user(&escaped) {
         return;
     }
-    let _ = Command::new("pkill").args(["-TERM", "-f", &pattern]).status();
+    pkill_pattern_user("-TERM", &escaped);
     for _ in 0..16 {
-        let still = Command::new("pgrep")
-            .args(["-f", &pattern])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !still {
+        if !proc_has_user_exe(&mysqld_path) && !pgrep_pattern_user(&escaped) {
             return;
         }
         thread::sleep(Duration::from_millis(200));
     }
-    let _ = Command::new("pkill").args(["-KILL", "-f", &pattern]).status();
+    pkill_pattern_user("-KILL", &escaped);
     thread::sleep(Duration::from_millis(300));
 }
 
@@ -222,15 +442,18 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R, shared: Arc<Mutex<
         for line in buf.lines().map_while(Result::ok) {
             let clean = strip_ansi(&line);
             if let Ok(mut s) = shared.lock() {
-                if clean.contains("Ctrl+C") || clean.contains("mapa do servidor publicado") || clean.contains("Portas") {
+                if clean.contains("Ctrl+C")
+                    || clean.contains("mapa do servidor publicado")
+                    || clean.contains("Portas")
+                {
                     s.ready = true;
                 }
-                if let Some(rest) = clean.split("Fingerprint").nth(1) {
-                    if let Some(fp) = rest.split(':').nth(1) {
-                        let fp = fp.trim();
-                        if fp.len() == 64 && fp.chars().all(|c| c.is_ascii_hexdigit()) {
-                            s.fingerprint = Some(fp.to_owned());
-                        }
+                if let Some(rest) = clean.split("Fingerprint").nth(1)
+                    && let Some(fp) = rest.split(':').nth(1)
+                {
+                    let fp = fp.trim();
+                    if fp.len() == 64 && fp.chars().all(|c| c.is_ascii_hexdigit()) {
+                        s.fingerprint = Some(fp.to_owned());
                     }
                 }
                 push(&mut s.logs, clean);
@@ -264,4 +487,19 @@ fn strip_ansi(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_regex_special_chars_in_paths() {
+        let raw = "/home/user/Games+Mods (v1.5)/[Arcantia]/mysql/bin/mysqld";
+        let esc = escape_ere(raw);
+        assert_eq!(
+            esc,
+            r"/home/user/Games\+Mods \(v1\.5\)/\[Arcantia\]/mysql/bin/mysqld"
+        );
+    }
 }

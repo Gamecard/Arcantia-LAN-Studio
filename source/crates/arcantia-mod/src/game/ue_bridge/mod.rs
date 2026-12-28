@@ -71,8 +71,13 @@ use crate::ue::{Engine, ObjectPtr, events, hooks, input, overlay};
 
 /// Intervalo entre buscas de telas (título, criador, carregamento) no GObjects (busca é cara).
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
-/// Por quanto tempo, depois de entrar, o personagem é solto se o jogo o prender em cutscene.
-const RELEASE_WINDOW: Duration = Duration::from_secs(120);
+/// Im `StoryMode::FreeCoop` wird eine direkt nach `NewGame(false)` anlaufende Intro-Cutscene nur
+/// innerhalb der ersten 20 s nach Welteintritt beendet — im `StoryMode::VanillaStory` niemals!
+const FREE_COOP_CINEMATIC_RELEASE_WINDOW: Duration = Duration::from_secs(20);
+/// Sitzungsweites Prüfintervall für hängengebliebene `IgnoreMoveInput`-/`MovingDisabledStack`-Sperren.
+const MOVE_UNLOCK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Prüfintervall für In-World-Schnellreisen über die Karte (`M`).
+const FAST_TRAVEL_PROBE_INTERVAL: Duration = Duration::from_millis(350);
 /// Até esta distância (cm) o chão já está carregado.
 const NEARBY: f32 = 3_000.0;
 /// Quanto esperamos uma tarefa agendada na game thread.
@@ -302,6 +307,23 @@ pub struct UeBridge {
     last_reported_level: Option<String>,
     /// v11 Stufe 3: Zielposition nach einem `PhoenixOpenLevel`-Dungeonwechsel auf Mitspielern.
     pending_level_arrival: Option<(String, Vec3, f32)>,
+    /// Aktiver Koop-Story-Modus (`FreeCoop` vs. `VanillaStory`).
+    story_mode: arcantia_protocol::StoryMode,
+    /// `true`, wenn dieser Client im `VanillaStory`-Modus aktuell Gruppenleiter ist.
+    is_story_leader: bool,
+    /// Wurde `set_story_mode` bereits mindestens einmal vom Server gesetzt?
+    story_role_initialized: bool,
+    /// Nach einem Leader-Wechsel `false -> true` aktuelles Level einmalig an den Server melden.
+    force_level_report_on_leader_switch: bool,
+    /// `true`, solange während `WorldPhase::InWorld` eine Karten-Schnellreise (`M`) / Ladescreen aktiv ist.
+    in_game_fast_travel: bool,
+    /// Letzte gedrosselte Schnellreise-Abfrage in `InWorld` (350 ms).
+    last_fast_travel_probe: Option<Instant>,
+    /// Letzte GObjects-Aktualisierung gecachter `LOADING_WIDGET`-Instanzen.
+    last_loading_widget_scan: Option<Instant>,
+    cached_loading_widgets: Vec<ObjectPtr>,
+    fast_travel_probe_active: Arc<AtomicBool>,
+    fast_travel_probe_pending: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for UeBridge {
@@ -373,6 +395,16 @@ impl UeBridge {
             last_level_poll: None,
             last_reported_level: None,
             pending_level_arrival: None,
+            story_mode: arcantia_protocol::StoryMode::default(),
+            is_story_leader: false,
+            story_role_initialized: false,
+            force_level_report_on_leader_switch: false,
+            in_game_fast_travel: false,
+            last_fast_travel_probe: None,
+            last_loading_widget_scan: None,
+            cached_loading_widgets: Vec::new(),
+            fast_travel_probe_active: Arc::new(AtomicBool::new(false)),
+            fast_travel_probe_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -624,6 +656,7 @@ impl UeBridge {
                 None => info!("personagem local saiu do mundo (carregamento de mapa?)"),
             }
             self.local_player = pawn;
+            entry::reset_cinematic_timer();
             // Personagem novo = mapa novo: a fase precisa ser conferida de novo.
             self.phase = WorldPhase::NotReady;
             self.last_probe = None;
@@ -717,30 +750,103 @@ impl UeBridge {
         Ok(())
     }
 
-    /// Logo depois de entrar o jogo pode prender o personagem numa cutscene da história.
-    fn release_from_cinematic(&mut self) {
-        if self
-            .entered_world
-            .is_none_or(|t| t.elapsed() > RELEASE_WINDOW)
-        {
+    /// Prüft gedrosselt (alle 350 ms) während `WorldPhase::InWorld`, ob eine Karten-Schnellreise (`M`)
+    /// über `FastTravelManager.IsFastTravelling()` oder `LOADING_WIDGET` aktiv ist.
+    /// Solange aktiv: `calls::mark_fast_travel()`; beim Übergang `true -> false`: alle gecachten
+    /// UObject-Pointer in `puppets`, `spell_fx` und `world_doors` invalidieren.
+    fn poll_in_world_fast_travel(&mut self) {
+        if self.phase != WorldPhase::InWorld || !hooks::is_installed() {
             return;
         }
-        let Some(player) = self.local_player else {
+        let now = Instant::now();
+        let should_probe = self
+            .last_fast_travel_probe
+            .is_none_or(|t| now.saturating_duration_since(t) >= FAST_TRAVEL_PROBE_INTERVAL);
+        if should_probe {
+            self.last_fast_travel_probe = Some(now);
+            if self
+                .last_loading_widget_scan
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500))
+            {
+                self.last_loading_widget_scan = Some(now);
+                self.cached_loading_widgets
+                    .retain(|w| self.engine.is_live(*w));
+                if self.cached_loading_widgets.is_empty() {
+                    self.cached_loading_widgets = self.widgets(entry::LOADING_WIDGET);
+                }
+            }
+            if !self
+                .fast_travel_probe_pending
+                .swap(true, Ordering::AcqRel)
+            {
+                let engine = Arc::clone(&self.engine);
+                let widgets = self.cached_loading_widgets.clone();
+                let active_flag = Arc::clone(&self.fast_travel_probe_active);
+                let pending_flag = Arc::clone(&self.fast_travel_probe_pending);
+                let (tx, rx) = mpsc::sync_channel(1);
+                hooks::run_on_game_thread(move || {
+                    let active = calls::query_in_game_fast_travel_now(&engine, &widgets);
+                    active_flag.store(active, Ordering::Release);
+                    pending_flag.store(false, Ordering::Release);
+                    let _ = tx.send(active);
+                });
+                let _ = rx.recv_timeout(Duration::from_millis(40));
+            }
+        }
+
+        let active = self.fast_travel_probe_active.load(Ordering::Acquire);
+        if active {
+            if !self.in_game_fast_travel {
+                info!("In-World-Schnellreise / Ladebildschirm erkannt");
+            }
+            self.in_game_fast_travel = true;
+            calls::mark_fast_travel();
+        } else if self.in_game_fast_travel {
+            self.in_game_fast_travel = false;
+            info!("In-World-Schnellreise beendet — leere UObject-Pointer-Caches");
+            self.puppets.on_fast_travel();
+            self.spell_fx.clear();
+            self.world_doors.clear();
+        }
+    }
+
+    /// Im `StoryMode::FreeCoop` wird eine direkt nach Welteintritt (<= 20 s) anlaufende Cutscene
+    /// abgebrochen (niemals im `StoryMode::VanillaStory`!). Unabhängig davon bleibt die Prüfung
+    /// auf hängengebliebene Bewegungs-Sperren (`reset_move_input_lock_now`) über die gesamte
+    /// Sitzung aktiv und löst nach jeder beendeten Cutscene sofort (sonst alle 2 s) klemmende Locks.
+    fn release_from_cinematic(&mut self) {
+        let Some(player) = self.local_player.filter(|p| self.engine.is_live(*p)) else {
             return;
         };
-        let held = read_checked::<u8>(player + phoenix::biped_player::offsets::IN_CINEMATIC);
-        if held.is_some_and(|b| b != 0)
-            && let Err(e) = self.on_game_thread("leave_cinematic", move |engine| {
-                entry::leave_cinematic_now(engine, player)
-            })
+        let in_cinematic =
+            read_checked::<u8>(player + phoenix::biped_player::offsets::IN_CINEMATIC)
+                .is_some_and(|b| b != 0);
+
+        if self.story_mode == arcantia_protocol::StoryMode::FreeCoop
+            && in_cinematic
+            && self
+                .entered_world
+                .is_some_and(|t| t.elapsed() <= FREE_COOP_CINEMATIC_RELEASE_WINDOW)
         {
-            debug!("cutscene não encerrada: {e:#}");
+            if let Err(e) = self.on_game_thread("leave_cinematic", move |engine| {
+                entry::leave_cinematic_now(engine, player)
+            }) {
+                debug!("cutscene não encerrada: {e:#}");
+            }
+            return;
         }
-        if !calls::in_fast_travel_window()
+
+        if self.was_in_cinematic && !in_cinematic {
+            self.last_move_unlock_check = None;
+        }
+
+        if !in_cinematic
+            && !calls::in_fast_travel_window()
+            && !self.in_game_fast_travel
             && self.controlled_pawn() == Some(player)
             && self
                 .last_move_unlock_check
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                .is_none_or(|t| t.elapsed() >= MOVE_UNLOCK_CHECK_INTERVAL)
         {
             self.last_move_unlock_check = Some(Instant::now());
             if let Err(e) = self.on_game_thread("reset_move_input_lock", move |engine| {
@@ -884,6 +990,7 @@ impl GameBridge for UeBridge {
             }
         }
         if phase == WorldPhase::InWorld {
+            self.poll_in_world_fast_travel();
             self.release_from_cinematic();
             self.clean_world();
         }
@@ -1011,6 +1118,7 @@ impl GameBridge for UeBridge {
         if self.phase != WorldPhase::InWorld {
             return None;
         }
+        self.poll_in_world_fast_travel();
         let actor = self.find_local_player()?;
         let pawn = self.controlled_pawn().filter(|p| self.engine.is_live(*p));
 
@@ -1023,47 +1131,56 @@ impl GameBridge for UeBridge {
         }
         self.was_in_cinematic = in_cinematic;
 
-        // Wenn der Spieler auf einem Besen (`AFlyingBroom`) oder Reittier sitzt, steuert der
-        // PlayerController das Reittier/den Besen, während `ABiped_Player` nur angehängt ist
-        // (dessen `RelativeLocation` wäre sonst nur das lokale Offset zum Besen!).
+        // Wenn der Spieler auf einem echten Besen (`AFlyingBroom`) oder echten Kreaturen-Reittier
+        // (`Thestral`/`Graphorn`/`Hippogriff`) sitzt, steuert der PlayerController das Reittier/den
+        // Besen. Alle anderen temporären UI-/Minispiel-Pawns (Field-Guide-/Zaubermenü-3D-Bühne auf
+        // `z = -58277`, Karte, Schlösserknacken, Teleskop) fallen normal auf `actor` (`ABiped_Player`
+        // in der echten Spielwelt) durch!
         if let Some(mount) = pawn.filter(|p| *p != actor) {
-            let now = Instant::now();
-            let position = actor_position(mount).or_else(|| actor_position(actor))?;
-            let root: usize = read_checked(mount + engine::actor::offsets::ROOT_COMPONENT)?;
-            let rotation: FRotator =
-                read_checked(root + engine::scene_component::offsets::RELATIVE_ROTATION)?;
-            let velocity = self.mount_velocity.update(now, position);
             let is_broom = calls::is_flying_broom(&self.engine, mount);
-            let (movement, mut flags) = if is_broom {
-                (
-                    arcantia_protocol::MovementMode::Fly,
-                    state_flags::FLYING | state_flags::ON_MOUNT,
-                )
+            let creature_mount = if is_broom {
+                None
             } else {
-                let mount_flag = calls::detect_creature_mount_flag(&self.engine, mount);
-                let (mount_mode, _) = self.local_movement(mount);
-                let mount_flying =
-                    EMovementMode(mount_mode) == EMovementMode::MOVE_Flying || velocity.z.abs() > 140.0;
-                let mut f = state_flags::ON_MOUNT | mount_flag;
-                let mv = if mount_flying {
-                    f |= state_flags::FLYING;
-                    arcantia_protocol::MovementMode::Fly
-                } else {
-                    arcantia_protocol::MovementMode::Mounted
-                };
-                (mv, f)
+                calls::detect_creature_mount_flag(&self.engine, mount)
             };
-            if in_cinematic {
-                flags |= state_flags::IN_CINEMATIC;
+            if is_broom || creature_mount.is_some() {
+                let now = Instant::now();
+                let position = actor_position(mount).or_else(|| actor_position(actor))?;
+                let root: usize = read_checked(mount + engine::actor::offsets::ROOT_COMPONENT)?;
+                let rotation: FRotator =
+                    read_checked(root + engine::scene_component::offsets::RELATIVE_ROTATION)?;
+                let velocity = self.mount_velocity.update(now, position);
+                let (movement, mut flags) = if is_broom {
+                    (
+                        arcantia_protocol::MovementMode::Fly,
+                        state_flags::FLYING | state_flags::ON_MOUNT,
+                    )
+                } else {
+                    let mount_flag = creature_mount.unwrap_or(0);
+                    let (mount_mode, _) = self.local_movement(mount);
+                    let mount_flying = EMovementMode(mount_mode) == EMovementMode::MOVE_Flying
+                        || velocity.z.abs() > 140.0;
+                    let mut f = state_flags::ON_MOUNT | mount_flag;
+                    let mv = if mount_flying {
+                        f |= state_flags::FLYING;
+                        arcantia_protocol::MovementMode::Fly
+                    } else {
+                        arcantia_protocol::MovementMode::Mounted
+                    };
+                    (mv, f)
+                };
+                if in_cinematic {
+                    flags |= state_flags::IN_CINEMATIC;
+                }
+                return Some(PlayerState {
+                    seq: 0,
+                    position,
+                    rotation: rot3(rotation),
+                    velocity,
+                    movement,
+                    flags,
+                });
             }
-            return Some(PlayerState {
-                seq: 0,
-                position,
-                rotation: rot3(rotation),
-                velocity,
-                movement,
-                flags,
-            });
         }
 
         let now = Instant::now();
@@ -1232,6 +1349,17 @@ impl GameBridge for UeBridge {
 
     fn set_story_mode(&mut self, mode: arcantia_protocol::StoryMode, is_leader: bool) {
         let vanilla = mode.is_vanilla();
+        let effective_leader = vanilla && is_leader;
+        let prev_effective_leader = self.is_story_leader;
+        self.story_mode = mode;
+        self.is_story_leader = effective_leader;
+        if !self.story_role_initialized {
+            self.story_role_initialized = true;
+        } else if !prev_effective_leader && effective_leader {
+            self.force_level_report_on_leader_switch = true;
+            self.last_reported_level = None;
+            self.last_level_poll = None;
+        }
         self.population.set_story_mode(vanilla, is_leader);
         let dropped = self.host_npcs.set_story_leader(vanilla, is_leader);
         if !dropped.is_empty() {
@@ -1247,9 +1375,10 @@ impl GameBridge for UeBridge {
             self.pending_scenerigs.clear();
             self.pending_level_arrival = None;
         }
-        if !is_leader {
+        if !effective_leader {
             self.pending_host_damage.clear();
             self.last_reported_level = None;
+            self.force_level_report_on_leader_switch = false;
         }
         info!(
             ?mode,
@@ -1328,7 +1457,11 @@ impl GameBridge for UeBridge {
     }
 
     fn poll_level_change(&mut self) -> Option<(String, Vec3, f32)> {
-        if self.phase != WorldPhase::InWorld || calls::in_fast_travel_window() {
+        if self.phase != WorldPhase::InWorld
+            || self.was_in_cinematic
+            || calls::in_fast_travel_window()
+            || self.in_game_fast_travel
+        {
             return None;
         }
         let now = Instant::now();
@@ -1338,9 +1471,12 @@ impl GameBridge for UeBridge {
         {
             return None;
         }
-        self.last_level_poll = Some(now);
         let actor = self.find_local_player()?;
         let pos = actor_position(actor)?;
+        if !pos.is_finite() || pos.distance(Vec3::ZERO) < 500.0 {
+            return None;
+        }
+        self.last_level_poll = Some(now);
         let root: usize = read_checked(actor + engine::actor::offsets::ROOT_COMPONENT)?;
         let rot: FRotator =
             read_checked(root + engine::scene_component::offsets::RELATIVE_ROTATION)?;
@@ -1350,17 +1486,21 @@ impl GameBridge for UeBridge {
             })
             .ok()
             .flatten()?;
-        if self
-            .last_reported_level
-            .as_deref()
-            .is_some_and(|prev| prev.eq_ignore_ascii_case(&level_name))
+        let force_report = std::mem::take(&mut self.force_level_report_on_leader_switch);
+        if !force_report
+            && self
+                .last_reported_level
+                .as_deref()
+                .is_some_and(|prev| prev.eq_ignore_ascii_case(&level_name))
         {
             return None;
         }
         let first_report = self.last_reported_level.is_none();
         self.last_reported_level = Some(level_name.clone());
-        // Beim allerersten Auslesen auf `"Overland"` keinen unnötigen Wechsel melden.
-        if first_report && level_name.eq_ignore_ascii_case("Overland") {
+        // Beim allerersten Auslesen auf `"Overland"` keinen unnötigen Wechsel melden
+        // (außer wenn `is_leader` von `false` auf `true` gewechselt ist, damit
+        // `story.current_level` auf dem Server sofort synchronisiert wird).
+        if !force_report && first_report && level_name.eq_ignore_ascii_case("Overland") {
             return None;
         }
         Some((level_name, pos, rot.yaw))
@@ -1400,6 +1540,19 @@ impl GameBridge for UeBridge {
             });
         } else {
             let _ = self.teleport_local(position, yaw);
+        }
+    }
+
+    fn reset_reconnect_caches(&mut self) {
+        let _ = self.host_npcs.reset();
+        self.pending_host_despawn.clear();
+        if let Ok(mut m) = self.missions.lock() {
+            m.reset_leader_export_cache();
+        }
+        self.last_reported_level = None;
+        self.last_level_poll = None;
+        if self.is_story_leader {
+            self.force_level_report_on_leader_switch = true;
         }
     }
 
@@ -1475,10 +1628,14 @@ impl GameBridge for UeBridge {
                 .unwrap_or_default();
             if !batches.is_empty() {
                 let missions_arc = Arc::clone(&self.missions);
+                let missions_for_gt = Arc::clone(&self.missions);
                 let clone_for_retry = batches.clone();
                 let applied = self
                     .on_game_thread("apply_story_missions", move |engine| {
-                        missions::apply_story_deltas_now(engine, actor, &batches)
+                        let Ok(mut m) = missions_for_gt.lock() else {
+                            return Ok(false);
+                        };
+                        m.apply_story_deltas_now(engine, actor, &batches)
                     })
                     .unwrap_or(false);
                 if !applied
@@ -1519,19 +1676,25 @@ impl GameBridge for UeBridge {
             }
 
             if !self.pending_hermes.is_empty() {
-                let hermes_batch: Vec<_> = self.pending_hermes.drain(..).collect();
-                let _ = self.on_game_thread("trigger_hermes_events", move |engine| {
-                    hermes::trigger_events_now(engine, actor, &hermes_batch);
-                    Ok(())
-                });
+                let hermes_batch = std::mem::take(&mut self.pending_hermes);
+                let prepared = hermes::prepare_remote_events(&self.engine, actor, hermes_batch);
+                if !prepared.is_empty() {
+                    let _ = self.on_game_thread("trigger_hermes_events", move |engine| {
+                        hermes::trigger_prepared_events_now(engine, actor, &prepared);
+                        Ok(())
+                    });
+                }
             }
 
             if !self.pending_scenerigs.is_empty() {
-                let sr_batch: Vec<_> = self.pending_scenerigs.drain(..).collect();
-                let _ = self.on_game_thread("trigger_scenerig_events", move |engine| {
-                    scenerig::trigger_events_now(engine, actor, &sr_batch);
-                    Ok(())
-                });
+                let sr_batch = std::mem::take(&mut self.pending_scenerigs);
+                let prepared = scenerig::prepare_remote_events(&self.engine, actor, &sr_batch);
+                if !prepared.is_empty() {
+                    let _ = self.on_game_thread("trigger_scenerig_events", move |engine| {
+                        scenerig::trigger_prepared_events_now(engine, actor, &prepared);
+                        Ok(())
+                    });
+                }
             }
 
             if self
@@ -1557,6 +1720,19 @@ impl GameBridge for UeBridge {
     }
 
     fn on_world_unloaded(&mut self) {
+        self.local_player = None;
+        self.root_level = None;
+        self.in_game_fast_travel = false;
+        self.last_fast_travel_probe = None;
+        self.last_loading_widget_scan = None;
+        self.cached_loading_widgets.clear();
+        self.fast_travel_probe_active
+            .store(false, Ordering::Release);
+        entry::reset_cinematic_timer();
+        if self.installs.input {
+            input::set_capture(false);
+            input::set_digit_capture(false);
+        }
         self.puppets.world_unloaded();
         self.population.world_unloaded();
         self.pending_host_despawn.extend(self.host_npcs.reset());
@@ -2147,9 +2323,7 @@ impl GameBridge for UeBridge {
     fn poll_host_npcs(&mut self) -> HostNpcDelta {
         let mut delta = HostNpcDelta::default();
         if !self.pending_host_despawn.is_empty() {
-            delta
-                .despawned
-                .extend(self.pending_host_despawn.drain(..));
+            delta.despawned.append(&mut self.pending_host_despawn);
         }
         if !self.host_npcs.is_enabled() {
             return delta;

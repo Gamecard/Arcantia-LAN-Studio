@@ -85,6 +85,9 @@ impl Host {
             None => warn!("certificado TLS com algoritmo de assinatura não reconhecido"),
         }
         let keys = DataKey::load_or_create(&config.data_dir.join("keys").join("master.key"))?;
+        let admin_token = crate::local_admin::load_or_create_admin_token(
+            &config.data_dir.join("keys").join("admin.token"),
+        )?;
         let (store, mysql) = open_database(&config).await?;
         info!("banco de dados pronto (migrações aplicadas)");
 
@@ -128,6 +131,7 @@ impl Host {
             server.world_handle(),
             config.gameplay.starting_gold,
             config.gameplay.max_level,
+            admin_token,
         );
 
         Ok(Self {

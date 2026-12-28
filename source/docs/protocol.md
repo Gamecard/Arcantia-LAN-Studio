@@ -1,6 +1,6 @@
-# Protocolo de rede (versão 8)
+# Protocolo de rede (versão 11)
 
-Fonte da verdade: `crates/arcantia-protocol` (`PROTOCOL_VERSION = 8`). Este documento acompanha o código.
+Fonte da verdade: `crates/arcantia-protocol` (`PROTOCOL_VERSION = 11`). Este documento acompanha o código.
 
 ## Dois canais, dois transportes
 
@@ -80,7 +80,7 @@ sequenceDiagram
     M->>S: QUIC + TLS (fingerprint) → stream de controle
     M->>S: Hello { protocol_version, client_version, session_token }
     alt aceito
-        S->>M: Welcome { player_id, character, players (até 100), rules, vitals, inventory, spells, world_time }
+        S->>M: Welcome { player_id, character, players (até 20), rules, vitals, inventory, spells, world_time, spell_slots, has_game_state, party_story }
         S->>M: PlayerJoined × (restante da lista de jogadores online)
         S->>M: ChatHistory (últimas mensagens do chat, se houver)
         S-->>Outros: PlayerJoined
@@ -126,12 +126,21 @@ O servidor descobre **quem é o jogador pelo token**. Apelido, casa, visual e po
 | `InteractObject { object }` (v6) | usar um objeto do mapa (porta, baú, ponto de viagem); o servidor confere distância, chave, nível e estado |
 | `TravelTo { waypoint }` (v6) | viagem rápida para um ponto já descoberto (`validate::content_id`); resposta `Teleported` ou `Notice` |
 | `MapExport { request, objects, done }` (v6) | resposta a `MapExportRequest`, em pedaços de até `MAP_EXPORT_CHUNK_MAX` = 256 `NativeObject` (`validate::native_object`); `done` no último |
+| `HostNpcsSpawned(Vec<EntityInfo>)` / `HostNpcsDespawned(Vec<EntityId>)` (v7) | Spiegelung lokaler Welt-NPCs / Story-Gegner (`HOST_NPC_ID_BASE..MAP_ENTITY_BASE`) durch den Gruppenleiter/Host |
+| `UpdateOutfit(CharacterOutfit)` (v8) | getragene Kleidung / Transmog-Teile des Spielers (`validate::character_outfit`, bis zu 24 Slots) |
+| `UpdateSpellSlots(Vec<SavedSpellSlot>)` (v9) | 4×4-Zauberleisten-Belegung des Spielers zur Persistenz in MySQL (`validate::spell_slots`) |
+| `GameStateChunk { transfer_id, chunk_index, total_chunks, total_len, sha256, data }` (v9) | 64-KiB-Chunks des zlib-komprimierten Hogwarts-Legacy-In-Memory-Spielstands (`validate::game_state_chunk`) |
+| `ReportStoryDelta(StoryDelta)` (v10) | Missions-, Lock- und Stat-Fortschritt des Vanilla-Story-Gruppenleiters (`validate::story_delta`) |
+| `UpdateHostNpcVitals(Vec<HostNpcVitals>)` (v11) | Lebenspunkte-Updates für gespiegelte Story-Gegner (`validate::host_npc_vitals`) |
+| `ReportHermesEvent(HermesEvent)` (v11) | Rätsel-/Schalter-Trigger im Vanilla-Story-Koop (`validate::hermes_event`) |
+| `ReportSceneRig(SceneRigEvent)` (v11) | Welt-`SceneRig`-Auslösung ohne Cutscene-Kamera (`validate::scenerig_event`) |
+| `ReportLevelChange { level_name, position, yaw }` (v11) | Persistent-Level-/Dungeon-Wechsel des Gruppenleiters (`validate::level_change`) |
 
 ### Servidor → cliente (controle)
 
 | Variante | Quando |
 |---|---|
-| `Welcome(Welcome)` | `Hello` aceito: id, apelido, nome/MOTD, tick, até 100 jogadores online (o resto vem em seguida como `PlayerJoined`), **personagem do banco**, **regras**; v3: `vitals`, `level`, `experience`, `inventory`, `spells` (feitiços do servidor) e `world_time`; v5: `game_unlocks` (travas do jogo que o mod abre: nomes ou padrões com `*` e `!`, `validate::game_unlock`) |
+| `Welcome(Welcome)` | `Hello` aceito: id, apelido, nome/MOTD, tick, até 20 jogadores online (o resto vem em seguida como `PlayerJoined`), **personagem do banco**, **regras**; v3: `vitals`, `level`, `experience`, `inventory`, `spells` (feitiços do servidor) e `world_time`; v5: `game_unlocks`; v8: `PlayerInfo.outfit`; v9: `spell_slots`, `has_game_state`; v10: `party_story` |
 | `Rejected(RejectReason)` | `VersionMismatch`, `ServerFull`, `InvalidSession`, `Banned`, `NoCharacter`, `ProtocolViolation` |
 | `Status(ServerStatus)` | resposta a `StatusRequest` |
 | `PlayerJoined` / `PlayerLeft` / `PlayerUpdated` | mudanças na lista de jogadores online (nome, casa, visual) |
@@ -160,6 +169,14 @@ O servidor descobre **quem é o jogador pelo token**. Apelido, casa, visual e po
 | `ZoneChanged(Option<ZoneInfo>)` (v6) | entrou numa zona (`Some`) ou saiu de todas (`None`) |
 | `MapExportRequest { request, radius }` (v6) | o editor pede os objetos nativos em volta do jogador (raio em cm) |
 | `ChatHistory(Vec<ChatEntry>)` (v4) | logo depois da entrada: até `CHAT_HISTORY_MAX = 100` mensagens, da mais antiga para a mais nova. `ChatEntry { nickname, text, sent_at }` (segundos UNIX) não tem `PlayerId`: o autor pode nem estar online |
+| `PlayerOutfit { player_id, outfit }` (v8) | Outfit-/Transmog-Update eines Mitspielers |
+| `GameStateChunk { transfer_id, chunk_index, total_chunks, total_len, sha256, data }` (v9) | Download des gespeicherten (bzw. Story-gemergten) Vollspielstands beim Login |
+| `PartyStoryUpdated(PartyStoryState)` (v10) | Modus-, Gruppenleiter- oder Missionslisten-Update für alle Spieler |
+| `ApplyStoryDelta(StoryDelta)` (v10) | anzuwendendes Missions-/Lock-/Stat-Delta für Story-Mitspieler |
+| `ApplyHostNpcDamage { entity, amount, attacker }` (v11) | Mitspieler-Schaden, den der Gruppenleiter am echten UE4-Gegner anwendet |
+| `TriggerHermesEvent(HermesEvent)` (v11) | weitergeleitetes `Hermes`-Rätsel-Event im 45-m-Umkreis |
+| `TriggerSceneRig(SceneRigEvent)` (v11) | weitergeleitetes Welt-`SceneRigEvent` im 55-m-Umkreis |
+| `ChangeLevel { level_name, position, yaw, reason }` (v11) | automatischer Persistent-Level-/Dungeon-Nachzug für Mitspieler |
 
 ### Regras do servidor (`ServerRules`)
 
@@ -252,8 +269,9 @@ servidor é a fonte de verdade**; o mod materializa e obedece.
 ### Datagramas
 
 - `ClientDatagram::State(PlayerState)`: `seq` crescente, posição, rotação e velocidade (cm, graus, cm/s),
-  `MovementMode` e `flags` (`state_flags::*`). O servidor descarta `seq` antigo e estados inválidos
+  `MovementMode` e `flags` (`state_flags::*`, inkl. `IN_CINEMATIC` ab v11). O servidor descarta `seq` antigo e estados inválidos
   (`validate::player_state`).
+- `ClientDatagram::HostNpcStates(EntitySnapshot)` (v7): laufende Positionen/Aktionen gespiegelter Welt-NPCs vom Gruppenleiter/Host (mit monoton steigendem `tick`).
 - `ServerDatagram::Snapshot { tick, players }`: até 16 jogadores por datagrama. Com mais jogadores
   visíveis, vários datagramas no mesmo tick.
 - `ServerDatagram::Entities { tick, entities }` (v3): posição, direção e `EntityAction` das criaturas/NPCs
@@ -263,9 +281,9 @@ servidor é a fonte de verdade**; o mod materializa e obedece.
 
 O servidor é um **mundo único** (até 1000 jogadores por padrão, configurável), sem salas.
 
-- A **lista de jogadores online** (`PlayerInfo`: nome, casa e visual) é global e muda pouco: chega pelo
-  `Welcome` mais os `PlayerJoined` seguintes, e depois por eventos. O `Welcome` leva no máximo 100
-  jogadores para caber num quadro de controle mesmo com o servidor cheio.
+- A **lista de jogadores online** (`PlayerInfo`: nome, casa, visual e `outfit`) é global e muda pouco: chega pelo
+  `Welcome` mais os `PlayerJoined` seguintes, e depois por eventos. O `Welcome` leva no máximo 20
+  jogadores para caber com folga em `MAX_FRAME_SIZE` (256 KiB) mesmo com `CharacterOutfit` completo.
 - O **estado a cada tick** (snapshots) é filtrado: cada jogador recebe só quem está a até
   `view_distance` cm, no máximo `max_visible_players`, com os mais próximos primeiro. O cálculo usa
   uma grade espacial (`world/interest.rs`). Isso mantém a banda por jogador constante com 1000 online.

@@ -55,13 +55,15 @@ mod dll {
     #[unsafe(no_mangle)]
     #[allow(non_snake_case)]
     extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
-        if reason == DLL_PROCESS_ATTACH {
-            // SAFETY: `module` é o handle desta DLL, fornecido pelo loader.
-            unsafe { DisableThreadLibraryCalls(module) };
-            let _ = std::thread::Builder::new()
-                .name("arcantia-runtime".into())
-                .spawn(crate::runtime::run_guarded);
-        }
+        let _ = std::panic::catch_unwind(|| {
+            if reason == DLL_PROCESS_ATTACH {
+                // SAFETY: `module` é o handle desta DLL, fornecido pelo loader.
+                unsafe { DisableThreadLibraryCalls(module) };
+                let _ = std::thread::Builder::new()
+                    .name("arcantia-runtime".into())
+                    .spawn(crate::runtime::run_guarded);
+            }
+        });
         TRUE
     }
 }

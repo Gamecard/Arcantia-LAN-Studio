@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arcantia_protocol::{
-    Actor, DoorState, EntityId, EntityKind, Gender, House, Inventory, ItemStack, MapObjectId,
-    PlayerId, PvpMode, ServerMessage, Vec3, Weather, validate,
+    Actor, DoorState, EntityId, EntityKind, Gender, HOST_NPC_ID_BASE, House, Inventory, ItemStack,
+    MOD_ENTITY_BASE as PROTO_MOD_ENTITY_BASE, MapObjectId, PlayerId, PvpMode, ServerMessage, Vec3,
+    Weather, validate,
 };
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -31,7 +32,7 @@ pub const CHAT_DECISION_SECS: f64 = 0.5;
 /// Criaturas/NPCs criados por mods ao mesmo tempo (soma de todos os mods).
 pub const MAX_MOD_ENTITIES: usize = 500;
 /// Primeiro id das entidades criadas por mods. As de `content/` começam em 1.
-pub const MOD_ENTITY_BASE: EntityId = 1_000_000;
+pub const MOD_ENTITY_BASE: EntityId = PROTO_MOD_ENTITY_BASE;
 /// Linhas numa única mensagem de mod.
 pub const MAX_MESSAGE_LINES: usize = 12;
 /// Tamanho do motivo mostrado ao jogador (item recebido, expulsão).
@@ -195,6 +196,7 @@ pub struct ModSink {
     tx: mpsc::Sender<ModEvent>,
     dropped: Arc<AtomicU64>,
     chat_filter: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl ModSink {
@@ -204,8 +206,13 @@ impl ModSink {
             tx,
             dropped: Arc::default(),
             chat_filter: Arc::default(),
+            paused: Arc::default(),
         };
         (sink, rx)
+    }
+
+    pub(super) fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
     }
 
     /// Nunca espera: com a fila cheia (ou sem ninguém ouvindo) descarta, conta e devolve `false`.
@@ -223,6 +230,7 @@ impl ModSink {
 pub struct ModSinkControl {
     dropped: Arc<AtomicU64>,
     chat_filter: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl ModSinkControl {
@@ -230,6 +238,7 @@ impl ModSinkControl {
         Self {
             dropped: sink.dropped.clone(),
             chat_filter: sink.chat_filter.clone(),
+            paused: sink.paused.clone(),
         }
     }
 
@@ -241,6 +250,11 @@ impl ModSinkControl {
     /// Algum mod ouve o chat: as mensagens passam por ele antes de serem distribuídas.
     pub fn set_chat_filter(&self, on: bool) {
         self.chat_filter.store(on, Ordering::Relaxed);
+    }
+
+    /// `true`, solange Sandbox-Mods im `VanillaStory`-Modus pausiert sind.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 }
 
@@ -460,6 +474,9 @@ impl World {
     }
 
     pub(super) fn emit(&self, event: ModEvent) -> bool {
+        if self.story.mode.is_vanilla() {
+            return false;
+        }
         self.mods.as_ref().is_some_and(|m| m.send(event))
     }
 
@@ -499,6 +516,17 @@ impl World {
         let Some(command) = text.strip_prefix(self.config.mods.command_prefix.as_str()) else {
             return false;
         };
+        if self.story.mode.is_vanilla() {
+            if self.players.contains_key(&player_id) {
+                self.send(
+                    player_id,
+                    ServerMessage::Notice {
+                        text: "[Story-Koop] Sandbox-Mods/Koop-Quests sind während der Vanilla-Hauptstory pausiert (/story aus). :: en: [Story Co-op] Sandbox mods/co-op quests are paused during the Vanilla main story (/story off).".into(),
+                    },
+                );
+            }
+            return true;
+        }
         let Some(player) = self.player_view(player_id) else {
             return false;
         };
@@ -735,7 +763,7 @@ impl World {
                 ModReply::Entity(found.map(|i| entity_view(&self.entities[i])))
             }
             ModAction::RemoveEntity { entity: id, owner } => {
-                if !(MOD_ENTITY_BASE..super::map::MAP_ENTITY_BASE).contains(&id) {
+                if !(MOD_ENTITY_BASE..HOST_NPC_ID_BASE).contains(&id) {
                     return Err("só dá para remover criaturas e NPCs criados por mods".into());
                 }
                 let Some(idx) = self.entity_index(id) else {
@@ -872,7 +900,14 @@ impl World {
         };
         // Nunca reaproveitado: um mod com um id antigo não alcança a entidade de outro.
         let id = self.next_mod_entity;
-        self.next_mod_entity = id.checked_add(1).ok_or("acabaram os ids de entidade")?;
+        if !(MOD_ENTITY_BASE..HOST_NPC_ID_BASE).contains(&id) {
+            return Err("acabaram os ids de entidade".into());
+        }
+        let next = id.checked_add(1).ok_or("acabaram os ids de entidade")?;
+        if next > HOST_NPC_ID_BASE {
+            return Err("acabaram os ids de entidade".into());
+        }
+        self.next_mod_entity = next;
         // Nas entidades de mods, `spawn_id` guarda o dono (id do mod), conferido no `RemoveEntity`.
         let entity = Entity::new(id, Arc::new(profile), owner, position, yaw, respawn_secs);
         let view = entity_view(&entity);
@@ -1015,5 +1050,27 @@ mod tests {
         assert!(message_lines(" \n").is_err());
         assert!(message_lines(&"x\n".repeat(MAX_MESSAGE_LINES + 1)).is_err());
         assert!(message_lines(&"x".repeat(validate::CHAT_MAX + 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn mod_entity_ids_stay_strictly_below_host_npc_base() {
+        let mut w = world();
+        w.next_mod_entity = HOST_NPC_ID_BASE - 1;
+        let last = w
+            .spawn_mod_entity("rato", Vec3::new(10.0, 20.0, 0.0), 0.0, false, "a")
+            .unwrap();
+        assert_eq!(last.id, HOST_NPC_ID_BASE - 1);
+        assert!(
+            w.spawn_mod_entity("rato", Vec3::new(10.0, 20.0, 0.0), 0.0, false, "a")
+                .is_err(),
+            "Mod-Entitäten dürfen niemals in HOST_NPC_ID_BASE hineinreichen"
+        );
+        assert!(
+            w.mod_action(ModAction::RemoveEntity {
+                entity: HOST_NPC_ID_BASE,
+                owner: "a".into(),
+            })
+            .is_err()
+        );
     }
 }

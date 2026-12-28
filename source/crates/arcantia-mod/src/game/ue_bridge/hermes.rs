@@ -36,8 +36,9 @@ const HERMES_CLASS: &str = "Hermes.HermesBPLibrary";
 const QUEUE_MAX: usize = 64;
 const MAX_EVENTS_PER_SEC: u32 = 12;
 const DEDUP_WINDOW: Duration = Duration::from_millis(750);
-const OWNED_SEARCH_RADIUS_CM: f32 = 4_500.0;
-const OWNED_MAX_TARGETS: usize = 6;
+/// Räumlicher Suchradius (8 m = 800 cm) für `HermesExecuteOwned*`-Ziel-Actors, damit nur exakt
+/// das betroffene Rätsel-Objekt angesteuert wird (niemals Nachbarräume oder positionslose Manager).
+const OWNED_SEARCH_RADIUS_CM: f32 = 800.0;
 
 pub(super) const HERMES_EXEC_ALL_EVENT: FunctionRef = FunctionRef {
     full_name: "Function Hermes.HermesBPLibrary.HermesExecuteAllEvent",
@@ -425,13 +426,73 @@ pub(super) fn drain_events(engine: &Engine) -> Vec<HermesEvent> {
     out
 }
 
-/// Spielt vom Server empfangene [`HermesEvent`]s auf der Game-Thread mit aktivem Echo-Schutz ab.
-pub(super) fn trigger_events_now(
+/// Außerhalb der Game-Thread voraufgelöstes `Hermes`-Event für [`trigger_prepared_events_now`].
+#[derive(Debug, Clone)]
+pub(super) enum PreparedHermes {
+    /// Zielgebundenes Event (`ev.owned_class.is_some()`): feuert ausschließlich `HermesExecuteOwned*`
+    /// auf das 1 nächstgelegene Objekt mit echter Weltposition innerhalb von `<= 800.0` cm.
+    Owned {
+        event: HermesEvent,
+        target: (ObjectPtr, (u32, u32)),
+        actor_class: ObjectPtr,
+    },
+    /// Globales Event (`ev.owned_class.is_none()`): feuert `HermesExecuteAll*`.
+    All {
+        event: HermesEvent,
+    },
+}
+
+/// Löst Ziel-Actors für eingehende [`HermesEvent`]s **außerhalb** der Game-Thread zu verifizierten
+/// `(ObjectPtr, (u32, u32))`-Paaren auf (0 `GObjects`-Scans auf der Game-Thread!).
+pub(super) fn prepare_remote_events(
     engine: &Engine,
     local_player: ObjectPtr,
-    events: &[HermesEvent],
-) {
+    events: Vec<HermesEvent>,
+) -> Vec<PreparedHermes> {
     if events.is_empty() || calls::in_fast_travel_window() || !engine.is_live(local_player) {
+        return Vec::new();
+    }
+    let any_owned = events.iter().any(|ev| ev.owned_class.is_some());
+    let actor_class_and_list = if any_owned {
+        engine
+            .find_class(engine::actor::FULL_NAME)
+            .map(|cls| (cls, engine.instances_of(cls)))
+    } else {
+        None
+    };
+    let local_pos = actor_world_pos(local_player);
+    let mut out = Vec::with_capacity(events.len());
+
+    for ev in events {
+        if let Some(ref cls_name) = ev.owned_class {
+            let Some((actor_class, ref actors)) = actor_class_and_list else {
+                continue;
+            };
+            let Some(origin) = ev.position.or(local_pos) else {
+                continue;
+            };
+            if let Some(target) = find_nearest_owned_target(actors, engine, cls_name, origin) {
+                out.push(PreparedHermes::Owned {
+                    event: ev,
+                    target,
+                    actor_class,
+                });
+            }
+        } else {
+            out.push(PreparedHermes::All { event: ev });
+        }
+    }
+    out
+}
+
+/// Spielt vorab aufgelöste [`PreparedHermes`]-Events auf der Game-Thread mit aktivem Echo-Schutz
+/// und reiner O(1)-Zielprüfung (`is_live` + `object_name` + `is_a`) ab.
+pub(super) fn trigger_prepared_events_now(
+    engine: &Engine,
+    local_player: ObjectPtr,
+    prepared: &[PreparedHermes],
+) {
+    if prepared.is_empty() || calls::in_fast_travel_window() || !engine.is_live(local_player) {
         return;
     }
     let Ok(hermes_cdo) = calls::cdo(engine, HERMES_CLASS) else {
@@ -439,20 +500,26 @@ pub(super) fn trigger_events_now(
     };
     let _guard = RemoteHermesGuard::enter();
 
-    for ev in events {
-        let name_ue = UeString::new(&ev.name);
-        let param_ue = ev.param.as_deref().map(UeString::new);
-
-        // 1. Falls das Event auf einem konkreten Welt-Objekt (`owned_class`) ausgelöst wurde,
-        //    alle passenden nahen Instanzen im 45-m-Radius ebenfalls gezielt ansteuern.
-        if let Some(ref cls_name) = ev.owned_class {
-            let origin = ev.position.or_else(|| actor_world_pos(local_player));
-            let targets = find_nearby_owned_targets(engine, cls_name, origin);
-            for target in targets {
-                if let Some(ref p_ue) = param_ue {
+    for item in prepared {
+        match item {
+            PreparedHermes::Owned {
+                event: ev,
+                target: (target_ptr, expected_name),
+                actor_class,
+            } => {
+                if !engine.is_live(*target_ptr)
+                    || calls::object_name(*target_ptr) != Some(*expected_name)
+                    || !engine.is_live(*actor_class)
+                    // SAFETY: `*target_ptr` und `*actor_class` sind geprüft lebendig.
+                    || !unsafe { engine.is_a(*target_ptr, *actor_class) }
+                {
+                    continue;
+                }
+                let name_ue = UeString::new(&ev.name);
+                if let Some(p_ue) = ev.param.as_deref().map(UeString::new) {
                     if let Ok(mut f) = engine.frame(&HERMES_EXEC_OWNED_FSTRING)
                         && f.set("Name", name_ue.as_fstring()).is_ok()
-                        && f.set("Owner", target).is_ok()
+                        && f.set("Owner", *target_ptr).is_ok()
                         && f.set("Caller", local_player).is_ok()
                         && f.set("String", p_ue.as_fstring()).is_ok()
                     {
@@ -461,56 +528,62 @@ pub(super) fn trigger_events_now(
                     }
                 } else if let Ok(mut f) = engine.frame(&HERMES_EXEC_OWNED_EVENT)
                     && f.set("Name", name_ue.as_fstring()).is_ok()
-                    && f.set("Owner", target).is_ok()
+                    && f.set("Owner", *target_ptr).is_ok()
                     && f.set("Caller", local_player).is_ok()
                 {
                     // SAFETY: Game-Thread, CDO & Ziel-Actor geprüft live, RemoteHermesGuard aktiv.
                     unsafe { engine.invoke(hermes_cdo, &mut f) };
                 }
+                debug!(
+                    name = %ev.name,
+                    param = ?ev.param,
+                    owned_class = ?ev.owned_class,
+                    "Remote-Hermes-Owned-Event lokal auf nächstem Ziel ausgelöst"
+                );
+            }
+            PreparedHermes::All { event: ev } => {
+                let name_ue = UeString::new(&ev.name);
+                if let Some(p_ue) = ev.param.as_deref().map(UeString::new) {
+                    if let Ok(mut f) = engine.frame(&HERMES_EXEC_ALL_FSTRING)
+                        && f.set("Name", name_ue.as_fstring()).is_ok()
+                        && f.set("Caller", local_player).is_ok()
+                        && f.set("String", p_ue.as_fstring()).is_ok()
+                    {
+                        // SAFETY: Game-Thread, statische Methode auf CDO, RemoteHermesGuard aktiv.
+                        unsafe { engine.invoke(hermes_cdo, &mut f) };
+                    }
+                } else if let Ok(mut f) = engine.frame(&HERMES_EXEC_ALL_EVENT)
+                    && f.set("Name", name_ue.as_fstring()).is_ok()
+                    && f.set("Caller", local_player).is_ok()
+                {
+                    // SAFETY: Game-Thread, statische Methode auf CDO, RemoteHermesGuard aktiv.
+                    unsafe { engine.invoke(hermes_cdo, &mut f) };
+                }
+                debug!(
+                    name = %ev.name,
+                    param = ?ev.param,
+                    "Remote-Hermes-All-Event lokal ausgelöst"
+                );
             }
         }
-
-        // 2. Globale Listener (`HermesExecuteAll*`) benachrichtigen.
-        if let Some(ref p_ue) = param_ue {
-            if let Ok(mut f) = engine.frame(&HERMES_EXEC_ALL_FSTRING)
-                && f.set("Name", name_ue.as_fstring()).is_ok()
-                && f.set("Caller", local_player).is_ok()
-                && f.set("String", p_ue.as_fstring()).is_ok()
-            {
-                // SAFETY: Game-Thread, statische Methode auf CDO, RemoteHermesGuard aktiv.
-                unsafe { engine.invoke(hermes_cdo, &mut f) };
-            }
-        } else if let Ok(mut f) = engine.frame(&HERMES_EXEC_ALL_EVENT)
-            && f.set("Name", name_ue.as_fstring()).is_ok()
-            && f.set("Caller", local_player).is_ok()
-        {
-            // SAFETY: Game-Thread, statische Methode auf CDO, RemoteHermesGuard aktiv.
-            unsafe { engine.invoke(hermes_cdo, &mut f) };
-        }
-
-        debug!(
-            name = %ev.name,
-            param = ?ev.param,
-            owned_class = ?ev.owned_class,
-            "Remote-Hermes-Event lokal ausgelöst"
-        );
     }
 }
 
-fn find_nearby_owned_targets(
+/// Sucht außerhalb der Game-Thread **nur das 1 nächstgelegene** Objekt der Klasse `class_short`
+/// mit echtem `actor_world_pos` innerhalb von `<= 800.0` cm (8 m). Actors ohne Weltposition werden
+/// strikt übersprungen (niemals Distanz `0.0` annehmen!).
+fn find_nearest_owned_target(
+    actors: &[ObjectPtr],
     engine: &Engine,
     class_short: &str,
-    origin: Option<Vec3>,
-) -> Vec<ObjectPtr> {
-    let Some(actor_class) = engine.find_class(engine::actor::FULL_NAME) else {
-        return Vec::new();
-    };
-    let mut matches: Vec<(f32, ObjectPtr)> = Vec::new();
-    for actor in engine.instances_of(actor_class) {
+    origin: Vec3,
+) -> Option<(ObjectPtr, (u32, u32))> {
+    let mut best: Option<(f32, ObjectPtr, (u32, u32))> = None;
+    for &actor in actors {
         if !engine.is_live(actor) {
             continue;
         }
-        // SAFETY: geprüfte Header-Lesung.
+        // SAFETY: geprüfte Header-Lesung via `read_checked`.
         let Some(hdr) = (unsafe { engine.header(actor) }) else {
             continue;
         };
@@ -526,22 +599,20 @@ fn find_nearby_owned_targets(
         if name != class_short {
             continue;
         }
-        let dist = match (origin, actor_world_pos(actor)) {
-            (Some(o), Some(p)) => {
-                let d = o.distance(p);
-                if !d.is_finite() || d > OWNED_SEARCH_RADIUS_CM {
-                    continue;
-                }
-                d
-            }
-            _ => 0.0,
+        let Some(pos) = actor_world_pos(actor) else {
+            continue;
         };
-        matches.push((dist, actor));
+        let dist = origin.distance(pos);
+        if !dist.is_finite() || dist > OWNED_SEARCH_RADIUS_CM {
+            continue;
+        }
+        if best.is_none_or(|(b_dist, _, _)| dist < b_dist) {
+            best = Some((
+                dist,
+                actor,
+                (hdr.name_private.comparison_index, hdr.name_private.number),
+            ));
+        }
     }
-    matches.sort_by(|a, b| a.0.total_cmp(&b.0));
-    matches
-        .into_iter()
-        .take(OWNED_MAX_TARGETS)
-        .map(|(_, a)| a)
-        .collect()
+    best.map(|(_, ptr, fname)| (ptr, fname))
 }

@@ -73,22 +73,22 @@ const OFF_BPGC_SCS: usize = 0x278; // UBlueprintGeneratedClass::SimpleConstructi
 const OFF_SCS_ALL_NODES: usize = 0x38; // USimpleConstructionScript::AllNodes
 const OFF_SCS_NODE_TEMPLATE: usize = 0x30; // USCS_Node::ComponentTemplate
 const OFF_FX_COMPONENT_ASSET: usize = 0x480; // UNiagaraComponent::Asset / UParticleSystemComponent::Template
-const OFF_INCENDIO_FLAME_FX2: usize = 0x868; // AIncendioSpellTool::FlameFX2
-const OFF_CHANNEL_TAP_FX2: usize = 0x800; // AChannelingSpellTool::TapActivateFX2
-const OFF_CHANNEL_BEAM_FX2: usize = 0x890; // AChannelingSpellTool::BeamFX2
-const OFF_PROTEGO_ACTIVATE_FX2: usize = 0x990; // AProtegoSpellTool::ProtegoActivateFX2
-const OFF_PROTEGO_LOOP_FX2: usize = 0x9c0; // AProtegoSpellTool::ProtegoLoopFX2
-const OFF_PROTEGO_DEACTIVATE_FX2: usize = 0xa80; // AProtegoSpellTool::ProtegoDeactivateFX2
-const OFF_REVELIO_GLOBAL_FX2: usize = 0x840; // ARevelioSpellTool::GlobalFX2
-const OFF_REVELIO_INTERACTIVE_FX2: usize = 0x850; // ARevelioSpellTool::InteractiveFX2
-const OFF_DESCENDO_SLAM_FX2: usize = 0x870; // ADescendoSpellTool::GroundSlamFX2
-const OFF_DESCENDO_PUSH_FX2: usize = 0x880; // ADescendoSpellTool::GroundPushFX2
-const OFF_GLACIUS_FROZEN_FX2: usize = 0x868; // AGlaciusSpellTool::FrozenFX2
-const OFF_GLACIUS_BREAKOUT_FX2: usize = 0x888; // AGlaciusSpellTool::BreakoutFrozenFX2
-const OFF_LEVIOSO_FX2: usize = 0x868; // ALeviosoSpellTool::LeviosoFX2
-const OFF_ARRESTO_FX2: usize = 0x888; // AArrestoMomentumSpellTool::ArrestoMomentumFX2
+const OFF_INCENDIO_FLAME_FX2: usize = 0x870; // AIncendioSpellTool::FlameFX2 (Build 1.0.2206568)
+const OFF_CHANNEL_TAP_FX2: usize = 0x808; // AChannelingSpellTool::TapActivateFX2
+const OFF_CHANNEL_BEAM_FX2: usize = 0x898; // AChannelingSpellTool::BeamFX2
+const OFF_PROTEGO_ACTIVATE_FX2: usize = 0x998; // AProtegoSpellTool::ProtegoActivateFX2
+const OFF_PROTEGO_LOOP_FX2: usize = 0x9c8; // AProtegoSpellTool::ProtegoLoopFX2
+const OFF_PROTEGO_DEACTIVATE_FX2: usize = 0xa88; // AProtegoSpellTool::ProtegoDeactivateFX2
+const OFF_REVELIO_GLOBAL_FX2: usize = 0x848; // ARevelioSpellTool::GlobalFX2
+const OFF_REVELIO_INTERACTIVE_FX2: usize = 0x858; // ARevelioSpellTool::InteractiveFX2
+const OFF_DESCENDO_SLAM_FX2: usize = 0x880; // ADescendoSpellTool::GroundSlamFX2
+const OFF_DESCENDO_PUSH_FX2: usize = 0x890; // ADescendoSpellTool::GroundPushFX2
+const OFF_GLACIUS_FROZEN_FX2: usize = 0x870; // AGlaciusSpellTool::FrozenFX2
+const OFF_GLACIUS_BREAKOUT_FX2: usize = 0x890; // AGlaciusSpellTool::BreakoutFrozenFX2
+const OFF_LEVIOSO_FX2: usize = 0x870; // ALeviosoSpellTool::LeviosoFX2
+const OFF_ARRESTO_FX2: usize = 0x890; // AArrestoMomentumSpellTool::ArrestoMomentumFX2
 const OFF_SUBSONIC_AOE: usize = 0x378; // AMunitionType_Subsonic::m_AOE
-const OFF_SUBSONIC_SPELL_AOE: usize = 0x3b8; // AMunitionType_SubsonicSpell::m_AOE
+const OFF_SUBSONIC_SPELL_AOE: usize = 0x3c0; // AMunitionType_SubsonicSpell::m_AOE
 const OFF_MUNITION_HIT_ACTOR_PS: usize = 0x380; // AMunitionType_Subsonic::m_hitActorFX
 const OFF_MUNITION_HIT_TERRAIN_PS: usize = 0x388; // AMunitionType_Subsonic::m_hitTerrainFX
 const OFF_MUNITION_HIT_ACTOR_NS: usize = 0x3a0; // AMunitionType_Subsonic::m_hitActorNiagaraFX
@@ -147,9 +147,11 @@ struct GlobalSpellVfxIndex {
     scanned: bool,
     last_scan: Option<Instant>,
     vfx: Vec<(String, VfxRef)>,
-    munitions: Vec<(String, ObjectPtr)>,
-    /// Key = Klassenname klein geschrieben (z. B. `"bp_confringospell_c"`), Value = `Default__*`-CDO.
-    spell_cdos: HashMap<String, ObjectPtr>,
+    /// `(lower_name, cdo_ptr, fname_identity)` für geladene `AMunitionType_Subsonic`-CDOs.
+    munitions: Vec<(String, ObjectPtr, (u32, u32))>,
+    /// Key = Klassenname klein geschrieben (z. B. `"bp_confringospell_c"`),
+    /// Value = `(Default__*-CDO, fname_identity)`.
+    spell_cdos: HashMap<String, (ObjectPtr, (u32, u32))>,
 }
 
 fn is_valid_ref(engine: &Engine, v: VfxRef) -> bool {
@@ -257,6 +259,7 @@ impl SpellFx {
     }
 
     fn has_loaded_cdo(&self, engine: &Engine, effect: &str) -> bool {
+        let spell_tool_cls = engine.find_class(spell_tool::FULL_NAME);
         effect_class_candidates(effect).into_iter().any(|candidate| {
             let short = candidate
                 .rsplit_once('.')
@@ -266,7 +269,12 @@ impl SpellFx {
             self.index
                 .spell_cdos
                 .get(&short)
-                .is_some_and(|&cdo| engine.is_live(cdo))
+                .is_some_and(|&(cdo, saved_name)| {
+                    engine.is_live(cdo)
+                        && calls::object_name(cdo) == Some(saved_name)
+                        // SAFETY: `cdo` ist geprüft lebendig mit identischem FName; `cls` aus GObjects.
+                        && spell_tool_cls.is_some_and(|cls| unsafe { engine.is_a(cdo, cls) })
+                })
         })
     }
 
@@ -343,11 +351,13 @@ impl SpellFx {
 
         let describe = |list: &[VfxRef]| -> Vec<String> {
             list.iter()
+                // SAFETY: `v.ptr` wurde bei Aufnahme in `ResolvedSpellVfx` auf `is_live` geprüft.
                 .map(|v| unsafe { engine.name_of(v.ptr) }.unwrap_or_else(|| "?".into()))
                 .collect()
         };
         let proj_name = resolved
             .projectile
+            // SAFETY: `v.ptr` wurde bei Aufnahme in `ResolvedSpellVfx` auf `is_live` geprüft.
             .and_then(|v| unsafe { engine.name_of(v.ptr) });
         if resolved.visual_count() == 0 {
             info!(
@@ -463,7 +473,11 @@ impl SpellFx {
             engine.find_class(MUNITION_SUBSONIC_CLASS),
             engine.find_class(spell_tool::FULL_NAME),
         );
-        self.index.spell_cdos = spell_cdos;
+        for (cls_key, cdo_ptr) in spell_cdos {
+            if let Some(fname) = calls::object_name(cdo_ptr) {
+                self.index.spell_cdos.insert(cls_key, (cdo_ptr, fname));
+            }
+        }
 
         for (objs, kind) in [
             (niagaras, VfxKind::Niagara),
@@ -495,10 +509,12 @@ impl SpellFx {
         }
         for obj in munitions {
             // SAFETY: `obj` kommt frisch aus GObjects.
-            if let Some(raw_name) = unsafe { engine.name_of(obj) } {
+            if let (Some(raw_name), Some(fname)) =
+                (unsafe { engine.name_of(obj) }, calls::object_name(obj))
+            {
                 self.index
                     .munitions
-                    .push((raw_name.to_ascii_lowercase(), obj));
+                    .push((raw_name.to_ascii_lowercase(), obj, fname));
             }
         }
         info!(
@@ -610,15 +626,20 @@ fn extract_from_munition(
 
     // `FImpactLevelData::MunitionActor` ist in UE4 ein `TSubclassOf<AMunitionType_Base>` (`UClass*`),
     // im Dump als `AMunitionType_Base*` typisiert -> wir behandeln sowohl `UClass*` als auch CDO!
-    let (mun_class, mun_cdo) = if class_cls.is_some_and(|cc| unsafe { engine.is_a(munition_ptr, cc) })
-    {
-        let cdo = unsafe { engine.name_of(munition_ptr) }
-            .and_then(|short| {
-                let pkg = short.strip_suffix("_C").unwrap_or(&short);
-                engine.find_object(&format!("{short} {pkg}.Default__{short}"))
-            });
+    let (mun_class, mun_cdo) = if class_cls.is_some_and(|cc| {
+        // SAFETY: `munition_ptr` ist `is_live`-geprüft, `cc` aus `find_class`.
+        unsafe { engine.is_a(munition_ptr, cc) }
+    }) {
+        // SAFETY: `munition_ptr` ist `is_live`-geprüft.
+        let cdo = unsafe { engine.name_of(munition_ptr) }.and_then(|short| {
+            let pkg = short.strip_suffix("_C").unwrap_or(&short);
+            engine.find_object(&format!("{short} {pkg}.Default__{short}"))
+        });
         (Some(munition_ptr), cdo)
-    } else if mun_base_cls.is_some_and(|mc| unsafe { engine.is_a(munition_ptr, mc) }) {
+    } else if mun_base_cls.is_some_and(|mc| {
+        // SAFETY: `munition_ptr` ist `is_live`-geprüft, `mc` aus `find_class`.
+        unsafe { engine.is_a(munition_ptr, mc) }
+    }) {
         let cls = read_checked::<UObjectBase>(munition_ptr)
             .map(|h| h.class_private as ObjectPtr)
             .filter(|&c| c != 0 && engine.is_live(c));
@@ -761,13 +782,13 @@ fn resolve_for_spell(
                 .map(|(_, cls)| cls)
                 .unwrap_or(&candidate)
                 .to_ascii_lowercase();
-            let Some(&cdo) = index.spell_cdos.get(&short) else {
+            let Some(&(cdo, saved_name)) = index.spell_cdos.get(&short) else {
                 continue;
             };
-            if !engine.is_live(cdo) {
+            if !engine.is_live(cdo) || calls::object_name(cdo) != Some(saved_name) {
                 continue;
             }
-            // SAFETY: `cdo` ist geprüft lebendig, Klasse aus GObjects.
+            // SAFETY: `cdo` ist geprüft lebendig mit identischem FName, Klasse aus GObjects.
             if !unsafe { engine.is_a(cdo, spell_tool_class) } {
                 debug!(candidate = %candidate, "não é um SpellTool");
                 continue;
@@ -904,19 +925,28 @@ fn resolve_for_spell(
         let matches_spell = |name: &str| terms.iter().any(|t| name.contains(t));
 
         // 2) Echte Treffer-/Explosions-Niagara-Systeme aus AMunitionType_Subsonic-CDOs!
-        for (mun_name, mun_cdo) in &index.munitions {
-            if !matches_spell(mun_name) || !engine.is_live(*mun_cdo) {
+        let mun_sub_cls = engine.find_class(MUNITION_SUBSONIC_CLASS);
+        for &(ref mun_name, mun_cdo, saved_name) in &index.munitions {
+            let Some(sub_cls) = mun_sub_cls else {
+                break;
+            };
+            if !matches_spell(mun_name)
+                || !engine.is_live(mun_cdo)
+                || calls::object_name(mun_cdo) != Some(saved_name)
+                // SAFETY: `mun_cdo` ist geprüft lebendig mit identischem FName; `sub_cls` aus GObjects.
+                || !unsafe { engine.is_a(mun_cdo, sub_cls) }
+            {
                 continue;
             }
             for off in [OFF_MUNITION_HIT_TERRAIN_NS, OFF_MUNITION_HIT_ACTOR_NS] {
-                if let Some(ns) = read_checked::<ObjectPtr>(*mun_cdo + off)
+                if let Some(ns) = read_checked::<ObjectPtr>(mun_cdo + off)
                     && let Some(v) = make_ref(engine, ns, VfxKind::Niagara)
                 {
                     push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
                 }
             }
             for off in [OFF_MUNITION_HIT_TERRAIN_PS, OFF_MUNITION_HIT_ACTOR_PS] {
-                if let Some(ps) = read_checked::<ObjectPtr>(*mun_cdo + off)
+                if let Some(ps) = read_checked::<ObjectPtr>(mun_cdo + off)
                     && let Some(v) = make_ref(engine, ps, VfxKind::Particle)
                 {
                     push_unique(&mut out.impact, v, MAX_FX_PER_BUCKET);
@@ -993,6 +1023,7 @@ fn resolve_for_spell(
         // Falls bisher nur ein winziger Stabspitzen-Funken (`*WandTip*`) als Projektil stand,
         // durch ein echtes Projektil-/Strahl-Niagara-System ersetzen!
         let proj_is_tiny_spark = out.projectile.is_some_and(|p| {
+            // SAFETY: `p.ptr` wurde vor Aufnahme als lebendiges Effekt-Asset validiert.
             unsafe { engine.name_of(p.ptr) }
                 .is_some_and(|n| is_tiny_wand_spark_name(&n.to_ascii_lowercase()))
         });
@@ -1010,6 +1041,7 @@ fn resolve_for_spell(
         // Projektil-/Impact-System (`wandcast`/`confringo`/`expelliarmus`) hinzu, damit der
         // fliegende Strahl und der Boden-Einschlag auf beiden Bildschirmen kräftig sichtbar sind.
         let still_tiny_proj = out.projectile.is_none_or(|p| {
+            // SAFETY: `p.ptr` wurde vor Aufnahme als lebendiges Effekt-Asset validiert.
             unsafe { engine.name_of(p.ptr) }
                 .is_some_and(|n| is_tiny_wand_spark_name(&n.to_ascii_lowercase()))
         });
@@ -1053,6 +1085,7 @@ fn resolve_for_spell(
         && let Some(p) = out
             .projectile
             .filter(|p| {
+                // SAFETY: `p.ptr` wurde vor Aufnahme als lebendiges Effekt-Asset validiert.
                 !unsafe { engine.name_of(p.ptr) }
                     .is_some_and(|n| is_tiny_wand_spark_name(&n.to_ascii_lowercase()))
             })

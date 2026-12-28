@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use arcantia_net::tls::normalize_fingerprint;
 use serde::{Deserialize, Serialize};
 
+use crate::i18n;
+
 fn default_true() -> bool {
     true
 }
@@ -133,12 +135,41 @@ impl LauncherConfig {
         } else if let Some(p) = detect_game_dir() {
             self.game_dir = p.to_string_lossy().into_owned();
         }
-        if self.server_dir.trim().is_empty() || !server_bin_in(&self.server_dir).is_file() {
-            if let Some(p) = detect_server_dir() {
-                self.server_dir = p.to_string_lossy().into_owned();
-            }
+        if (self.server_dir.trim().is_empty() || !server_bin_in(&self.server_dir).is_file())
+            && let Some(p) = detect_server_dir()
+        {
+            self.server_dir = p.to_string_lossy().into_owned();
         }
     }
+}
+
+/// Liefert alle Suchpfade für optionale Custom-Locales (`<lang>.json` für Launcher, `<lang>.toml` für In-Game-HUD)
+/// in aufsteigender Überschreibungs-Priorität.
+pub fn custom_locale_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        if let Some(grand) = parent.parent() {
+            push_unique(grand.join("locales"));
+        }
+        push_unique(parent.join("locales"));
+    }
+    // Bisheriger Pfad (Abwärtskompatibilität)
+    if let Some(legacy) = directories::ProjectDirs::from("org", "arcantia", "launcher") {
+        push_unique(legacy.config_dir().join("locales"));
+    }
+    // Einheitlicher Arcantia-Konfigurationspfad (wie LauncherConfig::config_path)
+    if let Some(proj) = directories::ProjectDirs::from("", "", "arcantia") {
+        push_unique(proj.config_dir().join("locales"));
+    }
+    dirs
 }
 
 pub fn server_bin_in(dir: &str) -> PathBuf {
@@ -235,7 +266,7 @@ pub fn normalize_game_dir(raw: &str) -> Option<PathBuf> {
 
 fn extract_vdf_kv(line: &str) -> Option<(String, String)> {
     let mut parts = Vec::with_capacity(2);
-    let mut chars = line.trim().chars().peekable();
+    let mut chars = line.trim().chars();
     while let Some(ch) = chars.next() {
         if ch == '"' {
             let mut val = String::new();
@@ -300,6 +331,14 @@ pub fn parse_acf_installdir(acf_text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(windows)]
+fn is_fixed_drive(letter: char) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let root: [u16; 4] = [letter as u16, u16::from(b':'), u16::from(b'\\'), 0];
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
 }
 
 #[cfg(windows)]
@@ -383,7 +422,7 @@ fn discover_steam_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         roots.extend(win_query_steam_roots());
-        for d in 'C'..='Z' {
+        for d in ('C'..='Z').filter(|&d| is_fixed_drive(d)) {
             for rel in [
                 r"Program Files (x86)\Steam",
                 r"Program Files\Steam",
@@ -442,6 +481,91 @@ pub fn discover_steam_libraries() -> Vec<PathBuf> {
     libraries
 }
 
+fn normalize_win_path_key(raw: &str) -> String {
+    raw.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn url_encode_epic_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_epic_manifest_launch_uri(
+    manifest_json: &str,
+    target_game_dir: &Path,
+) -> Option<String> {
+    let val = serde_json::from_str::<serde_json::Value>(manifest_json).ok()?;
+    let loc = val.get("InstallLocation")?.as_str()?.trim();
+    if loc.is_empty() {
+        return None;
+    }
+    let target_str = target_game_dir.to_string_lossy();
+    let same_dir = normalize_win_path_key(loc) == normalize_win_path_key(&target_str)
+        || (std::fs::canonicalize(loc).ok().is_some()
+            && std::fs::canonicalize(loc).ok() == std::fs::canonicalize(target_game_dir).ok());
+    if !same_dir {
+        return None;
+    }
+
+    let ns = val.get("CatalogNamespace")?.as_str()?.trim();
+    let item = val.get("CatalogItemId")?.as_str()?.trim();
+    let app = val.get("AppName")?.as_str()?.trim();
+    if ns.is_empty() || item.is_empty() || app.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "com.epicgames.launcher://apps/{}%3A{}%3A{}?action=launch&silent=true",
+        url_encode_epic_segment(ns),
+        url_encode_epic_segment(item),
+        url_encode_epic_segment(app),
+    ))
+}
+
+/// Sucht auf Windows in den Epic-`.item`-Manifesten nach einer zum `game_dir` passenden Installation
+/// und gibt deren `com.epicgames.launcher://apps/<ns>%3A<item>%3A<app>?action=launch&silent=true`-URI zurück.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn detect_epic_launch_uri_for_dir(game_dir: &Path) -> Option<String> {
+    if game_dir.as_os_str().is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let prog_data =
+            std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
+        let manifests = PathBuf::from(prog_data).join(r"Epic\EpicGamesLauncher\Data\Manifests");
+        let entries = std::fs::read_dir(&manifests).ok()?;
+        let normalized_target = normalize_game_dir(&game_dir.to_string_lossy())
+            .unwrap_or_else(|| game_dir.to_path_buf());
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("item") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && let Some(uri) = parse_epic_manifest_launch_uri(&text, &normalized_target)
+            {
+                return Some(uri);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parse_epic_manifest_launch_uri("", game_dir);
+        None
+    }
+}
+
 #[cfg(windows)]
 fn detect_epic_game_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -464,7 +588,7 @@ fn detect_epic_game_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    for d in 'C'..='Z' {
+    for d in ('C'..='Z').filter(|&d| is_fixed_drive(d)) {
         for rel in [
             r"Program Files\Epic Games\HogwartsLegacy",
             r"Epic Games\HogwartsLegacy",
@@ -509,14 +633,14 @@ pub fn detect_game_dir() -> Option<PathBuf> {
 
 pub fn detect_server_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("server"));
-            if let Some(parent) = dir.parent() {
-                candidates.push(parent.join("server"));
-            }
-            candidates.push(dir.to_path_buf());
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("server"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("server"));
         }
+        candidates.push(dir.to_path_buf());
     }
     #[cfg(not(windows))]
     {
@@ -540,68 +664,70 @@ pub fn steamapps_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn resolve_linux_handoff_from_libraries(
+fn resolve_linux_handoff_with_env(
+    compat_data_env: Option<&str>,
     game_dir: &str,
     steam_libraries: &[PathBuf],
     fallback_home: Option<&Path>,
 ) -> Option<PathBuf> {
     const REL: &str = "pfx/drive_c/users/steamuser/AppData/Local/arcantia/data";
 
-    if let Ok(compat) = std::env::var("STEAM_COMPAT_DATA_PATH")
+    if let Some(compat) = compat_data_env
         && !compat.trim().is_empty()
     {
-        return Some(PathBuf::from(compat.trim()).join(REL));
-    }
-
-    let game_sa = if !game_dir.trim().is_empty() {
-        steamapps_ancestor(Path::new(game_dir.trim()))
-    } else {
-        None
-    };
-
-    // 1. Wenn der Proton-Prefix direkt in derselben Steam-Bibliothek wie das Spiel liegt
-    if let Some(ref sa) = game_sa {
-        let cd = sa.join("compatdata/990080");
-        if cd.join("pfx/drive_c").is_dir() {
+        let cd = PathBuf::from(compat.trim());
+        if cd.join("pfx/system.reg").is_file() {
             return Some(cd.join(REL));
         }
     }
 
-    // 2. Über alle bekannten Steam-Bibliotheken nach dem aktiv genutzten compatdata/990080 suchen
-    let mut active_prefixes: Vec<(std::time::SystemTime, PathBuf)> = steam_libraries
-        .iter()
-        .filter_map(|sa| {
-            let cd = sa.join("compatdata/990080");
-            if cd.join("pfx/drive_c").is_dir() {
-                let mtime = std::fs::metadata(cd.join("pfx/system.reg"))
-                    .or_else(|_| std::fs::metadata(cd.join("pfx")))
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                Some((mtime, cd.join(REL)))
-            } else {
-                None
-            }
-        })
-        .collect();
-    active_prefixes.sort_by(|a, b| b.0.cmp(&a.0));
-    if let Some((_, best)) = active_prefixes.into_iter().next() {
-        return Some(best);
+    let mut candidate_steamapps: Vec<PathBuf> = Vec::new();
+    if !game_dir.trim().is_empty()
+        && let Some(sa) = steamapps_ancestor(Path::new(game_dir.trim()))
+    {
+        candidate_steamapps.push(sa);
+    }
+    candidate_steamapps.extend(steam_libraries.iter().cloned());
+    if let Some(home) = fallback_home {
+        candidate_steamapps.push(home.join(".local/share/Steam/steamapps"));
     }
 
-    // 3. Noch kein Prefix angelegt (vor dem ersten Spielstart): Bibliothek des Spiels oder erste Steam-Library
-    if let Some(sa) = game_sa {
-        return Some(sa.join("compatdata/990080").join(REL));
+    // Ausschließlich echt von Proton initialisierte Prefixe (`pfx/system.reg` ist eine Datei!) akzeptieren,
+    // niemals leere Fake-`pfx/drive_c`-Ordner. Bei mehreren echten Prefixen gewinnt die neueste `system.reg`-mtime.
+    let mut seen = HashSet::new();
+    let mut active_prefixes: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for sa in candidate_steamapps {
+        let cd = sa.join("compatdata/990080");
+        let sys_reg = cd.join("pfx/system.reg");
+        if !sys_reg.is_file() {
+            continue;
+        }
+        let dedup_key = std::fs::canonicalize(&sys_reg).unwrap_or_else(|_| sys_reg.clone());
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let mtime = std::fs::metadata(&sys_reg)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        active_prefixes.push((mtime, cd.join(REL)));
     }
-    if let Some(first_sa) = steam_libraries.first() {
-        return Some(first_sa.join("compatdata/990080").join(REL));
-    }
-    fallback_home.map(|h| {
-        h.join(".local/share/Steam/steamapps/compatdata/990080")
-            .join(REL)
-    })
+
+    active_prefixes.sort_by_key(|a| std::cmp::Reverse(a.0));
+    active_prefixes.into_iter().next().map(|(_, best)| best)
+}
+
+#[cfg(not(windows))]
+fn resolve_linux_handoff_from_libraries(
+    game_dir: &str,
+    steam_libraries: &[PathBuf],
+    fallback_home: Option<&Path>,
+) -> Option<PathBuf> {
+    let compat_env = std::env::var("STEAM_COMPAT_DATA_PATH").ok();
+    resolve_linux_handoff_with_env(compat_env.as_deref(), game_dir, steam_libraries, fallback_home)
 }
 
 /// Datenordner, in den `session.json` geschrieben und aus dem `mod-status.json` gelesen wird.
+/// Gibt auf Linux `None` zurück, solange Proton noch kein initialisiertes `compatdata/990080/pfx/system.reg` erstellt hat.
 pub fn mod_handoff_dir(game_dir: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -621,7 +747,11 @@ pub fn mod_handoff_dir(game_dir: &str) -> Option<PathBuf> {
 }
 
 /// Öffnet einen nativen Betriebssystem-Ordnerdialog zur Auswahl des Spielverzeichnisses.
-pub fn pick_folder_dialog(initial: &str, title: &str) -> Option<PathBuf> {
+pub fn pick_folder_dialog(
+    initial: &str,
+    title: &str,
+    lang: &str,
+) -> Result<Option<PathBuf>, String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Com::{
@@ -633,48 +763,65 @@ pub fn pick_folder_dialog(initial: &str, title: &str) -> Option<PathBuf> {
         };
 
         let _ = initial;
-        let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-        let mut display_buf = [0u16; 260];
-        unsafe {
-            let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-            let should_uninit = hr >= 0;
-            let bi = BROWSEINFOW {
-                hwndOwner: std::ptr::null_mut(),
-                pidlRoot: std::ptr::null_mut(),
-                pszDisplayName: display_buf.as_mut_ptr(),
-                lpszTitle: title_w.as_ptr(),
-                ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-                lpfn: None,
-                lParam: 0,
-                iImage: 0,
-            };
-            let pidl = SHBrowseForFolderW(&bi);
-            if pidl.is_null() {
-                if should_uninit {
-                    CoUninitialize();
+        let title_owned = title.to_owned();
+        let err_com = i18n::tr(
+            lang,
+            "COM STA-Initialisierung für Ordnerdialog fehlgeschlagen",
+            "COM STA initialization for folder dialog failed",
+        )
+        .to_owned();
+        let err_thread = i18n::tr(
+            lang,
+            "Ordnerdialog-Thread unerwartet beendet.",
+            "Folder dialog thread terminated unexpectedly.",
+        )
+        .to_owned();
+        // In einem garantiert frischen Thread starten (nicht auf einem evtl. MTA-initialisierten
+        // Tokio-Thread), damit `CoInitializeEx(..., COINIT_APARTMENTTHREADED)` sicher im STA-Modus läuft.
+        std::thread::spawn(move || -> Result<Option<PathBuf>, String> {
+            let title_w: Vec<u16> = title_owned.encode_utf16().chain(Some(0)).collect();
+            let mut display_buf = [0u16; 260];
+            unsafe {
+                let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+                if hr < 0 {
+                    return Err(format!("{err_com} (HRESULT 0x{:08X}).", hr as u32));
                 }
-                return None;
-            }
-            let mut path_buf = [0u16; 520];
-            let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
-            CoTaskMemFree(pidl.cast());
-            if should_uninit {
+                let bi = BROWSEINFOW {
+                    hwndOwner: std::ptr::null_mut(),
+                    pidlRoot: std::ptr::null_mut(),
+                    pszDisplayName: display_buf.as_mut_ptr(),
+                    lpszTitle: title_w.as_ptr(),
+                    ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+                    lpfn: None,
+                    lParam: 0,
+                    iImage: 0,
+                };
+                let pidl = SHBrowseForFolderW(&bi);
+                if pidl.is_null() {
+                    CoUninitialize();
+                    return Ok(None);
+                }
+                let mut path_buf = [0u16; 520];
+                let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+                CoTaskMemFree(pidl.cast());
                 CoUninitialize();
+                if ok == 0 {
+                    return Ok(None);
+                }
+                let end = path_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(path_buf.len());
+                let s = String::from_utf16_lossy(&path_buf[..end]).trim().to_owned();
+                if s.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(s)))
+                }
             }
-            if ok == 0 {
-                return None;
-            }
-            let end = path_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(path_buf.len());
-            let s = String::from_utf16_lossy(&path_buf[..end]).trim().to_owned();
-            if s.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(s))
-            }
-        }
+        })
+        .join()
+        .map_err(|_| err_thread)?
     }
 
     #[cfg(not(windows))]
@@ -688,7 +835,10 @@ pub fn pick_folder_dialog(initial: &str, title: &str) -> Option<PathBuf> {
             directories::BaseDirs::new().map(|b| b.home_dir().to_string_lossy().into_owned())
         };
 
-        // 1. zenity
+        let mut any_tool_found = false;
+        let mut last_tool_err: Option<String> = None;
+
+        // 1. zenity (nur Exit-Code 1 = Benutzer-Abbruch)
         {
             let mut cmd = Command::new("zenity");
             cmd.args(["--file-selection", "--directory", "--title", title]);
@@ -697,61 +847,110 @@ pub fn pick_folder_dialog(initial: &str, title: &str) -> Option<PathBuf> {
             }
             match cmd.output() {
                 Ok(out) => {
+                    any_tool_found = true;
                     if out.status.success() {
                         let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                        return if s.is_empty() {
+                        return Ok(if s.is_empty() {
                             None
                         } else {
                             Some(PathBuf::from(s))
-                        };
+                        });
                     }
-                    return None;
+                    if out.status.code() == Some(1) {
+                        return Ok(None);
+                    }
+                    last_tool_err = Some(format!("zenity Exit {:?}", out.status.code()));
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(_) => return None,
+                Err(e) => {
+                    any_tool_found = true;
+                    last_tool_err = Some(format!("zenity: {e}"));
+                }
             }
         }
 
-        // 2. kdialog
+        // 2. kdialog (nur Exit-Code 1 = Benutzer-Abbruch)
         {
             let mut cmd = Command::new("kdialog");
-            cmd.args(["--getexistingdirectory", start_dir.as_deref().unwrap_or(".")]);
-            cmd.args(["--title", title]);
+            cmd.args([
+                "--getexistingdirectory",
+                start_dir.as_deref().unwrap_or("."),
+                "--title",
+                title,
+            ]);
             match cmd.output() {
                 Ok(out) => {
+                    any_tool_found = true;
                     if out.status.success() {
                         let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                        return if s.is_empty() {
+                        return Ok(if s.is_empty() {
                             None
                         } else {
                             Some(PathBuf::from(s))
-                        };
+                        });
                     }
-                    return None;
+                    if out.status.code() == Some(1) {
+                        return Ok(None);
+                    }
+                    last_tool_err = Some(format!("kdialog Exit {:?}", out.status.code()));
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(_) => return None,
+                Err(e) => {
+                    any_tool_found = true;
+                    last_tool_err = Some(format!("kdialog: {e}"));
+                }
             }
         }
 
-        // 3. yad
+        // 3. yad (nur Exit-Code 1 oder 252 = Benutzer-Abbruch / Escape)
         {
             let mut cmd = Command::new("yad");
             cmd.args(["--file", "--directory", "--title", title]);
             if let Some(ref d) = start_dir {
                 cmd.arg(format!("--filename={d}/"));
             }
-            if let Ok(out) = cmd.output()
-                && out.status.success()
-            {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !s.is_empty() {
-                    return Some(PathBuf::from(s));
+            match cmd.output() {
+                Ok(out) => {
+                    any_tool_found = true;
+                    if out.status.success() {
+                        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                        return Ok(if s.is_empty() {
+                            None
+                        } else {
+                            Some(PathBuf::from(s))
+                        });
+                    }
+                    if matches!(out.status.code(), Some(1 | 252)) {
+                        return Ok(None);
+                    }
+                    last_tool_err = Some(format!("yad Exit {:?}", out.status.code()));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    any_tool_found = true;
+                    last_tool_err = Some(format!("yad: {e}"));
                 }
             }
         }
 
-        None
+        if !any_tool_found {
+            Err(i18n::tr(
+                lang,
+                "Kein grafischer Ordnerdialog (zenity, kdialog oder yad) gefunden. Bitte installiere 'zenity' oder füge den Pfad direkt ins Textfeld ein.",
+                "No graphical folder dialog (zenity, kdialog, or yad) found. Please install 'zenity' or paste the path directly into the text field.",
+            )
+            .to_owned())
+        } else {
+            let detail = last_tool_err.unwrap_or_else(|| "unbekannter Fehler".to_owned());
+            Err(format!(
+                "{} ({detail})",
+                i18n::tr(
+                    lang,
+                    "Ordnerdialog konnte nicht geöffnet werden — bitte 'zenity' installieren oder den Pfad direkt ins Textfeld einfügen",
+                    "Could not open folder dialog — please install 'zenity' or paste the path directly into the text field"
+                )
+            ))
+        }
     }
 }
 
@@ -804,6 +1003,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_epic_item_manifest_launch_uri() {
+        let manifest = r#"{
+            "FormatVersion": 0,
+            "InstallLocation": "D:\\Epic Games\\HogwartsLegacy",
+            "CatalogNamespace": "fa4240e57a3c46b39f169041b7811293",
+            "CatalogItemId": "412d255e30004f8786e3315b6d88be72",
+            "AppName": "fdc47e2349364005a306b28f96272c00"
+        }"#;
+        let uri = parse_epic_manifest_launch_uri(manifest, Path::new(r"d:/Epic Games/HogwartsLegacy/"))
+            .expect("Epic URI muss erkannt werden");
+        assert_eq!(
+            uri,
+            "com.epicgames.launcher://apps/fa4240e57a3c46b39f169041b7811293%3A412d255e30004f8786e3315b6d88be72%3Afdc47e2349364005a306b28f96272c00?action=launch&silent=true"
+        );
+        assert!(
+            parse_epic_manifest_launch_uri(manifest, Path::new(r"C:\OtherGame")).is_none()
+        );
+    }
+
+    #[test]
     fn normalizes_game_dir_variants() {
         let tmp = std::env::temp_dir().join(format!(
             "arcantia-gamedir-test-{}",
@@ -846,16 +1065,126 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let sa = tmp.join("mnt/games/SteamLibrary/steamapps");
         let game = sa.join("common/Hogwarts Legacy");
-        let pfx_drive = sa.join("compatdata/990080/pfx/drive_c");
+        let pfx = sa.join("compatdata/990080/pfx");
         std::fs::create_dir_all(&game).unwrap();
-        std::fs::create_dir_all(&pfx_drive).unwrap();
+        std::fs::create_dir_all(pfx.join("drive_c")).unwrap();
+        std::fs::write(pfx.join("system.reg"), "WINE REGISTRY Version 2\n").unwrap();
 
-        let resolved =
-            resolve_linux_handoff_from_libraries(&game.to_string_lossy(), &[sa.clone()], None)
-                .unwrap();
+        let resolved = resolve_linux_handoff_with_env(
+            None,
+            &game.to_string_lossy(),
+            std::slice::from_ref(&sa),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             resolved,
             sa.join("compatdata/990080/pfx/drive_c/users/steamuser/AppData/Local/arcantia/data")
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ignores_fake_empty_drive_c_on_ssd2_vs_real_system_reg_in_home() {
+        let tmp = std::env::temp_dir().join(format!(
+            "arcantia-dead-prefix-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // SSD 2: Spiel liegt hier, aber compatdata hat nur ein leeres Fake-`pfx/drive_c` ohne `system.reg`
+        let ssd2_sa = tmp.join("mnt/ssd2/SteamLibrary/steamapps");
+        let game_on_ssd2 = ssd2_sa.join("common/Hogwarts Legacy");
+        let fake_pfx_drive_c = ssd2_sa.join("compatdata/990080/pfx/drive_c");
+        std::fs::create_dir_all(&game_on_ssd2).unwrap();
+        std::fs::create_dir_all(&fake_pfx_drive_c).unwrap();
+
+        // Solange noch gar kein echtes `system.reg` existiert, muss `None` geliefert werden!
+        assert_eq!(
+            resolve_linux_handoff_with_env(
+                None,
+                &game_on_ssd2.to_string_lossy(),
+                std::slice::from_ref(&ssd2_sa),
+                None,
+            ),
+            None
+        );
+
+        // Home `~/.local/share/Steam`: echtes initialisiertes Proton-Prefix mit `pfx/system.reg`
+        let home_dir = tmp.join("home/player");
+        let home_sa = home_dir.join(".local/share/Steam/steamapps");
+        let real_pfx = home_sa.join("compatdata/990080/pfx");
+        std::fs::create_dir_all(real_pfx.join("drive_c")).unwrap();
+        std::fs::write(real_pfx.join("system.reg"), "WINE REGISTRY Version 2\n").unwrap();
+
+        let resolved = resolve_linux_handoff_with_env(
+            None,
+            &game_on_ssd2.to_string_lossy(),
+            &[ssd2_sa, home_sa.clone()],
+            Some(&home_dir),
+        )
+        .expect("Echtes Proton-Prefix in ~/.local/share/Steam muss gewählt werden");
+
+        assert_eq!(
+            resolved,
+            home_sa
+                .join("compatdata/990080/pfx/drive_c/users/steamuser/AppData/Local/arcantia/data")
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn prefers_newest_system_reg_mtime_between_two_real_prefixes() {
+        use std::time::{Duration, SystemTime};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "arcantia-mtime-prefix-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let sa_older = tmp.join("ssd1/steamapps");
+        let sa_newer = tmp.join("ssd2/steamapps");
+        let game_in_older = sa_older.join("common/Hogwarts Legacy");
+        std::fs::create_dir_all(&game_in_older).unwrap();
+
+        let reg_older = sa_older.join("compatdata/990080/pfx/system.reg");
+        let reg_newer = sa_newer.join("compatdata/990080/pfx/system.reg");
+        std::fs::create_dir_all(reg_older.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(reg_newer.parent().unwrap()).unwrap();
+        std::fs::write(&reg_older, "WINE REGISTRY Version 2 (old)\n").unwrap();
+        std::fs::write(&reg_newer, "WINE REGISTRY Version 2 (new)\n").unwrap();
+
+        let now = SystemTime::now();
+        let older_ts = now - Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&reg_older)
+            .unwrap()
+            .set_modified(older_ts)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&reg_newer)
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+
+        // Selbst wenn `game_dir` auf `sa_older` liegt, muss das neuere `system.reg` auf `sa_newer` gewinnen!
+        let resolved = resolve_linux_handoff_with_env(
+            None,
+            &game_in_older.to_string_lossy(),
+            &[sa_older, sa_newer.clone()],
+            None,
+        )
+        .expect("Neueres Prefix muss gefunden werden");
+
+        assert_eq!(
+            resolved,
+            sa_newer
+                .join("compatdata/990080/pfx/drive_c/users/steamuser/AppData/Local/arcantia/data")
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1650,7 +1650,7 @@ async fn vanilla_story_partner_damages_leader_enemy_and_syncs_hermes_end_to_end(
                 });
             }
             if !st.pending_vitals.is_empty() {
-                delta.vitals.extend(st.pending_vitals.drain(..));
+                delta.vitals.append(&mut st.pending_vitals);
             }
             delta
         }
@@ -1939,11 +1939,11 @@ async fn vanilla_story_cutscene_dungeon_tether_scenerig_and_level_sync_end_to_en
         ..Default::default()
     };
     let leader_st = Arc::new(Mutex::new(LeaderStage3 {
-        pos: Vec3::new(100.0, 100.0, 0.0),
+        pos: Vec3::new(10_100.0, 10_100.0, 0.0),
         ..Default::default()
     }));
     let partner_st = Arc::new(Mutex::new(PartnerStage3 {
-        pos: Vec3::new(200.0, 100.0, 0.0),
+        pos: Vec3::new(10_200.0, 10_100.0, 0.0),
         ..Default::default()
     }));
 

@@ -50,6 +50,7 @@ pub const RF_NEED_INITIALIZATION: i32 = 0x200;
 /// `EInternalObjectFlags::Unreachable` e `PendingKill` (UE 4.27), em `FUObjectItem::Flags`.
 pub const INTERNAL_UNREACHABLE: i32 = 1 << 28;
 pub const INTERNAL_PENDING_KILL: i32 = 1 << 29;
+const INTERNAL_UNUSABLE: i32 = INTERNAL_PENDING_KILL | INTERNAL_UNREACHABLE;
 
 /// Quantas entradas da vtable de `UObject` procurar pelo `ProcessEvent`.
 const VTABLE_SEARCH: usize = 0x60;
@@ -97,8 +98,9 @@ impl Names {
     /// # Safety
     /// Com `CHECKED = false`, ver [`Names::entry`].
     unsafe fn entry_with<const CHECKED: bool>(&self, entry_id: u32) -> Option<String> {
+        const BLOCK_BYTES: usize = name_pool::STRIDE << name_pool::BLOCK_OFFSET_BITS;
         let (block, offset) = name_pool::locate(entry_id);
-        if block >= name_pool::MAX_BLOCKS {
+        if block >= name_pool::MAX_BLOCKS || offset + name_pool::ENTRY_HEADER_SIZE > BLOCK_BYTES {
             return None; // lixo lido de um objeto que está sendo destruído
         }
         // SAFETY: leitura dentro do array `Blocks[]` do pool; blocos inexistentes são nulos.
@@ -114,20 +116,24 @@ impl Names {
             if len == 0 || len > 1024 {
                 return None;
             }
+            let byte_len = if wide { len * 2 } else { len };
+            if offset + name_pool::ENTRY_HEADER_SIZE + byte_len > BLOCK_BYTES {
+                return None;
+            }
             let chars = entry + name_pool::ENTRY_HEADER_SIZE;
             if wide {
-                let units: Vec<u16> = (0..len)
-                    .filter_map(|i| fetch::<u16, CHECKED>(chars + i * 2))
-                    .collect();
+                let mut units = Vec::with_capacity(len);
+                for i in 0..len {
+                    units.push(fetch::<u16, CHECKED>(chars + i * 2)?);
+                }
                 Some(String::from_utf16_lossy(&units))
             } else {
                 // Nomes "ANSI" do UE são Latin-1.
-                Some(
-                    (0..len)
-                        .filter_map(|i| fetch::<u8, CHECKED>(chars + i))
-                        .map(char::from)
-                        .collect(),
-                )
+                let mut out = String::with_capacity(len);
+                for i in 0..len {
+                    out.push(char::from(fetch::<u8, CHECKED>(chars + i)?));
+                }
+                Some(out)
             }
         }
     }
@@ -544,6 +550,36 @@ impl Engine {
         }
     }
 
+    fn name_of_checked(&self, obj: ObjectPtr) -> Option<String> {
+        // SAFETY: `header` usa `read_checked`.
+        let header = unsafe { self.header(obj) }?;
+        self.names.resolve_checked(header.name_private)
+    }
+
+    fn full_name_checked(&self, obj: ObjectPtr) -> Option<String> {
+        // SAFETY: `header` usa `read_checked` em cada nível da cadeia.
+        let header = unsafe { self.header(obj) }?;
+        let class_ptr = header.class_private as usize;
+        if class_ptr == 0 {
+            return None;
+        }
+        let class_name = self.name_of_checked(class_ptr)?;
+        let mut parts = vec![self.names.resolve_checked(header.name_private)?];
+        let mut outer = header.outer_private as usize;
+        while outer != 0 && parts.len() < 16 {
+            parts.push(self.name_of_checked(outer)?);
+            // SAFETY: `header` usa `read_checked`.
+            outer = unsafe { self.header(outer) }?.outer_private as usize;
+        }
+        parts.reverse();
+        if let Some(first) = parts.first_mut()
+            && let Some(idx) = first.rfind('/')
+        {
+            *first = first[idx + 1..].to_owned();
+        }
+        Some(format!("{class_name} {}", parts.join(".")))
+    }
+
     /// Procura um objeto pelo nome no formato do dump (com cache). Como na engine, maiúsculas
     /// não contam: o `FName` guarda a grafia de quem registrou o nome primeiro, e isso muda
     /// conforme a ordem de carregamento (`Font` aparece como `font`).
@@ -552,8 +588,9 @@ impl Engine {
         // descarregada): só vale se o objeto ainda existir com o mesmo nome.
         if let Some(&ptr) = self.cache.lock().ok()?.get(full_name)
             && self.is_live(ptr)
-            // SAFETY: `is_live` confirmou que o objeto ainda está no GObjects.
-            && unsafe { self.full_name(ptr) }.is_some_and(|n| n.eq_ignore_ascii_case(full_name))
+            && self
+                .full_name_checked(ptr)
+                .is_some_and(|n| n.eq_ignore_ascii_case(full_name))
         {
             return Some(ptr);
         }
@@ -562,16 +599,18 @@ impl Engine {
         let short = full_name.rsplit_once('.').map(|(_, short)| short);
         let found = (0..self.objects.len()).find_map(|i| {
             // SAFETY: índices dentro de `len`; objetos vêm do próprio GObjects.
-            unsafe {
-                let obj = self.objects.get(i)?;
-                let name = self.name_of(obj)?;
-                if short.is_some_and(|short| !name.eq_ignore_ascii_case(short)) {
-                    return None;
-                }
-                self.full_name(obj)?
-                    .eq_ignore_ascii_case(full_name)
-                    .then_some(obj)
+            let item = unsafe { self.objects.item(i) }?;
+            let obj = item.object as usize;
+            if obj == 0 || (item.flags & INTERNAL_UNUSABLE) != 0 {
+                return None;
             }
+            let name = self.name_of_checked(obj)?;
+            if short.is_some_and(|short| !name.eq_ignore_ascii_case(short)) {
+                return None;
+            }
+            self.full_name_checked(obj)?
+                .eq_ignore_ascii_case(full_name)
+                .then_some(obj)
         })?;
         debug!(
             full_name,
@@ -639,22 +678,34 @@ impl Engine {
         let key = format!("#class:{short}");
         if let Some(&ptr) = self.cache.lock().ok()?.get(&key)
             && self.is_live(ptr)
-            // SAFETY: `is_live` confirmou que o objeto ainda está no GObjects.
-            && unsafe { self.name_of(ptr) }.is_some_and(|n| n.eq_ignore_ascii_case(short))
+            && self
+                .name_of_checked(ptr)
+                .is_some_and(|n| n.eq_ignore_ascii_case(short))
         {
             return Some(ptr);
         }
         let found = (0..self.objects.len()).find_map(|i| {
             // SAFETY: índices dentro de `len`; objetos vêm do próprio GObjects.
-            unsafe {
-                let obj = self.objects.get(i)?;
-                if !self.name_of(obj)?.eq_ignore_ascii_case(short) {
-                    return None;
-                }
-                let class = self.header(obj)?.class_private as usize;
-                let kind = self.name_of(class)?;
-                kind.ends_with("Class").then_some(obj)
+            let item = unsafe { self.objects.item(i) }?;
+            let obj = item.object as usize;
+            if obj == 0 || (item.flags & INTERNAL_UNUSABLE) != 0 {
+                return None;
             }
+            // SAFETY: `header` usa `read_checked`.
+            let header = unsafe { self.header(obj) }?;
+            if !self
+                .names
+                .resolve_checked(header.name_private)?
+                .eq_ignore_ascii_case(short)
+            {
+                return None;
+            }
+            let class = header.class_private as usize;
+            if class == 0 {
+                return None;
+            }
+            let kind = self.name_of_checked(class)?;
+            kind.ends_with("Class").then_some(obj)
         })?;
         debug!(
             short,
@@ -712,7 +763,7 @@ impl Engine {
                 unsafe {
                     let item = self.objects.item(i)?;
                     let obj = item.object as usize;
-                    if obj == 0 {
+                    if obj == 0 || (item.flags & INTERNAL_UNUSABLE) != 0 {
                         return None;
                     }
                     let header = self.header(obj)?;
@@ -733,7 +784,7 @@ impl Engine {
                 unsafe {
                     let item = self.objects.item(i)?;
                     let obj = item.object as usize;
-                    if obj == 0 {
+                    if obj == 0 || (item.flags & INTERNAL_UNUSABLE) != 0 {
                         return None;
                     }
                     let header = self.header(obj)?;
@@ -1037,6 +1088,7 @@ mod tests {
                 process_event_index: 0,
                 actor_process_event: OnceLock::new(),
                 cache: Mutex::new(HashMap::new()),
+                first_instances: Mutex::new(HashMap::new()),
                 frames: Mutex::new(HashMap::new()),
             }
         }
@@ -1087,5 +1139,25 @@ mod tests {
         assert_eq!(engine.find_objects_by_class_short("Biped_Player"), [a, b]);
         assert_eq!(engine.find_objects_by_class_short("BP_Biped_Player_C"), [b]);
         assert!(engine.find_objects_by_class_short("Nada").is_empty());
+        assert_eq!(engine.instances_of(base), [a, b]);
+    }
+
+    #[test]
+    fn name_pool_rejects_entries_crossing_block_boundary() {
+        const BLOCK_BYTES: usize = name_pool::STRIDE << name_pool::BLOCK_OFFSET_BITS;
+        let mut block_buf = vec![0u8; BLOCK_BYTES + 64];
+        // Eintrag 4 Bytes vor Blockende mit deklarierter Länge 10 -> überschreitet Blockgrenze!
+        let near_end_offset = BLOCK_BYTES - 4;
+        let header: u16 = 10u16 << 6;
+        block_buf[near_end_offset..near_end_offset + 2].copy_from_slice(&header.to_le_bytes());
+        block_buf[near_end_offset + 2..near_end_offset + 12].copy_from_slice(b"0123456789");
+
+        let mut pool = Box::new([0usize; 3]);
+        pool[name_pool::BLOCKS_OFFSET / 8] = block_buf.as_ptr() as usize;
+        let names = Names {
+            pool: &raw const *pool as usize,
+        };
+        let bad_id = (near_end_offset / name_pool::STRIDE) as u32;
+        assert_eq!(names.entry_checked(bad_id), None);
     }
 }

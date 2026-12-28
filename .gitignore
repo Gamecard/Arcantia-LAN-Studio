@@ -10,6 +10,9 @@ target/
 *.log
 Arcantia-Launcher
 Arcantia-Launcher.exe
+client/arcantia-inject.exe
+client/arcantia-launcher.exe
+WebView2Loader.dll
 /server/arcantia-server
 arcantia_mod.dll
 Arcantia-Client-Windows.zip

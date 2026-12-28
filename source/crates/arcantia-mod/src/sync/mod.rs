@@ -23,6 +23,7 @@ mod netsim;
 pub mod playout;
 pub mod puppets;
 pub mod spells;
+pub mod story;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};

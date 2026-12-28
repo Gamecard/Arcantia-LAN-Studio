@@ -147,7 +147,11 @@ impl StoryTracker {
             .values()
             .filter(|m| m.status == 1 || m.status == 2 || m.status == 3)
             .take(STORY_MISSIONS_MAX)
-            .cloned()
+            .map(|m| {
+                let mut slim = m.clone();
+                slim.completed_tasks.clear();
+                slim
+            })
             .collect();
         PartyStoryState {
             mode: self.mode,
@@ -162,6 +166,8 @@ impl StoryTracker {
     /// Gibt `true` zurück, wenn sich der aktive Gruppenleiter dadurch geändert hat.
     pub fn on_player_joined(&mut self, player_id: PlayerId, account_id: AccountId) -> bool {
         if self.leader_id.is_none() {
+            self.reset_leader_motion();
+            self.current_level.clear();
             self.leader_id = Some(player_id);
             if self.leader_account_id.is_none() {
                 self.leader_account_id = Some(account_id);
@@ -170,13 +176,16 @@ impl StoryTracker {
         }
         // Kehrt der persistierte Gruppenleiter-Account zurück, übernimmt er wieder nahtlos.
         if self.leader_account_id == Some(account_id) && self.leader_id != Some(player_id) {
+            self.reset_leader_motion();
+            self.current_level.clear();
             self.leader_id = Some(player_id);
             return true;
         }
         false
     }
 
-    /// Behandelt das Verlassen eines Spielers; wählt bei Bedarf aus `remaining` einen neuen Leader.
+    /// Behandelt das Verlassen eines Spielers; wählt bei Bedarf aus `remaining` einen temporären
+    /// aktiven Online-Leader (`leader_id`), ohne den persistierten `leader_account_id` zu überschreiben.
     /// Gibt `true` zurück, wenn sich der aktive Gruppenleiter geändert hat.
     pub fn on_player_left(
         &mut self,
@@ -190,12 +199,8 @@ impl StoryTracker {
             return false;
         }
         self.reset_leader_motion();
-        if let Some((next_pid, next_acc)) = remaining.next() {
-            self.leader_id = Some(next_pid);
-            self.leader_account_id = Some(next_acc);
-        } else {
-            self.leader_id = None;
-        }
+        self.current_level.clear();
+        self.leader_id = remaining.next().map(|(pid, _)| pid);
         true
     }
 
@@ -204,6 +209,15 @@ impl StoryTracker {
         self.leader_pre_cinematic_pos = None;
         self.leader_in_cinematic = false;
         self.pending_tethers.clear();
+    }
+
+    /// Registriert einen vom Server ausgelösten Respawn/Teleport des Gruppenleiters, damit die
+    /// Positionsänderung keinen `LeaderDungeonJump`-Fehlalarm auslöst.
+    pub fn note_server_teleport(&mut self, player_id: PlayerId, pos: Vec3) {
+        if self.leader_id == Some(player_id) && pos.is_finite() {
+            self.leader_last_free_pos = Some(pos);
+            self.leader_pre_cinematic_pos = None;
+        }
     }
 
     /// Prüft Rate-Limit (max. 6/s) und Deduplizierung (1,5 s) für ein Welt-[`SceneRigEvent`] (Stufe 3).
@@ -262,6 +276,9 @@ impl StoryTracker {
         }
 
         if self.leader_id == Some(player_id) {
+            if pos.distance(Vec3::ZERO) < 500.0 {
+                return MotionTrigger::None;
+            }
             if in_cinematic {
                 if !self.leader_in_cinematic {
                     self.leader_pre_cinematic_pos = self.leader_last_free_pos.or(Some(pos));
@@ -354,6 +371,7 @@ impl StoryTracker {
             self.leader_id != Some(player_id) || self.leader_account_id != Some(account_id);
         if changed {
             self.reset_leader_motion();
+            self.current_level.clear();
         }
         self.leader_id = Some(player_id);
         self.leader_account_id = Some(account_id);
@@ -641,5 +659,52 @@ mod tests {
 
         assert!(tracker.on_player_left(1, [(2, 200)].into_iter()));
         assert_eq!(tracker.leader_id, Some(2));
+        assert_eq!(
+            tracker.leader_account_id,
+            Some(100),
+            "Disconnect darf den persistierten Gruppenleiter-Account nicht überschreiben"
+        );
+        assert!(tracker.current_level.is_empty());
+
+        // Kehrt der ursprüngliche Gruppenleiter (Account 100) mit neuer PlayerId 3 zurück,
+        // übernimmt er die Führung wieder nahtlos und setzt Bewegung/Level zurück.
+        tracker.current_level = "Sanctum_Dungeon".into();
+        assert!(tracker.on_player_joined(3, 100));
+        assert_eq!(tracker.leader_id, Some(3));
+        assert_eq!(tracker.leader_account_id, Some(100));
+        assert!(tracker.current_level.is_empty());
+    }
+
+    #[test]
+    fn server_teleport_and_near_origin_mocap_do_not_trigger_false_dungeon_jump() {
+        let mut tracker = StoryTracker::new(StoryMode::VanillaStory);
+        tracker.on_player_joined(1, 100);
+
+        let start = Vec3::new(10_000.0, 10_000.0, 0.0);
+        assert_eq!(
+            tracker.observe_player_motion(1, start, 0.0, false, 1.0),
+            MotionTrigger::None
+        );
+
+        // Koordinaten nahe Weltursprung (< 500 cm, Mocap-Box) werden komplett ignoriert:
+        assert_eq!(
+            tracker.observe_player_motion(1, Vec3::new(120.0, -80.0, 10.0), 0.0, false, 5.0),
+            MotionTrigger::None
+        );
+
+        // Server-seitiger Respawn / Portal-Teleport aktualisiert die Referenzposition ohne DungeonJump:
+        let portal_dest = Vec3::new(80_000.0, -40_000.0, -5_000.0);
+        tracker.note_server_teleport(1, portal_dest);
+        assert_eq!(
+            tracker.observe_player_motion(
+                1,
+                Vec3::new(80_100.0, -40_000.0, -5_000.0),
+                45.0,
+                false,
+                10.0
+            ),
+            MotionTrigger::None,
+            "Server-Teleport/Respawn darf keinen LeaderDungeonJump auslösen"
+        );
     }
 }

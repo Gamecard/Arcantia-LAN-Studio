@@ -49,6 +49,46 @@ pub struct SpellSlot {
     pub spell: String,
 }
 
+/// Intro-Grundfähigkeiten, die im Modus `StoryMode::VanillaStory` aus `Welcome.game_unlocks`
+/// erhalten bleiben dürfen (alle übrigen Zauber, Besen, Alohomora 1–3 und Schnellreise-Wildcards
+/// werden im Story-Modus regulär über die Missionen freigeschaltet).
+pub const VANILLA_STORY_ALLOWED_SPELL_LOCKS: [&str; 3] =
+    ["Spell_AimMode", "Spell_Lumos", "Spell_Revelio"];
+
+/// Filtert für `StoryMode::VanillaStory` Sandbox-Wildcards und Vorab-Cheats (`"*"`, `"FT_*"`,
+/// `"BroomAvailable"`, `"Spell_Alohomora*"` sowie später in der Story erlernte `"Spell_*"`-Locks)
+/// aus `game_unlocks` heraus, ohne die Rohliste des Clients zu verändern.
+pub fn filter_vanilla_story_unlocks(game_unlocks: &[String]) -> Vec<String> {
+    game_unlocks
+        .iter()
+        .filter(|entry| {
+            let s = entry.trim();
+            if s.is_empty() {
+                return false;
+            }
+            if s.starts_with('!') {
+                return true;
+            }
+            if s.contains('*') {
+                return false;
+            }
+            if s.eq_ignore_ascii_case("BroomAvailable")
+                || s.starts_with("Broom")
+                || s.starts_with("FT_")
+            {
+                return false;
+            }
+            if s.starts_with("Spell_") {
+                return VANILLA_STORY_ALLOWED_SPELL_LOCKS
+                    .iter()
+                    .any(|allowed| s.eq_ignore_ascii_case(allowed));
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
 /// Übernimmt gespeicherte Spieler-Slots ins Loadout und stellt sicher, dass alle
 /// gespeicherten Zauber auch im `LockManager` freigeschaltet werden.
 pub fn merge_saved_slots(loadout: &mut Loadout, saved: &[SpellSlot]) {
@@ -282,5 +322,62 @@ mod tests {
         assert_eq!(loadout.slots, saved);
         assert!(loadout.unlocks.contains(&"Spell_TestSpell_3_3".to_owned()));
         assert!(loadout.unlocks.contains(&"Spell_Confringo".to_owned()));
+    }
+
+    #[test]
+    fn vanilla_story_unlock_filter_strips_wildcards_broom_alohomora_and_ft() {
+        let raw: Vec<String> = [
+            "*",
+            "!M_*",
+            "!Mission_*",
+            "!*Test*",
+            "!FT_OL_SNC_*",
+            "!FT_HW_Haven",
+            "FT_*",
+            "FT_HW_Library",
+            "Spell_AimMode",
+            "Spell_Lumos",
+            "Spell_Revelio",
+            "Spell_Reparo",
+            "Spell_Accio",
+            "Spell_Levioso",
+            "Spell_Wingardium",
+            "Spell_Disillusionment",
+            "Spell_Alohomora",
+            "Spell_Alohomora_L2",
+            "Spell_Alohomora_L3",
+            "BroomAvailable",
+        ]
+        .map(str::to_owned)
+        .into();
+
+        let filtered = filter_vanilla_story_unlocks(&raw);
+        let game = [
+            GameLock {
+                name: "Menu_Inventory".into(),
+                locked: true,
+            },
+            GameLock {
+                name: "FT_OL_HamletHearth_HN_BD".into(),
+                locked: true,
+            },
+        ];
+        let mut loadout = build(&SpellBook::default(), 10, &filtered, &game, 0);
+        assert_eq!(
+            loadout.unlocks,
+            vec!["Spell_AimMode", "Spell_Lumos", "Spell_Revelio"]
+        );
+        assert!(loadout.slots.is_empty());
+
+        // Erspielte / gespeicherte Zauberslots greifen weiterhin im VanillaStory-Modus!
+        let saved = vec![SpellSlot {
+            group: 0,
+            slot: 0,
+            action: 0,
+            spell: "Accio".into(),
+        }];
+        merge_saved_slots(&mut loadout, &saved);
+        assert_eq!(loadout.slots, saved);
+        assert!(loadout.unlocks.contains(&"Spell_Accio".to_owned()));
     }
 }

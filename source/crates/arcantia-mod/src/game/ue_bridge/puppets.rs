@@ -472,6 +472,14 @@ pub(super) struct Puppets {
     cinematic_hidden: bool,
 }
 
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Puppets {
     pub fn new(
         engine: Arc<Engine>,
@@ -538,6 +546,7 @@ impl Puppets {
             return;
         }
         self.cinematic_hidden = hidden;
+        calls::set_cinematic_hidden_flag(hidden);
         let mut actors: Vec<ObjectPtr> = self
             .registry
             .actors()
@@ -545,9 +554,18 @@ impl Puppets {
             .collect();
         actors.extend(self.player_brooms.values().copied());
         actors.extend(self.player_mounts.values().map(|(m, _, _)| *m));
-        for &(wand_ptr, _, wand_normally_hidden) in self.player_wands.values() {
-            if hidden || !wand_normally_hidden {
-                actors.push(wand_ptr);
+        for (key, (wand_ptr, _, wand_hidden)) in &mut self.player_wands {
+            let on_broom_or_mount = self.wanted_mounts.get(key).copied().unwrap_or(0) != 0
+                || self.poses.get(key).is_some_and(|p| {
+                    p.motion.movement_mode == movement_mode::FLYING
+                        || p.motion.clip == Clip::BroomFly
+                });
+            if hidden {
+                *wand_hidden = true;
+                actors.push(*wand_ptr);
+            } else if !on_broom_or_mount {
+                *wand_hidden = false;
+                actors.push(*wand_ptr);
             }
         }
         if !actors.is_empty() {
@@ -975,13 +993,14 @@ impl Puppets {
         let PuppetKey::Player(pid) = key else {
             return;
         };
+        let should_hide = is_flying || self.cinematic_hidden;
         if let Some((wand, current_style, hidden)) = self.player_wands.get_mut(&key) {
             let wanted_style = self.player_wand_styles.get(&pid).cloned();
             let style_update = wanted_style
                 .as_ref()
                 .filter(|s| *s != current_style)
                 .cloned();
-            let hidden_update = (*hidden != is_flying).then_some(is_flying);
+            let hidden_update = (*hidden != should_hide).then_some(should_hide);
             if style_update.is_some() || hidden_update.is_some() {
                 if let Some(ref s) = style_update {
                     *current_style = s.clone();
@@ -1151,6 +1170,8 @@ impl Puppets {
 
     /// Troca de mapa: os atores sumiram junto com o mundo.
     pub fn world_unloaded(&mut self) {
+        self.cinematic_hidden = false;
+        calls::set_cinematic_hidden_flag(false);
         self.registry.world_unloaded();
         self.ops.clear();
         self.sent.clear();
@@ -1194,6 +1215,8 @@ impl Puppets {
 
     /// Fim da sessão: destrói tudo agora.
     pub fn clear(&mut self, world_context: Option<ObjectPtr>) {
+        self.cinematic_hidden = false;
+        calls::set_cinematic_hidden_flag(false);
         self.ops.clear();
         for actor in self.registry.forget_all() {
             self.ops.push(Op::Destroy {
@@ -1911,6 +1934,7 @@ impl Puppets {
                     .instances_of(class)
                     .into_iter()
                     .filter_map(|a| {
+                        // SAFETY: `a` stammt frisch aus `instances_of` (live geprüft).
                         let n = unsafe { self.engine.name_of(a) }?;
                         if n.to_ascii_lowercase().starts_with(pfx) {
                             Some((a, n))
@@ -1939,6 +1963,7 @@ impl Puppets {
 
         let (assets, names): (Vec<ObjectPtr>, Vec<String>) = filtered.into_iter().unzip();
         let chosen = clips::choose(&names);
+        // SAFETY: `skeleton` wurde zu Beginn der Funktion mit `is_live` geprüft.
         let sk_name = unsafe { self.engine.name_of(skeleton) }.unwrap_or_default();
         if let Some(s) = self.clip_scans.get_mut(archetype) {
             if !chosen.is_empty() && names.len() == prev_count {
@@ -2064,8 +2089,16 @@ impl Puppets {
                     debug!(?key, "boneco criado");
                     if self.defeated.contains(&key) {
                         self.drop_body(key, actor); // caiu enquanto era criado
-                    } else if let Some(&fraction) = self.health.get(&key) {
-                        self.ops.push(Op::Health { actor, fraction });
+                    } else {
+                        if let Some(&fraction) = self.health.get(&key) {
+                            self.ops.push(Op::Health { actor, fraction });
+                        }
+                        if self.cinematic_hidden {
+                            self.ops.push(Op::SetActorsHidden {
+                                actors: vec![actor],
+                                hidden: true,
+                            });
+                        }
                     }
                 }
                 Feedback::BroomSpawned { key, broom } => {
@@ -2082,6 +2115,12 @@ impl Puppets {
                                 && old != b
                             {
                                 self.ops.push(Op::Destroy { actor: old });
+                            }
+                            if self.cinematic_hidden {
+                                self.ops.push(Op::SetActorsHidden {
+                                    actors: vec![b],
+                                    hidden: true,
+                                });
                             }
                             self.sent.remove(&key);
                             info!(?key, "visueller Remote-Besen gespawnt");
@@ -2114,6 +2153,12 @@ impl Puppets {
                             {
                                 self.ops.push(Op::Destroy { actor: old });
                             }
+                            if self.cinematic_hidden {
+                                self.ops.push(Op::SetActorsHidden {
+                                    actors: vec![m],
+                                    hidden: true,
+                                });
+                            }
                             self.sent.remove(&key);
                             info!(?key, archetype, "visuelles Remote-Reittier gespawnt");
                         }
@@ -2137,17 +2182,20 @@ impl Puppets {
                         self.registry.actor(key).is_some() && !self.defeated.contains(&key);
                     match (wand, still_alive) {
                         (Some(w), true) => {
-                            let is_flying = self
-                                .poses
-                                .get(&key)
-                                .is_some_and(|p| p.motion.movement_mode == movement_mode::FLYING);
+                            let on_mount = self.wanted_mounts.get(&key).copied().unwrap_or(0) != 0;
+                            let is_flying = on_mount
+                                || self
+                                    .poses
+                                    .get(&key)
+                                    .is_some_and(|p| p.motion.movement_mode == movement_mode::FLYING);
+                            let should_hide = is_flying || self.cinematic_hidden;
                             if let Some((old, _, _)) =
-                                self.player_wands.insert(key, (w, style, is_flying))
+                                self.player_wands.insert(key, (w, style, should_hide))
                                 && old != w
                             {
                                 self.ops.push(Op::Destroy { actor: old });
                             }
-                            if is_flying
+                            if should_hide
                                 && let Some(actor) = self.registry.actor(key).map(|a| a as ObjectPtr)
                             {
                                 self.ops.push(Op::UpdateWand {
@@ -2195,6 +2243,7 @@ impl Puppets {
                         && let Some(skel) = calls::clip_skeleton(ptr)
                         && let Some(name) = calls::object_name(ptr)
                     {
+                        // SAFETY: `ptr` ist `is_live`-geprüft.
                         let clip_name = unsafe { self.engine.name_of(ptr) }.unwrap_or_default();
                         info!(
                             clip = %clip_name,
@@ -2214,6 +2263,7 @@ impl Puppets {
                         if let Some(dur) = calls::cast_anim_duration(ptr, CAST_PLAY_RATE) {
                             self.cast_duration = dur;
                         }
+                        // SAFETY: `ptr` ist `is_live`-geprüft.
                         let clip_name = unsafe { self.engine.name_of(ptr) }.unwrap_or_default();
                         info!(
                             clip = %clip_name,
@@ -2316,8 +2366,18 @@ impl Puppets {
         }
         if !hooks::is_installed() {
             for op in std::mem::take(&mut self.ops) {
-                if let Op::Spawn { key, .. } = op {
-                    self.registry.cancel_spawn(key);
+                match op {
+                    Op::Spawn { key, .. } => self.registry.cancel_spawn(key),
+                    Op::SpawnBroom { key, .. } => {
+                        self.broom_spawning.remove(&key);
+                    }
+                    Op::SpawnMount { key, .. } => {
+                        self.mount_spawning.remove(&key);
+                    }
+                    Op::SpawnWand { key, .. } => {
+                        self.wand_spawning.remove(&key);
+                    }
+                    _ => {}
                 }
             }
             return;
@@ -2356,7 +2416,7 @@ impl Puppets {
         if self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
             // A game thread está parada (carregamento): descarta só o que se renova a cada
             // tick (movimentos e efeitos); criar/destruir/visual seguem na fila.
-            ops.retain(|op| !matches!(op, Op::Move { .. } | Op::Fx(_)));
+            ops.retain(|op| !matches!(op, Op::Move { .. } | Op::Fx(_) | Op::MoveFx { .. }));
             self.sent.clear();
             if ops.is_empty() {
                 return;
@@ -2374,8 +2434,8 @@ impl Puppets {
         let clips = Arc::clone(&self.clips);
         in_flight.fetch_add(1, Ordering::AcqRel);
         hooks::run_on_game_thread(move || {
+            let _guard = InFlightGuard(in_flight);
             execute(&engine, world_context, ops, &clips, &tx);
-            in_flight.fetch_sub(1, Ordering::AcqRel);
         });
     }
 }
@@ -2476,6 +2536,9 @@ fn execute(
                         }
                         if let Err(e) = calls::set_native_damage_now(engine, actor, false) {
                             debug!(?key, "dano do jogo no boneco novo: {e:#}");
+                        }
+                        if calls::is_cinematic_hidden() {
+                            let _ = calls::set_actor_hidden_now(engine, actor, true);
                         }
                         // Kein PlayAnimation direkt im Spawn-Frame (erst nach ANIM_SETTLE),
                         // damit ReloadCharacter() das USkeletalMeshComponent sauber fertig laden kann.
@@ -2861,7 +2924,11 @@ fn execute(
                     let _ = calls::set_wand_style_now(engine, wand, s);
                 }
                 if let Some(h) = hidden {
-                    let _ = calls::set_actor_hidden_now(engine, wand, h);
+                    let _ = calls::set_actor_hidden_now(
+                        engine,
+                        wand,
+                        h || calls::is_cinematic_hidden(),
+                    );
                 }
             }
             Op::Move {

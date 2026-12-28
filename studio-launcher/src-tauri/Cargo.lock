@@ -76,17 +76,19 @@ dependencies = [
 
 [[package]]
 name = "arcantia-studio-launcher"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "anyhow",
  "arcantia-net",
  "arcantia-protocol",
  "directories",
  "flate2",
+ "hex",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tokio",

@@ -35,6 +35,15 @@ const PROBE_GAME_STATE_SLOT: &str = "_arcantia_probe_dir";
 
 /// Gecachtes Zielverzeichnis (`%LOCALAPPDATA%\Hogwarts Legacy\Saved\SaveGames\<account_id>`).
 static GAME_SAVE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Seit wann der lokale Spieler durchgehend in einer Cutscene (`IN_CINEMATIC`) ist (180-s-Notbremse).
+static CINEMATIC_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Setzt den Cutscene-Zeitstempel zurück (beim Welt-Unload oder Wechsel des `local_player`).
+pub(super) fn reset_cinematic_timer() {
+    if let Ok(mut since) = CINEMATIC_SINCE.lock() {
+        *since = None;
+    }
+}
 
 pub(super) const PERSISTENT_DATA_GET_INSTANCE: arcantia_sdk::FunctionRef =
     arcantia_sdk::FunctionRef {
@@ -445,8 +454,6 @@ pub(super) fn reset_move_input_lock_now(engine: &Engine, player: ObjectPtr) -> R
     // Kamerafahrt/Bewegungssperre nicht vorzeitig aufgebrochen werden (Sicherheits-Obergrenze
     // 180 s für den Fall einer hängenden Szene). Sobald `in_cinematic` endet, werden unten
     // sowohl `IgnoreMoveInput` als auch die `GameLogic`-Stacks sofort freigeräumt.
-    static CINEMATIC_SINCE: std::sync::Mutex<Option<std::time::Instant>> =
-        std::sync::Mutex::new(None);
     let raw_cinematic =
         read_checked::<u8>(player + phoenix::biped_player::offsets::IN_CINEMATIC).unwrap_or(0) != 0;
     let in_cinematic = if let Ok(mut since) = CINEMATIC_SINCE.lock() {
@@ -553,12 +560,16 @@ pub(super) fn reset_move_input_lock_now(engine: &Engine, player: ObjectPtr) -> R
 /// Devolve o controle ao jogador: sem a história, o jogo às vezes deixa o personagem preso em
 /// modo de cutscene logo depois de um jogo novo.
 pub(super) fn leave_cinematic_now(engine: &Engine, player: ObjectPtr) -> Result<()> {
+    if !engine.is_live(player) {
+        return Ok(());
+    }
     let mut frame =
         engine.frame(&phoenix::biped_player::functions::PUT_PLAYER_INTO_CINEMATIC_STATE)?;
     frame.set_bool("bFlag", false)?;
     frame.set_bool("bAlterAbilities", true)?;
-    // SAFETY: game thread; o chamador conferiu que o personagem está vivo.
+    // SAFETY: game thread; conferido acima que o personagem está vivo.
     unsafe { engine.invoke(player, &mut frame) };
+    reset_cinematic_timer();
     debug!("personagem tirado do modo de cutscene");
     let _ = reset_move_input_lock_now(engine, player);
     Ok(())

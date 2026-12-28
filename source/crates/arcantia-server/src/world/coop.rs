@@ -107,12 +107,11 @@ pub fn parse_give_command(text: &str) -> Option<GiveCommand> {
     }
 
     // Variante D: /geben <Spieler> <Item...> [Menge]
-    let (item_tokens, quantity) = if args.len() >= 3
-        && args
-            .last()
-            .is_some_and(|last| last.chars().all(|c| c.is_ascii_digit()))
+    let (item_tokens, quantity) = if let Some(last) = args
+        .last()
+        .filter(|last| args.len() >= 3 && last.chars().all(|c| c.is_ascii_digit()))
     {
-        let qty = match args.last().unwrap().parse::<u32>() {
+        let qty = match last.parse::<u32>() {
             Ok(q) if q > 0 => q,
             _ => {
                 return Some(GiveCommand::Invalid(

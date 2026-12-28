@@ -31,6 +31,9 @@ use tracing::{debug, info};
 use super::calls::{
     cdo, in_fast_travel_window, is_character_loading_now, is_fast_traveling_now,
 };
+use crate::sync::story::{
+    advance_completed_steps, is_blueprint_step_nickname, next_task_progress_increment,
+};
 use crate::ue::call::{CallFrame, RawArray, UeString, read_fstring};
 use crate::ue::memory::read_checked;
 use crate::ue::{Engine, ObjectPtr};
@@ -52,7 +55,6 @@ const OFF_PROGRESS_LOCK_REWARDS: usize = 0x98; // TArray<FProgressLockRewardEntr
 
 /// Im Shipping-Binary (`0x1436fb29d: addq $0x20, %rbx`) verifizierte Größe von `FTaskData`.
 const FTASK_DATA_STRIDE: usize = 0x20;
-const OFF_TASK_DISPLAY_NAME: usize = 0x00; // FString (16 B)
 const OFF_TASK_IS_COMPLETE: usize = 0x10; // bool (1 B)
 const OFF_TASK_RUNTIME_VAL1: usize = 0x14; // i32 (4 B)
 const OFF_TASK_RUNTIME_VAL2: usize = 0x18; // i32 (4 B)
@@ -212,6 +214,10 @@ pub(super) struct MissionSync {
     known_missions: HashMap<String, MissionEntry>,
     known_locks: HashSet<String>,
     known_stats: HashMap<String, i32>,
+    /// Bereits lokal an `UpdateBlueprintTaskProgressBP` gemeldeter Zählerstand pro
+    /// `(mission_id, current_step)`, damit nur positive Differenzen (`inc = num - prev`)
+    /// aufaddiert werden.
+    applied_progress: HashMap<(String, String), i32>,
     pending_apply: VecDeque<StoryDelta>,
 }
 
@@ -227,6 +233,7 @@ impl Default for MissionSync {
             known_missions: HashMap::new(),
             known_locks: HashSet::new(),
             known_stats: HashMap::new(),
+            applied_progress: HashMap::new(),
             pending_apply: VecDeque::new(),
         }
     }
@@ -282,6 +289,16 @@ impl MissionSync {
         self.log_frame = None;
         self.step_frame = None;
         self.last_poll = None;
+    }
+
+    /// Setzt nach einem QUIC-Reconnect die Diff-Baseline des Gruppenleiters zurück, damit die
+    /// neue Server-Session beim nächsten Poll sofort den vollständigen Missionsstand erhält.
+    pub fn reset_leader_export_cache(&mut self) {
+        self.last_poll = None;
+        self.last_tracked = None;
+        self.known_missions.clear();
+        self.known_locks.clear();
+        self.known_stats.clear();
     }
 
     pub fn ready_for_poll(&self, entered_world: Option<Instant>, now: Instant) -> bool {
@@ -340,19 +357,21 @@ impl MissionSync {
         if self
             .log_frame
             .as_ref()
-            .is_none_or(|f| !engine.is_live(f.function))
+            .is_none_or(|f| !f.is_function_valid(engine))
         {
             self.log_frame = Some(engine.frame(&FN_GET_MISSION_LOG_DATA_BP)?);
         }
         if self
             .step_frame
             .as_ref()
-            .is_none_or(|f| !engine.is_live(f.function))
+            .is_none_or(|f| !f.is_function_valid(engine))
         {
             self.step_frame = Some(engine.frame(&FN_GET_MISSION_STEP_BP)?);
         }
 
-        let log_f = self.log_frame.as_mut().expect("log_frame initialisiert");
+        let Some(log_f) = self.log_frame.as_mut() else {
+            return Ok(None);
+        };
         let _ = log_f.set::<i32>("OutTrackedMissionIndex", -1);
         // SAFETY: Game-Thread; statische Methode auf `Phoenix.MissionManager`-CDO.
         // `ReturnValue` bleibt absichtlich erhalten, damit UE4s `operator=` den alten Puffer freigibt.
@@ -435,7 +454,6 @@ impl MissionSync {
                 }
             }
 
-            let mut completed_tasks = Vec::new();
             let mut progress_num = 0i32;
             let mut progress_goal = 0i32;
             if let Some(tasks_arr) = read_checked::<RawArray>(base + OFF_TASK_STATES)
@@ -449,12 +467,11 @@ impl MissionSync {
                         read_checked::<u8>(t_base + OFF_TASK_IS_COMPLETE).unwrap_or(0) != 0;
                     let v1 = read_checked::<i32>(t_base + OFF_TASK_RUNTIME_VAL1).unwrap_or(0);
                     let v2 = read_checked::<i32>(t_base + OFF_TASK_RUNTIME_VAL2).unwrap_or(0);
-                    let t_name = read_checked::<RawArray>(t_base + OFF_TASK_DISPLAY_NAME)
-                        .map(|r| truncate_clean(&read_fstring(r), STORY_STEP_NAME_MAX))
-                        .unwrap_or_default();
-                    if t_done && !t_name.is_empty() {
-                        completed_tasks.push(t_name);
-                    } else if !t_done && v2 > 0 && v1 >= 0 {
+                    // `FTaskData.DisplayName` enthält lokalisierte UI-Sätze (mit Leer-/Satzzeichen)
+                    // und ist kein Blueprint-Step-Nickname; aus `FTaskData` wird daher nur der
+                    // laufende Zählerstand übernommen, während abgeschlossene Step-Nicknames aus
+                    // dem Übergang `prev_step -> current_step` von `GetMissionStepBP` stammen.
+                    if !t_done && v2 > 0 && v1 >= 0 {
                         progress_num = v1;
                         progress_goal = v2;
                     }
@@ -465,6 +482,12 @@ impl MissionSync {
             if status == 0 && !self.known_missions.contains_key(&mission_id) {
                 continue;
             }
+
+            let completed_tasks = advance_completed_steps(
+                self.known_missions.get(&mission_id),
+                &current_step,
+                status,
+            );
 
             let entry = MissionEntry {
                 mission_id: mission_id.clone(),
@@ -564,151 +587,172 @@ impl MissionSync {
             Ok(Some(delta))
         }
     }
-}
-
-/// Wendet ein Batch empfangener [`StoryDelta`]s auf einem Mitspieler auf der Game-Thread an.
-pub(super) fn apply_story_deltas_now(
-    engine: &Engine,
-    player: ObjectPtr,
-    deltas: &[StoryDelta],
-) -> Result<bool> {
-    if !engine.is_live(player)
-        || is_fast_traveling_now(engine)
-        || in_fast_travel_window()
-        || is_character_loading_now(engine, player)
-    {
-        return Ok(false);
-    }
-
-    let lock_cdo = cdo(engine, phoenix::lock_manager_interface::FULL_NAME).ok();
-    let stats_cdo = cdo(engine, STATS_MANAGER_CLASS).ok();
-    let mm_cdo = cdo(engine, MISSION_MANAGER_CLASS).ok();
-    let mbp_cdo = cdo(engine, MISSION_BP_LIBRARY_CLASS).ok();
-
-    for delta in deltas {
-        // 1. Voraussetzungs-Locks öffnen.
-        if let Some(lm) = lock_cdo
-            && let Ok(mut uf) = engine.frame(&phoenix::lock_manager_interface::functions::UNLOCK)
+    /// Wendet ein Batch empfangener [`StoryDelta`]s auf einem Mitspieler auf der Game-Thread an.
+    pub fn apply_story_deltas_now(
+        &mut self,
+        engine: &Engine,
+        player: ObjectPtr,
+        deltas: &[StoryDelta],
+    ) -> Result<bool> {
+        if !engine.is_live(player)
+            || is_fast_traveling_now(engine)
+            || in_fast_travel_window()
+            || is_character_loading_now(engine, player)
         {
-            for lock_name in &delta.unlocked_locks {
-                // SAFETY: Game-Thread.
-                if let Ok(id) = unsafe { engine.make_name(lock_name) } {
-                    uf.reset();
-                    if uf.set("LockId", id).is_ok() {
-                        // SAFETY: Game-Thread; statische Methode auf CDO.
-                        unsafe { engine.invoke(lm, &mut uf) };
-                    }
-                }
-            }
+            return Ok(false);
         }
 
-        // 2. Story-Stats setzen (löst in Hogwarts Legacy `MissionManager::HandleStatChanged` aus).
-        if let Some(sm) = stats_cdo {
-            for st in &delta.updated_stats {
-                // SAFETY: Game-Thread.
-                let Ok(fname) = (unsafe { engine.make_name(&st.key) }) else {
-                    continue;
-                };
-                if let Ok(mut add) = engine.frame(&FN_STATS_ADD_NEW)
-                    && add.set("StatID", fname).is_ok()
-                    && add.set::<i32>("Value", st.value).is_ok()
-                {
-                    // SAFETY: Game-Thread; statische Methode auf CDO.
-                    unsafe { engine.invoke(sm, &mut add) };
-                }
-                if let Ok(mut set) = engine.frame(&FN_STATS_SET)
-                    && set.set("Key", fname).is_ok()
-                    && set.set::<i32>("Value", st.value).is_ok()
-                {
-                    // SAFETY: Game-Thread; statische Methode auf CDO.
-                    unsafe { engine.invoke(sm, &mut set) };
-                }
-            }
-        }
+        let lock_cdo = cdo(engine, phoenix::lock_manager_interface::FULL_NAME).ok();
+        let stats_cdo = cdo(engine, STATS_MANAGER_CLASS).ok();
+        let mm_cdo = cdo(engine, MISSION_MANAGER_CLASS).ok();
+        let mbp_cdo = cdo(engine, MISSION_BP_LIBRARY_CLASS).ok();
 
-        // 3. Missions-Schritte & Zähler-Fortschritt nachziehen.
-        if let (Some(mm), Some(mbp)) = (mm_cdo, mbp_cdo) {
-            for m in &delta.missions {
-                // SAFETY: Game-Thread.
-                let Ok(m_fname) = (unsafe { engine.make_name(&m.mission_id) }) else {
-                    continue;
-                };
-
-                for task_step in &m.completed_tasks {
-                    let step_ue = UeString::new(task_step);
-                    if let Ok(mut cf) = engine.frame(&FN_COMPLETE_MISSION_TASK)
-                        && cf.set("MissionID", m_fname).is_ok()
-                        && cf.set("StepName", step_ue.as_fstring()).is_ok()
-                    {
-                        // SAFETY: Game-Thread; statische Methode auf CDO; step_ue lebt bis nach invoke.
-                        unsafe { engine.invoke(mbp, &mut cf) };
-                    }
-                    if let Ok(mut bf) = engine.frame(&FN_COMPLETE_BP_CONDITION)
-                        && bf.set("MissionID", m_fname).is_ok()
-                        && bf.set("missionStepNickname", step_ue.as_fstring()).is_ok()
-                    {
-                        // SAFETY: Game-Thread; statische Methode auf CDO; step_ue lebt bis nach invoke.
-                        unsafe { engine.invoke(mm, &mut bf) };
-                    }
-                }
-
-                if !m.current_step.is_empty() && m.progress_goal > 0 && m.progress_num > 0 {
-                    let step_ue = UeString::new(&m.current_step);
-                    if let Ok(mut pf) = engine.frame(&FN_UPDATE_TASK_PROGRESS_BP)
-                        && pf.set("MissionID", m_fname).is_ok()
-                        && pf.set("missionStepNickname", step_ue.as_fstring()).is_ok()
-                        && pf.set::<i32>("ProgressIncrement", m.progress_num).is_ok()
-                        && pf.set::<i32>("ProgressGoal", m.progress_goal).is_ok()
-                    {
-                        // SAFETY: Game-Thread; statische Methode auf CDO; step_ue lebt bis nach invoke.
-                        unsafe { engine.invoke(mm, &mut pf) };
-                    }
-                }
-
-                if m.status == 4 && !m.current_step.is_empty() {
-                    let step_ue = UeString::new(&m.current_step);
-                    if let Ok(mut cf) = engine.frame(&FN_COMPLETE_MISSION_TASK)
-                        && cf.set("MissionID", m_fname).is_ok()
-                        && cf.set("StepName", step_ue.as_fstring()).is_ok()
-                    {
-                        // SAFETY: Game-Thread; statische Methode auf CDO.
-                        unsafe { engine.invoke(mbp, &mut cf) };
-                    }
-                }
-
-                if let Ok(mut req) = engine.frame(&FN_REQUEST_MISSION_UPDATE_BP)
-                    && req.set("MissionID", m_fname).is_ok()
-                {
-                    // SAFETY: Game-Thread; statische Methode auf CDO.
-                    unsafe { engine.invoke(mm, &mut req) };
-                }
-            }
-
-            // 4. Aktive Fokus-Mission & goldenen Wegweiser setzen.
-            if let Some(tracked) = &delta.tracked_mission
-                && !tracked.is_empty()
-                // SAFETY: Game-Thread.
-                && let Ok(t_fname) = unsafe { engine.make_name(tracked) }
+        for delta in deltas {
+            // 1. Voraussetzungs-Locks öffnen.
+            if let Some(lm) = lock_cdo
+                && let Ok(mut uf) =
+                    engine.frame(&phoenix::lock_manager_interface::functions::UNLOCK)
             {
-                if let Ok(mut ff) = engine.frame(&FN_SET_FOCUS_MISSION_BP)
-                    && ff.set("MissionID", t_fname).is_ok()
-                {
-                    // SAFETY: Game-Thread; statische Methode auf CDO.
-                    unsafe { engine.invoke(mm, &mut ff) };
+                for lock_name in &delta.unlocked_locks {
+                    // SAFETY: Game-Thread.
+                    if let Ok(id) = unsafe { engine.make_name(lock_name) } {
+                        uf.reset();
+                        if uf.set("LockId", id).is_ok() {
+                            // SAFETY: Game-Thread; statische Methode auf CDO.
+                            unsafe { engine.invoke(lm, &mut uf) };
+                        }
+                    }
                 }
-                if let Ok(mut tf) = engine.frame(&FN_TRACK_MISSION)
-                    && tf.set("MissionID", t_fname).is_ok()
+            }
+
+            // 2. Story-Stats setzen (löst in Hogwarts Legacy `MissionManager::HandleStatChanged` aus).
+            if let Some(sm) = stats_cdo {
+                for st in &delta.updated_stats {
+                    // SAFETY: Game-Thread.
+                    let Ok(fname) = (unsafe { engine.make_name(&st.key) }) else {
+                        continue;
+                    };
+                    if let Ok(mut add) = engine.frame(&FN_STATS_ADD_NEW)
+                        && add.set("StatID", fname).is_ok()
+                        && add.set::<i32>("Value", st.value).is_ok()
+                    {
+                        // SAFETY: Game-Thread; statische Methode auf CDO.
+                        unsafe { engine.invoke(sm, &mut add) };
+                    }
+                    if let Ok(mut set) = engine.frame(&FN_STATS_SET)
+                        && set.set("Key", fname).is_ok()
+                        && set.set::<i32>("Value", st.value).is_ok()
+                    {
+                        // SAFETY: Game-Thread; statische Methode auf CDO.
+                        unsafe { engine.invoke(sm, &mut set) };
+                    }
+                }
+            }
+
+            // 3. Missions-Schritte & inkrementellen Zähler-Fortschritt nachziehen.
+            if let (Some(mm), Some(mbp)) = (mm_cdo, mbp_cdo) {
+                for m in &delta.missions {
+                    // SAFETY: Game-Thread.
+                    let Ok(m_fname) = (unsafe { engine.make_name(&m.mission_id) }) else {
+                        continue;
+                    };
+                    if m.status == 5 {
+                        self.applied_progress
+                            .retain(|(mid, _), _| mid != &m.mission_id);
+                    }
+
+                    for task_step in &m.completed_tasks {
+                        if !is_blueprint_step_nickname(task_step) {
+                            continue;
+                        }
+                        let step_ue = UeString::new(task_step);
+                        if let Ok(mut cf) = engine.frame(&FN_COMPLETE_MISSION_TASK)
+                            && cf.set("MissionID", m_fname).is_ok()
+                            && cf.set("StepName", step_ue.as_fstring()).is_ok()
+                        {
+                            // SAFETY: Game-Thread; statische Methode auf CDO; step_ue lebt bis nach invoke.
+                            unsafe { engine.invoke(mbp, &mut cf) };
+                        }
+                        if let Ok(mut bf) = engine.frame(&FN_COMPLETE_BP_CONDITION)
+                            && bf.set("MissionID", m_fname).is_ok()
+                            && bf.set("missionStepNickname", step_ue.as_fstring()).is_ok()
+                        {
+                            // SAFETY: Game-Thread; statische Methode auf CDO; step_ue lebt bis nach invoke.
+                            unsafe { engine.invoke(mm, &mut bf) };
+                        }
+                    }
+
+                    if let Some(inc) = next_task_progress_increment(
+                        &mut self.applied_progress,
+                        &m.mission_id,
+                        &m.current_step,
+                        m.progress_num,
+                        m.progress_goal,
+                    ) {
+                        let step_ue = UeString::new(&m.current_step);
+                        if let Ok(mut pf) = engine.frame(&FN_UPDATE_TASK_PROGRESS_BP)
+                            && pf.set("MissionID", m_fname).is_ok()
+                            && pf.set("missionStepNickname", step_ue.as_fstring()).is_ok()
+                            && pf.set::<i32>("ProgressIncrement", inc).is_ok()
+                            && pf.set::<i32>("ProgressGoal", m.progress_goal).is_ok()
+                        {
+                            // SAFETY: Game-Thread; statische Methode auf CDO; step_ue lebt bis nach invoke.
+                            unsafe { engine.invoke(mm, &mut pf) };
+                        }
+                    }
+
+                    if m.status == 4 && is_blueprint_step_nickname(&m.current_step) {
+                        let step_ue = UeString::new(&m.current_step);
+                        if let Ok(mut cf) = engine.frame(&FN_COMPLETE_MISSION_TASK)
+                            && cf.set("MissionID", m_fname).is_ok()
+                            && cf.set("StepName", step_ue.as_fstring()).is_ok()
+                        {
+                            // SAFETY: Game-Thread; statische Methode auf CDO.
+                            unsafe { engine.invoke(mbp, &mut cf) };
+                        }
+                        if let Ok(mut bf) = engine.frame(&FN_COMPLETE_BP_CONDITION)
+                            && bf.set("MissionID", m_fname).is_ok()
+                            && bf.set("missionStepNickname", step_ue.as_fstring()).is_ok()
+                        {
+                            // SAFETY: Game-Thread; statische Methode auf CDO.
+                            unsafe { engine.invoke(mm, &mut bf) };
+                        }
+                    }
+
+                    if let Ok(mut req) = engine.frame(&FN_REQUEST_MISSION_UPDATE_BP)
+                        && req.set("MissionID", m_fname).is_ok()
+                    {
+                        // SAFETY: Game-Thread; statische Methode auf CDO.
+                        unsafe { engine.invoke(mm, &mut req) };
+                    }
+                }
+
+                // 4. Aktive Fokus-Mission & goldenen Wegweiser setzen.
+                if let Some(tracked) = &delta.tracked_mission
+                    && !tracked.is_empty()
+                    // SAFETY: Game-Thread.
+                    && let Ok(t_fname) = unsafe { engine.make_name(tracked) }
                 {
-                    // SAFETY: Game-Thread; statische Methode auf CDO (`FMissionID` hat Layout `{ FName }` = 8 Bytes).
-                    unsafe { engine.invoke(mbp, &mut tf) };
+                    if let Ok(mut ff) = engine.frame(&FN_SET_FOCUS_MISSION_BP)
+                        && ff.set("MissionID", t_fname).is_ok()
+                    {
+                        // SAFETY: Game-Thread; statische Methode auf CDO.
+                        unsafe { engine.invoke(mm, &mut ff) };
+                    }
+                    if let Ok(mut tf) = engine.frame(&FN_TRACK_MISSION)
+                        && tf.set("MissionID", t_fname).is_ok()
+                    {
+                        // SAFETY: Game-Thread; statische Methode auf CDO (`FMissionID` hat Layout `{ FName }` = 8 Bytes).
+                        unsafe { engine.invoke(mbp, &mut tf) };
+                    }
                 }
             }
         }
-    }
 
-    info!(
-        batches = deltas.len(),
-        "Vanilla-Story-Fortschritt vom Gruppenleiter angewendet"
-    );
-    Ok(true)
+        info!(
+            batches = deltas.len(),
+            "Vanilla-Story-Fortschritt vom Gruppenleiter angewendet"
+        );
+        Ok(true)
+    }
 }

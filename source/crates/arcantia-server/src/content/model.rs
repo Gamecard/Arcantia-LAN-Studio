@@ -1,6 +1,7 @@
 //! Formato dos arquivos de conteúdo (TOML). Documentação para quem edita: `config/content/README.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{OnceLock, RwLock};
 
 use arcantia_protocol::{SpellInfo, SpellKind};
 use serde::{Deserialize, Serialize};
@@ -270,23 +271,117 @@ fn yes() -> bool {
 
 /// Ponto onde criaturas/NPCs aparecem.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawSpawnDef", into = "RawSpawnDef")]
 pub struct SpawnDef {
     pub id: String,
     /// `id` de uma criatura ou NPC.
     pub entity: String,
     /// Posição no mundo do jogo, em cm `[x, y, z]`.
     pub position: [f32; 3],
-    #[serde(default)]
     pub yaw: f32,
-    #[serde(default = "one")]
     pub count: u32,
     /// Espalha as `count` entidades num círculo deste raio (cm).
-    #[serde(default)]
     pub radius: f32,
     /// Sobrescreve o `respawn_secs` da criatura.
-    #[serde(default)]
     pub respawn_secs: Option<u32>,
-    #[serde(default = "yes")]
     pub enabled: bool,
+}
+
+type SpawnOverrideKey = (String, String, [u32; 3]);
+
+fn spawn_invulnerable_overrides() -> &'static RwLock<HashMap<SpawnOverrideKey, bool>> {
+    static OVERRIDES: OnceLock<RwLock<HashMap<SpawnOverrideKey, bool>>> = OnceLock::new();
+    OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+impl SpawnDef {
+    fn override_key(&self) -> SpawnOverrideKey {
+        (
+            self.id.clone(),
+            self.entity.clone(),
+            [
+                self.position[0].to_bits(),
+                self.position[1].to_bits(),
+                self.position[2].to_bits(),
+            ],
+        )
+    }
+
+    /// Liefert ein optionales `invulnerable`-Override aus der `[[spawn]]`-TOML-Definition.
+    pub fn invulnerable_override(&self) -> Option<bool> {
+        let map = spawn_invulnerable_overrides()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&self.override_key()).copied()
+    }
+
+    /// Setzt oder löscht ein `invulnerable`-Override für diesen Spawn.
+    pub fn set_invulnerable_override(&self, invulnerable: Option<bool>) {
+        let mut map = spawn_invulnerable_overrides()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = self.override_key();
+        match invulnerable {
+            Some(v) => {
+                map.insert(key, v);
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSpawnDef {
+    id: String,
+    entity: String,
+    position: [f32; 3],
+    #[serde(default)]
+    yaw: f32,
+    #[serde(default = "one")]
+    count: u32,
+    #[serde(default)]
+    radius: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    respawn_secs: Option<u32>,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invulnerable: Option<bool>,
+}
+
+impl From<RawSpawnDef> for SpawnDef {
+    fn from(raw: RawSpawnDef) -> Self {
+        let def = Self {
+            id: raw.id,
+            entity: raw.entity,
+            position: raw.position,
+            yaw: raw.yaw,
+            count: raw.count,
+            radius: raw.radius,
+            respawn_secs: raw.respawn_secs,
+            enabled: raw.enabled,
+        };
+        def.set_invulnerable_override(raw.invulnerable);
+        def
+    }
+}
+
+impl From<SpawnDef> for RawSpawnDef {
+    fn from(def: SpawnDef) -> Self {
+        let invulnerable = def.invulnerable_override();
+        Self {
+            id: def.id,
+            entity: def.entity,
+            position: def.position,
+            yaw: def.yaw,
+            count: def.count,
+            radius: def.radius,
+            respawn_secs: def.respawn_secs,
+            enabled: def.enabled,
+            invulnerable,
+        }
+    }
 }

@@ -30,6 +30,7 @@ struct Param {
 #[derive(Debug, Clone)]
 pub struct CallFrame {
     pub function: ObjectPtr,
+    function_fname: (u32, u32),
     name: &'static str,
     buf: Vec<u8>,
     /// Poucos por função: busca linear, sem diferenciar maiúsculas (como o `FName`).
@@ -45,8 +46,9 @@ impl Engine {
             .lock()
             .ok()
             .and_then(|f| f.get(function.full_name).cloned())
-            // Funções de Blueprint mudam de endereço quando o mapa é recarregado.
-            && self.is_live(cached.function)
+            // Funções de Blueprint mudam de endereço quando o mapa é recarregado, e o GC pode
+            // reciclar o endereço para outro UObject.
+            && cached.is_function_valid(self)
         {
             return Ok(cached);
         }
@@ -61,6 +63,12 @@ impl Engine {
         let func = self
             .find_function(function)
             .with_context(|| format!("{} não encontrada no GObjects", function.full_name))?;
+        let func_header: arcantia_sdk::ue::UObjectBase =
+            read_checked(func).context("cabeçalho da UFunction ilegível")?;
+        let function_fname = (
+            func_header.name_private.comparison_index,
+            func_header.name_private.number,
+        );
         let size: i32 = read_checked(func + reflection::USTRUCT_PROPERTIES_SIZE)
             .context("PropertiesSize ilegível")?;
         let size = usize::try_from(size)
@@ -94,6 +102,7 @@ impl Engine {
         }
         Ok(CallFrame {
             function: func,
+            function_fname,
             name: function.name,
             buf: vec![0u8; size.max(1)],
             params: Arc::new(params),
@@ -118,9 +127,10 @@ impl Engine {
             .ok()
             .and_then(|c| c.get(class_full).copied())
             && self.is_live(ptr)
-            // SAFETY: `ptr` ist als live geprüft; Header-Lesung und `is_a` prüfen jede Adresse.
+            // SAFETY: `ptr` ist als live geprüft; `header` nutzt `read_checked`.
             && let Some(header) = (unsafe { self.header(ptr) })
             && (header.name_private.comparison_index, header.name_private.number) == saved_name
+            // SAFETY: `ptr` ist live mit passendem FName, `class` stammt aus `find_class` (GObjects).
             && (unsafe { self.is_a(ptr, class) })
         {
             return Some(ptr);
@@ -185,6 +195,15 @@ impl Engine {
 }
 
 impl CallFrame {
+    /// Prüft, ob die gecachte `UFunction*` noch lebt und ihre ursprüngliche `FName`-Identität trägt.
+    pub fn is_function_valid(&self, engine: &Engine) -> bool {
+        engine.is_live(self.function)
+            // SAFETY: `self.function` wurde gerade via `is_live` geprüft; `header` nutzt `read_checked`.
+            && unsafe { engine.header(self.function) }.is_some_and(|h| {
+                (h.name_private.comparison_index, h.name_private.number) == self.function_fname
+            })
+    }
+
     /// Offset de um parâmetro no bloco (para observadores que leem o bloco do jogo).
     pub fn offset_of(&self, name: &str) -> Result<usize> {
         Ok(self.param(name)?.offset)

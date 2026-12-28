@@ -17,7 +17,7 @@ center = [357102.0, -455967.0, -78069.0]
 radius = 2500.0
 safe = true
 announce = true
-respawn = [385800.0, -522267.0, -81969.0]
+respawn = [357102.0, -455967.0, -78069.0]
 
 [[object]]
 id = "placa_da_praca"
@@ -112,3 +112,4 @@ id = "guarda_da_praca"
 entity = "guarda_da_ponte"
 position = [357400.0, -456000.0, -78069.0]
 yaw = 180.0
+invulnerable = true

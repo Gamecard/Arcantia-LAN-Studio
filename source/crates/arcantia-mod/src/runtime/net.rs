@@ -9,6 +9,8 @@
 //! token, com espera exponencial ([`super::reconnect::Backoff`]). A cada sucesso chega um novo
 //! [`NetEvent::Connected`]; o runtime reconcilia bonecos e entidades.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -73,6 +75,7 @@ impl Default for NetOptions {
 pub struct NetClient {
     commands: mpsc::UnboundedSender<NetCommand>,
     events: std_mpsc::Receiver<NetEvent>,
+    connected: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -85,6 +88,8 @@ impl NetClient {
     pub fn start_with(ticket: LaunchTicket, options: NetOptions) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (evt_tx, evt_rx) = std_mpsc::channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_bg = Arc::clone(&connected);
         let thread = std::thread::Builder::new()
             .name("arcantia-net".into())
             .spawn(move || {
@@ -94,18 +99,26 @@ impl NetClient {
                 {
                     Ok(rt) => rt,
                     Err(e) => {
+                        connected_bg.store(false, Ordering::Release);
                         let _ = evt_tx.send(NetEvent::Disconnected(format!("tokio: {e}")));
                         return;
                     }
                 };
-                runtime.block_on(run(ticket, options, cmd_rx, evt_tx));
+                runtime.block_on(run(ticket, options, cmd_rx, evt_tx, connected_bg));
             })
             .ok();
         Self {
             commands: cmd_tx,
             events: evt_rx,
+            connected,
             thread,
         }
+    }
+
+    /// `true`, solange eine aktive QUIC-Session steht (`true` direkt nach `Connected`,
+    /// sofort `false` bei Verbindungsabbruch/`ConnectionLost`/`Disconnected`).
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
     }
 
     fn control(&self, msg: ClientMessage) {
@@ -313,6 +326,7 @@ impl NetClient {
 
     /// Sai do servidor e espera a thread de rede terminar.
     pub fn shutdown(mut self) {
+        self.connected.store(false, Ordering::Release);
         let _ = self.commands.send(NetCommand::Leave);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -326,19 +340,24 @@ async fn run(
     options: NetOptions,
     mut commands: mpsc::UnboundedReceiver<NetCommand>,
     events: std_mpsc::Sender<NetEvent>,
+    connected: Arc<AtomicBool>,
 ) {
     let mut backoff = options.backoff.clone();
     loop {
         let cause = match connect(&ticket).await {
             Ok(session) => {
                 backoff.reset();
+                connected.store(true, Ordering::Release);
                 info!(player_id = session.welcome.player_id, server = %session.welcome.server_name, "conectado");
                 let _ = events.send(NetEvent::Connected(Box::new(session.welcome.clone())));
-                serve(session, &mut commands, &events).await
+                let cause = serve(session, &mut commands, &events).await;
+                connected.store(false, Ordering::Release);
+                cause
             }
             Err(NetError::Rejected(reason)) => DisconnectCause::Rejected(reason),
             Err(e) => DisconnectCause::Network(e.to_string()),
         };
+        connected.store(false, Ordering::Release);
         info!(cause = %cause.describe(), "sessão de rede terminou");
         if !options.reconnect || !cause.is_retryable() {
             let _ = events.send(NetEvent::Disconnected(cause.describe()));

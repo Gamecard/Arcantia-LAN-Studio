@@ -256,6 +256,11 @@ pub trait GameBridge {
         let _ = self.teleport_local(position, yaw);
     }
 
+    /// Setzt nach einem QUIC-Reconnect lokale Export-/Diff-Caches (`HostNpcMirror` &
+    /// `MissionSync`-Leader-Baseline) zurück, damit die neue Server-Session sofort den aktuellen
+    /// Stand erhält.
+    fn reset_reconnect_caches(&mut self) {}
+
     /// Exportiert den aktuellen In-Memory-Spielstand (`GameDBSave`, komprimiert mit zlib) für
     /// die Speicherung in der Server-Datenbank (v9).
     fn capture_game_state(&mut self) -> Option<Vec<u8>> {
@@ -456,6 +461,30 @@ pub fn server_gender(gender: u8) -> arcantia_protocol::Gender {
         1 => arcantia_protocol::Gender::Female,
         _ => arcantia_protocol::Gender::Unknown,
     }
+}
+
+/// Ermittelt anhand der UE4-Klassenhierarchie eines gesteuerten Pawns (`class_chain_names`),
+/// ob es sich um ein echtes Kreaturen-Reittier (`MOUNT_THESTRAL`, `MOUNT_GRAPHORN` oder
+/// `MOUNT_HIPPOGRIFF`) handelt. Gibt `None` für alle Nicht-Reittier-Pawns (z. B. Field-Guide-/
+/// Zaubermenü-3D-Bühne, Karte, Schlösserknacken, Teleskop) zurück!
+pub fn creature_mount_flag_for_class_chain<'a>(
+    class_names: impl IntoIterator<Item = &'a str>,
+) -> Option<u16> {
+    use arcantia_protocol::state_flags;
+
+    for name in class_names {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("thestral") {
+            return Some(state_flags::MOUNT_THESTRAL);
+        }
+        if lower.contains("graphorn") {
+            return Some(state_flags::MOUNT_GRAPHORN);
+        }
+        if lower.contains("hippogriff") {
+            return Some(state_flags::MOUNT_HIPPOGRIFF);
+        }
+    }
+    None
 }
 
 /// Personagens do próprio jogo que ficam como estão: não são gente nem bicho, só usam a classe
@@ -740,7 +769,7 @@ mod tests {
     #[test]
     fn preset_order_places_meshes_before_colors_and_markings() {
         use arcantia_protocol::{AvatarPreset, AvatarSlot};
-        let mut presets = vec![
+        let mut presets = [
             AvatarPreset { slot: AvatarSlot::EyebrowColor, name: "EyebrowColorFemale001".into() },
             AvatarPreset { slot: AvatarSlot::EyebrowShape, name: "EyebrowFemale013".into() },
             AvatarPreset { slot: AvatarSlot::EyeColor, name: "EyeColorFemale001".into() },
@@ -757,6 +786,37 @@ mod tests {
         assert!(idx(AvatarSlot::HeadStyle) < idx(AvatarSlot::FaceMarking0));
         assert!(idx(AvatarSlot::HairStyle) < idx(AvatarSlot::HairColor));
         assert!(idx(AvatarSlot::EyebrowShape) < idx(AvatarSlot::EyebrowColor));
+    }
+
+    #[test]
+    fn creature_mount_detection_rejects_ui_and_minigame_pawns() {
+        use arcantia_protocol::state_flags;
+
+        assert_eq!(
+            creature_mount_flag_for_class_chain(["BP_Thestral_Mount_C", "Creature_Character", "Pawn"]),
+            Some(state_flags::MOUNT_THESTRAL)
+        );
+        assert_eq!(
+            creature_mount_flag_for_class_chain(["BP_Graphorn_Mount_C", "Creature_Character", "Pawn"]),
+            Some(state_flags::MOUNT_GRAPHORN)
+        );
+        assert_eq!(
+            creature_mount_flag_for_class_chain(["BP_Hippogriff_Mount_C", "Creature_Character", "Pawn"]),
+            Some(state_flags::MOUNT_HIPPOGRIFF)
+        );
+        for non_mount in [
+            &["BP_FieldGuidePawn_C", "DefaultPawn", "Pawn", "Actor"][..],
+            &["BP_PauseMenuStagePawn_C", "Pawn", "Actor"][..],
+            &["BP_AlohomoraLockPawn_C", "Pawn", "Actor"][..],
+            &["BP_AstronomyTelescopePawn_C", "Pawn", "Actor"][..],
+            &["BP_Biped_Player_C", "Biped_Player", "Character", "Pawn"][..],
+        ] {
+            assert_eq!(
+                creature_mount_flag_for_class_chain(non_mount.iter().copied()),
+                None,
+                "{non_mount:?}"
+            );
+        }
     }
 
     #[test]

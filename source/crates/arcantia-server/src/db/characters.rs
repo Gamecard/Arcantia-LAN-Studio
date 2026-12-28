@@ -198,15 +198,13 @@ impl Store {
     }
 
     /// Speichert die aktuell getragene Kleidung (inkl. Transmog & Kapuze) dauerhaft in der DB.
+    /// Ein leeres `outfit.pieces` löscht gespeicherte Outfit-Zeilen in MySQL bzw. Memory.
     pub async fn save_outfit(
         &self,
         account_id: AccountId,
         outfit: &CharacterOutfit,
         now: u64,
     ) -> StoreResult<()> {
-        if outfit.pieces.is_empty() {
-            return Ok(());
-        }
         match self {
             Self::MySql(pool) => {
                 let mut tx = pool.begin().await?;
@@ -232,9 +230,13 @@ impl Store {
             }
             Self::Memory(db) => {
                 let mut db = lock(db);
-                let mut sorted = outfit.clone();
-                sorted.pieces.sort_by(|a, b| a.slot.cmp(&b.slot));
-                db.outfits.insert(account_id, sorted);
+                if outfit.pieces.is_empty() {
+                    db.outfits.remove(&account_id);
+                } else {
+                    let mut sorted = outfit.clone();
+                    sorted.pieces.sort_by(|a, b| a.slot.cmp(&b.slot));
+                    db.outfits.insert(account_id, sorted);
+                }
                 Ok(())
             }
         }
@@ -480,6 +482,15 @@ impl Store {
         let lvl = level.max(1);
         match self {
             Self::MySql(pool) => {
+                let mut tx = pool.begin().await?;
+                let exists =
+                    sqlx::query("SELECT 1 FROM characters WHERE account_id = ? FOR UPDATE")
+                        .bind(account_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if exists.is_none() {
+                    return Err(StoreError::NoCharacter);
+                }
                 sqlx::query(
                     "INSERT INTO character_progress \
                      (account_id, experience, level, pvp_kills, pvp_deaths, updated_at) \
@@ -491,7 +502,7 @@ impl Store {
                 .bind(experience)
                 .bind(lvl)
                 .bind(ts(now))
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
                 sqlx::query(
                     "INSERT INTO character_wallet (account_id, gold, updated_at) \
@@ -501,12 +512,16 @@ impl Store {
                 .bind(account_id)
                 .bind(gold)
                 .bind(ts(now))
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
+                tx.commit().await?;
                 Ok(())
             }
             Self::Memory(db) => {
                 let mut db = lock(db);
+                if !db.characters.contains_key(&account_id) {
+                    return Err(StoreError::NoCharacter);
+                }
                 let p = db.progress.entry(account_id).or_insert(Progress {
                     experience: 0,
                     level: 1,
@@ -527,21 +542,36 @@ impl Store {
     pub async fn admin_delete_character(&self, account_id: AccountId) -> StoreResult<()> {
         match self {
             Self::MySql(pool) => {
+                let mut tx = pool.begin().await?;
                 sqlx::query("DELETE FROM characters WHERE account_id = ?")
                     .bind(account_id)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await?;
+                sqlx::query(
+                    "UPDATE party_story_state SET leader_account_id = NULL WHERE leader_account_id = ?",
+                )
+                .bind(account_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
                 Ok(())
             }
             Self::Memory(db) => {
                 let mut db = lock(db);
                 db.characters.remove(&account_id);
+                db.transforms.remove(&account_id);
+                db.save_log.retain(|e| e.account_id != account_id);
                 db.progress.remove(&account_id);
                 db.inventories.remove(&account_id);
                 db.waypoints.remove(&account_id);
                 db.outfits.remove(&account_id);
                 db.spell_slots.remove(&account_id);
                 db.game_states.remove(&account_id);
+                if let Some(story) = &mut db.party_story
+                    && story.leader_account_id == Some(account_id)
+                {
+                    story.leader_account_id = None;
+                }
                 Ok(())
             }
         }
@@ -551,22 +581,38 @@ impl Store {
     pub async fn admin_delete_account(&self, account_id: AccountId) -> StoreResult<()> {
         match self {
             Self::MySql(pool) => {
+                let mut tx = pool.begin().await?;
                 sqlx::query("DELETE FROM accounts WHERE id = ?")
                     .bind(account_id)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await?;
+                sqlx::query(
+                    "UPDATE party_story_state SET leader_account_id = NULL WHERE leader_account_id = ?",
+                )
+                .bind(account_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
                 Ok(())
             }
             Self::Memory(db) => {
                 let mut db = lock(db);
                 db.accounts.remove(&account_id);
+                db.sessions.retain(|_, s| s.account_id != account_id);
                 db.characters.remove(&account_id);
+                db.transforms.remove(&account_id);
+                db.save_log.retain(|e| e.account_id != account_id);
                 db.progress.remove(&account_id);
                 db.inventories.remove(&account_id);
                 db.waypoints.remove(&account_id);
                 db.outfits.remove(&account_id);
                 db.spell_slots.remove(&account_id);
                 db.game_states.remove(&account_id);
+                if let Some(story) = &mut db.party_story
+                    && story.leader_account_id == Some(account_id)
+                {
+                    story.leader_account_id = None;
+                }
                 Ok(())
             }
         }

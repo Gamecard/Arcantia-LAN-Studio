@@ -156,7 +156,8 @@ pub unsafe fn set_game_thread_id_address(address: usize) {
 }
 
 /// `true` se a thread atual é a game thread: pelo `GGameThreadId` do jogo; sem ele, pela thread
-/// dona da janela; sem nenhum dos dois, aceita qualquer thread (com um aviso).
+/// dona da janela; sem nenhum dos dois, recusa (nunca executa tarefas da game thread em worker
+/// threads arbitrárias).
 fn is_game_thread() -> bool {
     // SAFETY: consulta sem efeitos colaterais.
     let current = unsafe { GetCurrentThreadId() };
@@ -171,11 +172,11 @@ fn is_game_thread() -> bool {
             if !WARNED_ANY_THREAD.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     thread = current,
-                    "game thread não identificada (sem GGameThreadId e sem janela): aceitando a \
-                     primeira thread que chamar ProcessEvent"
+                    "game thread ainda não identificada (sem GGameThreadId e sem janela): \
+                     aguardando identificação antes de drenar tarefas"
                 );
             }
-            true
+            false
         }
         window => window == current,
     }
@@ -251,10 +252,10 @@ pub fn watch(function: usize, handler: Handler, phase: Phase) -> Result<()> {
             slot.handler.store(handler as usize, Ordering::Release);
             return Ok(());
         }
-        // Função de Blueprint recarregada com o mapa: mesmo observador, endereço novo.
-        if slot.handler.load(Ordering::Acquire) == handler as usize {
-            slot.function.store(0, Ordering::Release);
-            slot.name.store(name, Ordering::Release);
+        // Função de Blueprint recarregada com o mapa: mesmo observador e mesmo FName, endereço novo.
+        if slot.handler.load(Ordering::Acquire) == handler as usize
+            && slot.name.load(Ordering::Acquire) == name
+        {
             slot.function.store(function, Ordering::Release);
             return Ok(());
         }
@@ -359,8 +360,7 @@ unsafe fn dispatch(slots: &[Watch; WATCH_SLOTS], (this, function, params): Call)
     for slot in slots {
         let watched = slot.function.load(Ordering::Acquire);
         if watched == 0 {
-            // Os slots são preenchidos em ordem e nunca liberados.
-            break;
+            continue;
         }
         // SAFETY: garantido pelo chamador.
         if !unsafe { is_watched(slot, watched, function) } {
@@ -436,6 +436,10 @@ unsafe extern "C" fn detour(this: *mut c_void, function: *mut c_void, params: *m
 /// descarte, e marca a chamada para o [`detour`] não entregá-la de novo se for repassada.
 unsafe extern "C" fn actor_detour(this: *mut c_void, function: *mut c_void, params: *mut c_void) {
     let call = (this as usize, function as usize, params as usize);
+    // SAFETY: a engine garante que `function` está viva durante a chamada.
+    if unsafe { is_muted(call.1) } {
+        return;
+    }
     // SAFETY: como em `detour`.
     unsafe {
         dispatch(&PRE, call);
@@ -538,6 +542,16 @@ mod tests {
         assert_eq!(call(actor_detour, 2, &blueprint), (1, 1, 1), "repassada");
         assert_eq!(call(actor_detour, 1, &blueprint), (1, 1, 0), "descartada");
         assert_eq!(call(detour, 1, &blueprint), (1, 1, 1), "sem marca sobrando");
+
+        // `mute` silencia também via `AActor::ProcessEvent`.
+        mute(native.ptr(), Duration::from_secs(5));
+        assert_eq!(call(actor_detour, 2, &blueprint), (0, 0, 0), "mutada em actor_detour");
+        MUTED_UNTIL.store(0, Ordering::SeqCst);
+
+        // Sem `GGameThreadId` nem `WINDOW_THREAD`, nenhuma thread drena tarefas.
+        GAME_THREAD_ID.store(0, Ordering::SeqCst);
+        WINDOW_THREAD.store(0, Ordering::SeqCst);
+        assert!(!is_game_thread());
 
         // Fila: só a game thread drena.
         let game_thread_id = Box::leak(Box::new(0u32));

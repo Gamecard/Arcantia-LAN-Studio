@@ -194,6 +194,15 @@ pub struct QuestTracker {
     pub goal: String,
 }
 
+/// Trennt ein ASCII-Präfix case-insensitive vom Anfang von `s` ab, ohne `to_lowercase()`-Byte-Shift
+/// bei mehrbytigen Unicode-Zeichen wie `'ẞ'` (3 → 2 Bytes) oder `'İ'` (2 → 3 Bytes).
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.get(..prefix.len()).filter(|h| h.eq_ignore_ascii_case(prefix))?;
+    let rest = s.get(prefix.len()..)?;
+    Some((head, rest))
+}
+
 /// Berechnet den relativen Winkel in Grad `(-180..=180]` von `from` (Blickrichtung `from_yaw_deg`)
 /// zu `to` im UE4-Koordinatensystem (`yaw=0` = `+X`, `yaw=+90` = `+Y` rechts).
 pub fn relative_bearing_deg(from: Vec3, from_yaw_deg: f32, to: Vec3) -> f32 {
@@ -389,7 +398,7 @@ impl Hud {
 
     /// Aktualisiert die kompakte Koop-Partner-Liste (Name, Leben, Entfernung, Richtung).
     pub fn set_partners(&mut self, mut partners: Vec<PartnerStatus>) {
-        partners.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        partners.sort_by_key(|a| a.name.to_lowercase());
         self.partners = partners;
     }
 
@@ -416,7 +425,7 @@ impl Hud {
 
     pub fn set_vitals(&mut self, vitals: Vitals) {
         self.vitals = Some(vitals);
-        self.dead = vitals.is_dead();
+        self.set_dead(vitals.is_dead());
     }
 
     pub fn set_progress(&mut self, level: u32, experience: u64) {
@@ -447,6 +456,22 @@ impl Hud {
 
     pub fn set_dead(&mut self, dead: bool) {
         self.dead = dead;
+        if dead {
+            // Offene Dialog- oder Schnellreise-Fenster sofort schließen, damit `F6` (Respawn)
+            // niemals verschluckt wird.
+            self.dialogue = None;
+            self.travel_menu = None;
+        }
+    }
+
+    /// Schließt bei einem Karten-/Welt-Unload alle Tastatur-fangenden HUD-Overlays.
+    pub fn on_world_unloaded(&mut self) {
+        self.input = None;
+        self.suggestion_idx = 0;
+        self.tab_prefix = None;
+        self.dialogue = None;
+        self.travel_menu = None;
+        self.interact = None;
     }
 
     pub fn is_dead(&self) -> bool {
@@ -765,41 +790,36 @@ impl Hud {
         all_names.sort_by_key(|n| n.to_lowercase());
 
         // 1. Kontextsensitive Mitspieler-Vorschläge für Befehle mit `<Spieler>`-Argument.
-        let player_arg_ctx: Option<(&str, &str, bool, &str)> = if let Some(rest) = lower
-            .strip_prefix("/story leader ")
-            .or_else(|| lower.strip_prefix("/story leiter "))
+        let player_arg_ctx: Option<(&str, &str, bool, &str)> = if let Some((head, rest)) =
+            strip_ascii_prefix_ci(trimmed_start, "/story leader ")
+                .or_else(|| strip_ascii_prefix_ci(trimmed_start, "/story leiter "))
         {
-            let head_len = trimmed_start.len() - rest.len();
             Some((
-                &trimmed_start[..head_len],
-                &trimmed_start[head_len..],
+                head,
+                rest,
                 true,
                 crate::lang::t("Als Story-Gruppenleiter setzen", "Set as story party leader"),
             ))
-        } else if let Some(rest) = lower
-            .strip_prefix("/geben ")
-            .or_else(|| lower.strip_prefix("/give "))
+        } else if let Some((head, rest)) = strip_ascii_prefix_ci(trimmed_start, "/geben ")
+            .or_else(|| strip_ascii_prefix_ci(trimmed_start, "/give "))
         {
             if !rest.trim_start().contains(' ') {
-                let head_len = trimmed_start.len() - rest.len();
                 Some((
-                    &trimmed_start[..head_len],
-                    &trimmed_start[head_len..],
+                    head,
+                    rest,
                     false,
                     crate::lang::t("Gold oder Item übergeben", "Give gold or item"),
                 ))
             } else {
                 None
             }
-        } else if let Some(rest) = lower
-            .strip_prefix("/zusammen ")
-            .or_else(|| lower.strip_prefix("/together "))
+        } else if let Some((head, rest)) = strip_ascii_prefix_ci(trimmed_start, "/zusammen ")
+            .or_else(|| strip_ascii_prefix_ci(trimmed_start, "/together "))
         {
             if !rest.trim_start().contains(' ') {
-                let head_len = trimmed_start.len() - rest.len();
                 Some((
-                    &trimmed_start[..head_len],
-                    &trimmed_start[head_len..],
+                    head,
+                    rest,
                     false,
                     crate::lang::t("Zu diesem Mitspieler teleportieren", "Teleport to this partner"),
                 ))
@@ -2557,5 +2577,87 @@ mod tests {
         h.on_input(InputEvent::Char('A'), now);
         h.on_input(InputEvent::KeyDown(Key::TAB), now);
         assert_eq!(h.chat_input(), Some("/story leader Anna"));
+    }
+
+    #[test]
+    fn chat_suggestions_utf8_case_folding_never_panics() {
+        let mut h = hud();
+        h.set_player_name("Gamecard");
+        h.set_players(vec![
+            "Gamecard".into(),
+            "ẞeta".into(),
+            "İsmail".into(),
+            "Anna".into(),
+        ]);
+
+        // `'ẞ'.to_lowercase()` schrumpft von 3 auf 2 Bytes (`"ß"`), `'İ'.to_lowercase()` wächst
+        // von 2 auf 3 Bytes (`"i\u{307}"`) — beides darf niemals zu ungültigem UTF-8-Slicing führen!
+        for query in [
+            "/geben ẞ",
+            "/Geben ẞ",
+            "/story leader ẞ",
+            "/STORY LEADER ẞ",
+            "/give İİİİİİİ",
+            "/GIVE İ",
+            "/zusammen ẞ",
+            "/together İİİ",
+        ] {
+            let _ = h.chat_suggestions(query);
+        }
+
+        let beta = h.chat_suggestions("/geben ẞ");
+        assert_eq!(beta.len(), 1);
+        assert_eq!(beta[0].insert, "/geben ẞeta ");
+
+        let leader_beta = h.chat_suggestions("/story leader ẞ");
+        assert_eq!(leader_beta.len(), 1);
+        assert_eq!(leader_beta[0].insert, "/story leader ẞeta");
+
+        let ismail = h.chat_suggestions("/GIVE İ");
+        assert_eq!(ismail.len(), 1);
+        assert_eq!(ismail[0].insert, "/GIVE İsmail ");
+
+        assert!(h.chat_suggestions("/give İİİİİİİ").is_empty());
+    }
+
+    #[test]
+    fn death_closes_dialogue_and_travel_menu_so_f6_respawn_works() {
+        let now = Instant::now();
+        let mut h = hud();
+        let b = h.bindings();
+        h.set_destinations(vec![waypoint("hogsmeade", "Hogsmeade")]);
+
+        // 1. Offenes Schnellreisemenü wird bei Tod geschlossen -> F6 löst Respawn aus.
+        h.on_input(InputEvent::KeyDown(b.travel), now);
+        assert!(h.travel_menu_open() && h.wants_capture());
+        h.set_vitals(Vitals {
+            health: 0.0,
+            max_health: 100.0,
+        });
+        assert!(!h.travel_menu_open());
+        assert!(!h.wants_capture());
+        assert_eq!(
+            h.on_input(InputEvent::KeyDown(b.respawn), now),
+            vec![HudCommand::Respawn]
+        );
+
+        // 2. Offener Dialog wird bei `set_dead(true)` ebenfalls geschlossen -> F6 löst Respawn aus.
+        h.set_vitals(Vitals {
+            health: 100.0,
+            max_health: 100.0,
+        });
+        h.open_dialogue(Dialogue {
+            entity: 1,
+            name: "Händler".into(),
+            lines: vec!["Hallo".into()],
+            shop: Vec::new(),
+        });
+        assert!(h.dialogue().is_some());
+        h.set_dead(true);
+        assert!(h.dialogue().is_none());
+        assert_eq!(
+            h.on_input(InputEvent::KeyDown(b.respawn), now),
+            vec![HudCommand::Respawn]
+        );
     }
 }

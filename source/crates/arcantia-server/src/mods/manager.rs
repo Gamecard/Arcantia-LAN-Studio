@@ -764,6 +764,16 @@ impl Hub {
     }
 
     pub fn event(&self, event: ModEvent) {
+        if self.setup.sink.is_paused() {
+            if let ModEvent::Chat { ticket, text, .. } = event {
+                let decided = WorldCmd::ModChat {
+                    ticket,
+                    text: Some(text),
+                };
+                let _ = self.setup.world.send_blocking(decided);
+            }
+            return;
+        }
         self.hops.set(0);
         match event {
             ModEvent::PlayerJoin(p) => self.broadcast_values("playerJoin", &[player_arg(&p)]),
@@ -989,6 +999,9 @@ impl Hub {
     }
 
     fn minute(&self) {
+        if self.setup.sink.is_paused() {
+            return;
+        }
         self.hops.set(0);
         if !self.all().iter().any(|m| m.hears("tickMinute")) {
             return;
@@ -1025,6 +1038,7 @@ impl Hub {
 
     fn run_timers(&self) {
         let now = Instant::now();
+        let paused = self.setup.sink.is_paused();
         let mut due: Vec<(Instant, Rc<Running>, u64)> = Vec::new();
         for m in self.all() {
             for (&id, timer) in m.timers.borrow().iter() {
@@ -1045,12 +1059,18 @@ impl Hub {
                         at,
                         every: Some(every),
                     }) => *at = Instant::now() + *every,
+                    Some(Timer { at, every: None }) if paused => {
+                        *at = Instant::now() + Duration::from_secs(1);
+                    }
                     Some(_) => {
                         timers.remove(&id);
                     }
                     // Cancelado por outro timer desta rodada.
                     None => continue,
                 }
+            }
+            if paused {
+                continue;
             }
             self.hops.set(0);
             self.dispatch(&m, "timer", &format!("{{\"id\":{id}}}"));

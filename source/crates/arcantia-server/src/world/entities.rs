@@ -816,8 +816,16 @@ pub fn spawn_all(pack: &ContentPack, spawn_rate: f64, rng: &mut Rng) -> Vec<Enti
     let mut out = Vec::new();
     let mut next_id: EntityId = 1;
     for spawn in pack.spawns.values().filter(|s| s.enabled) {
-        let Some(profile) = profiles.get(spawn.entity.as_str()) else {
+        let Some(base_profile) = profiles.get(spawn.entity.as_str()) else {
             continue;
+        };
+        let profile = match spawn.invulnerable_override() {
+            Some(inv) if base_profile.attackable != !inv => {
+                let mut custom = (**base_profile).clone();
+                custom.attackable = !inv;
+                Arc::new(custom)
+            }
+            _ => base_profile.clone(),
         };
         let [x, y, z] = spawn.position;
         let center = Vec3::new(x, y, z);
@@ -1478,6 +1486,26 @@ mod tests {
         );
         let all = spawn_all(&pack, 10.0, &mut Rng::new(1));
         assert_eq!(all[0].respawn_secs, f64::from(NPC_RESPAWN_SECS));
+        assert!(all[0].profile.attackable);
+
+        // Ein Spawn-Override `invulnerable = true` macht nur diesen Spawn unverwundbar.
+        let safe_spawn = SpawnDef {
+            id: "g_safe".into(),
+            entity: "guarda".into(),
+            position: [100.0, 200.0, 0.0],
+            yaw: 0.0,
+            count: 1,
+            radius: 0.0,
+            respawn_secs: None,
+            enabled: true,
+        };
+        safe_spawn.set_invulnerable_override(Some(true));
+        pack.spawns.insert("g_safe".into(), safe_spawn);
+        let both = spawn_all(&pack, 1.0, &mut Rng::new(1));
+        let normal = both.iter().find(|e| e.spawn_id == "g").unwrap();
+        let safe = both.iter().find(|e| e.spawn_id == "g_safe").unwrap();
+        assert!(normal.profile.attackable);
+        assert!(!safe.profile.attackable);
     }
 
     #[test]

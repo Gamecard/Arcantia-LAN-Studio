@@ -7,7 +7,7 @@
 //! PvP, estoque) são dele.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arcantia_net::{ControlRecv, ControlSend, ControlStream, NetError};
 use arcantia_protocol::{
@@ -229,29 +229,49 @@ async fn enter(
             return reject(&connection, &mut control, reason).await;
         }
     };
-    if let Some(member_gs) = &game_state
-        && let Ok(Some((leader_acc, leader_live_gs))) = shared.world.story_merge_leader().await
-        && leader_acc != account.id
+    let mut game_state_merged = false;
+    if let Ok(Some(merge_ctx)) = shared.world.story_merge_leader(account.id).await
+        && merge_ctx.leader_account_id != account.id
     {
-        let leader_gs = match leader_live_gs {
-            Some(gs) => Some(gs),
-            None => shared.store.load_game_state(leader_acc).await.ok().flatten(),
-        };
-        if let Some(lgs) = leader_gs
-            && let Ok(Some(merged)) =
-                crate::db::story_merge::merge_compressed_story_tables(&lgs, member_gs).await
-        {
-            info!(
-                account_id = account.id,
-                leader_account_id = leader_acc,
-                bytes = merged.data.len(),
-                "Story-Tabellen des Gruppenleiters in Spielstand des Mitspielers gemergt"
-            );
-            let _ = shared
-                .store
-                .save_game_state(account.id, &merged, crate::now_unix())
+        let member_base = merge_ctx
+            .member_departed_state
+            .as_ref()
+            .or(game_state.as_ref())
+            .cloned();
+        if let Some(member_gs) = member_base {
+            let leader_gs = match merge_ctx.leader_live_state {
+                Some(gs) => Some(gs),
+                None => shared
+                    .store
+                    .load_game_state(merge_ctx.leader_account_id)
+                    .await
+                    .ok()
+                    .flatten(),
+            };
+            if let Some(lgs) = leader_gs {
+                let rt = tokio::runtime::Handle::current();
+                let merge_res = tokio::task::spawn_blocking(move || {
+                    rt.block_on(crate::db::story_merge::merge_compressed_story_tables(
+                        &lgs,
+                        &member_gs,
+                    ))
+                })
                 .await;
-            game_state = Some(merged);
+                if let Ok(Ok(Some(merged))) = merge_res {
+                    info!(
+                        account_id = account.id,
+                        leader_account_id = merge_ctx.leader_account_id,
+                        bytes = merged.data.len(),
+                        "Story-Tabellen des Gruppenleiters in Spielstand des Mitspielers gemergt"
+                    );
+                    let _ = shared
+                        .store
+                        .save_game_state(account.id, &merged, crate::now_unix())
+                        .await;
+                    game_state = Some(merged);
+                    game_state_merged = true;
+                }
+            }
         }
     }
     let request = JoinRequest {
@@ -265,6 +285,7 @@ async fn enter(
         outfit,
         spell_slots,
         game_state,
+        game_state_merged,
         client_version: hello.client_version.chars().take(32).collect(),
         connection: connection.clone(),
         outbound: out_tx.clone(),
@@ -442,6 +463,19 @@ async fn submit_look(
     ctx.out_tx.send(reply).await.map_err(|_| "outbound closed")
 }
 
+const GAME_STATE_ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(20);
+const GAME_STATE_UPLOAD_MIN_INTERVAL: Duration = Duration::from_secs(15);
+
+fn should_forward_game_state_upload(last_upload: &mut Option<Instant>, now: Instant) -> bool {
+    if let Some(prev) = *last_upload
+        && now.saturating_duration_since(prev) < GAME_STATE_UPLOAD_MIN_INTERVAL
+    {
+        return false;
+    }
+    *last_upload = Some(now);
+    true
+}
+
 /// Setzt chunkweise empfangene komprimierte Spielstände pro Verbindung zusammen und prüft SHA-256.
 #[derive(Default)]
 struct GameStateAssembler {
@@ -451,9 +485,15 @@ struct GameStateAssembler {
     sha256: [u8; 32],
     parts: Vec<Option<Vec<u8>>>,
     received: u16,
+    buffered_bytes: usize,
+    started_at: Option<Instant>,
 }
 
 impl GameStateAssembler {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     fn push(
         &mut self,
         transfer_id: u32,
@@ -463,45 +503,108 @@ impl GameStateAssembler {
         sha256: [u8; 32],
         data: Vec<u8>,
     ) -> Result<Option<StoredGameState>, &'static str> {
-        if self.transfer_id != transfer_id || self.total_chunks != total_chunks || self.sha256 != sha256 {
+        self.push_at(
+            transfer_id,
+            chunk_index,
+            total_chunks,
+            total_len,
+            sha256,
+            data,
+            Instant::now(),
+        )
+    }
+
+    fn push_at(
+        &mut self,
+        transfer_id: u32,
+        chunk_index: u16,
+        total_chunks: u16,
+        total_len: u32,
+        sha256: [u8; 32],
+        data: Vec<u8>,
+        now: Instant,
+    ) -> Result<Option<StoredGameState>, &'static str> {
+        if let Some(started) = self.started_at
+            && now.saturating_duration_since(started) > GAME_STATE_ASSEMBLY_TIMEOUT
+        {
+            let same_transfer = self.transfer_id == transfer_id;
+            *self = Self::default();
+            if same_transfer {
+                return Err("Spielstand-Transfer abgelaufen (> 20 s)");
+            }
+        }
+
+        if self.started_at.is_none() || self.transfer_id != transfer_id {
             self.transfer_id = transfer_id;
             self.total_chunks = total_chunks;
             self.total_len = total_len;
             self.sha256 = sha256;
             self.parts = vec![None; usize::from(total_chunks)];
             self.received = 0;
+            self.buffered_bytes = 0;
+            self.started_at = Some(now);
+        } else if self.total_chunks != total_chunks
+            || self.total_len != total_len
+            || self.sha256 != sha256
+        {
+            *self = Self::default();
+            return Err("inkonsistente Metadaten im laufenden Spielstand-Transfer");
         }
-        let slot = self
-            .parts
-            .get_mut(usize::from(chunk_index))
-            .ok_or("chunk_index außerhalb")?;
-        if slot.is_none() {
+
+        let idx = usize::from(chunk_index);
+        if idx >= self.parts.len() {
+            *self = Self::default();
+            return Err("chunk_index außerhalb");
+        }
+        let prior_len = self.parts[idx].as_ref().map_or(0, Vec::len);
+        let base_bytes = self.buffered_bytes.saturating_sub(prior_len);
+        let Some(new_buffered) = base_bytes.checked_add(data.len()) else {
+            *self = Self::default();
+            return Err("Überlauf bei Spielstand-Puffergröße");
+        };
+        if new_buffered > self.total_len as usize
+            || new_buffered > arcantia_protocol::GAME_STATE_MAX_BYTES
+        {
+            *self = Self::default();
+            return Err("gepufferte Spielstand-Bytes überschreiten total_len");
+        }
+
+        if self.parts[idx].is_none() {
             self.received = self.received.saturating_add(1);
         }
-        *slot = Some(data);
+        self.parts[idx] = Some(data);
+        self.buffered_bytes = new_buffered;
         if self.received < self.total_chunks {
             return Ok(None);
         }
-        let mut combined = Vec::with_capacity(self.total_len as usize);
-        for part in self.parts.drain(..) {
-            let bytes = part.ok_or("fehlender Chunk")?;
-            if combined.len().saturating_add(bytes.len()) > arcantia_protocol::GAME_STATE_MAX_BYTES {
+
+        let expected_len = self.total_len as usize;
+        let expected_sha = self.sha256;
+        let parts = std::mem::take(&mut self.parts);
+        *self = Self::default();
+
+        let mut combined = Vec::with_capacity(expected_len);
+        for part in parts {
+            let Some(bytes) = part else {
+                return Err("fehlender Chunk");
+            };
+            if combined.len().saturating_add(bytes.len()) > arcantia_protocol::GAME_STATE_MAX_BYTES
+            {
                 return Err("Spielstand überschreitet Maximallimit");
             }
             combined.extend_from_slice(&bytes);
         }
-        self.received = 0;
-        if combined.len() != self.total_len as usize {
+        if combined.len() != expected_len {
             return Err("Längenabweichung beim Spielstand-Upload");
         }
         use sha2::{Digest, Sha256};
         let actual: [u8; 32] = Sha256::digest(&combined).into();
-        if actual != self.sha256 {
+        if actual != expected_sha {
             return Err("SHA-256-Prüfsumme des Spielstands stimmt nicht");
         }
         Ok(Some(StoredGameState {
             data: combined,
-            sha256: self.sha256,
+            sha256: expected_sha,
         }))
     }
 }
@@ -513,6 +616,7 @@ async fn read_inbound(connection: &Connection, recv: ControlRecv, ctx: &PlayerCt
     // Leitura do controle em task própria: `select!` abaixo precisa de ramos cancel-safe.
     let mut control = recv.spawn_reader::<ClientMessage>();
     let mut game_state_rx = GameStateAssembler::default();
+    let mut last_game_state_upload: Option<Instant> = None;
     loop {
         tokio::select! {
             // O controle primeiro: se a conexão cair logo depois de um chat, ele ainda é entregue.
@@ -663,9 +767,19 @@ async fn read_inbound(connection: &Connection, recv: ControlRecv, ctx: &PlayerCt
                         data,
                     ) {
                         Ok(Some(state)) => {
-                            let cmd = WorldCmd::UpdateGameState { player_id, state };
-                            if world.send(cmd).await.is_err() {
-                                return "world closed";
+                            if should_forward_game_state_upload(
+                                &mut last_game_state_upload,
+                                Instant::now(),
+                            ) {
+                                let cmd = WorldCmd::UpdateGameState { player_id, state };
+                                if world.send(cmd).await.is_err() {
+                                    return "world closed";
+                                }
+                            } else {
+                                debug!(
+                                    player_id,
+                                    "Spielstand-Upload gedrosselt (max. 1 alle 15 s pro Session)"
+                                );
                             }
                         }
                         Ok(None) => {}
@@ -674,6 +788,7 @@ async fn read_inbound(connection: &Connection, recv: ControlRecv, ctx: &PlayerCt
                         }
                     },
                     Err(why) => {
+                        game_state_rx.reset();
                         debug!(player_id, why, "ungültiger GameStateChunk verworfen");
                     }
                 },
@@ -773,6 +888,7 @@ async fn read_inbound(connection: &Connection, recv: ControlRecv, ctx: &PlayerCt
                         if snapshot.entities.len() <= arcantia_protocol::HOST_NPC_MAX {
                             let cmd = WorldCmd::HostNpcStates {
                                 player_id,
+                                tick: snapshot.tick,
                                 states: snapshot.entities,
                             };
                             if world.send(cmd).await.is_err() {
@@ -785,5 +901,97 @@ async fn read_inbound(connection: &Connection, recv: ControlRecv, ctx: &PlayerCt
                 Err(_) => return "connection lost",
             },
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    #[test]
+    fn assembler_enforces_timeout_total_len_buffered_cap_and_full_reset() {
+        let payload = b"abcdefgh12345678".to_vec();
+        let sha: [u8; 32] = Sha256::digest(&payload).into();
+        let t0 = Instant::now();
+        let mut rx = GameStateAssembler::default();
+
+        // 1. Inkonsistente total_len bei gleicher transfer_id -> Fehler & voller Reset
+        assert!(
+            rx.push_at(7, 0, 2, 16, sha, payload[..8].to_vec(), t0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx.push_at(7, 1, 2, 32, sha, payload[8..].to_vec(), t0 + Duration::from_secs(1))
+                .is_err()
+        );
+        assert!(rx.started_at.is_none() && rx.parts.is_empty() && rx.buffered_bytes == 0);
+
+        // 2. buffered_bytes + data.len() > total_len -> Fehler & voller Reset
+        assert!(
+            rx.push_at(8, 0, 2, 16, sha, vec![1u8; 10], t0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx.push_at(8, 1, 2, 16, sha, vec![2u8; 10], t0 + Duration::from_secs(1))
+                .is_err()
+        );
+        assert!(rx.started_at.is_none() && rx.buffered_bytes == 0);
+
+        // 3. Timeout nach > 20 s verwirft unvollständigen Transfer komplett
+        assert!(
+            rx.push_at(9, 0, 2, 16, sha, payload[..8].to_vec(), t0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx.push_at(
+                9,
+                1,
+                2,
+                16,
+                sha,
+                payload[8..].to_vec(),
+                t0 + Duration::from_secs(21),
+            )
+            .is_err()
+        );
+        assert!(rx.started_at.is_none() && rx.parts.is_empty());
+
+        // 4. Gültiger Transfer innerhalb von 20 s + 15-s-Session-Gate
+        assert!(
+            rx.push_at(10, 0, 2, 16, sha, payload[..8].to_vec(), t0)
+                .unwrap()
+                .is_none()
+        );
+        let done = rx
+            .push_at(
+                10,
+                1,
+                2,
+                16,
+                sha,
+                payload[8..].to_vec(),
+                t0 + Duration::from_secs(2),
+            )
+            .unwrap()
+            .expect("Transfer sollte vollständig sein");
+        assert_eq!(done.data, payload);
+        assert!(rx.started_at.is_none(), "nach Abschluss sauber zurückgesetzt");
+
+        let mut gate = None;
+        assert!(should_forward_game_state_upload(&mut gate, t0));
+        assert!(!should_forward_game_state_upload(
+            &mut gate,
+            t0 + Duration::from_secs(14)
+        ));
+        assert!(should_forward_game_state_upload(
+            &mut gate,
+            t0 + Duration::from_secs(15)
+        ));
     }
 }

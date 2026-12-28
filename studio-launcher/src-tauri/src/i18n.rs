@@ -695,7 +695,7 @@ pub fn translate_server_log_line(raw: &str, lang: &str) -> Option<String> {
     }
     if trimmed.starts_with("Portas") {
         s = s
-            .replace("Portas      :", if en { "Ports       :" } else { "Ports       :" })
+            .replace("Portas      :", "Ports       :")
             .replace("(jogo, QUIC) e TCP", if en { "(game, QUIC) & TCP" } else { "(Spiel, QUIC) & TCP" })
             .replace("(contas, TLS 1.3); chaves pós-quânticas", if en { "(accounts, TLS 1.3); post-quantum keys" } else { "(Accounts, TLS 1.3); Post-Quanten-Schlüssel" });
         return Some(s);

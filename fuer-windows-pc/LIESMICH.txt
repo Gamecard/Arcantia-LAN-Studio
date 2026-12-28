@@ -24,6 +24,6 @@ ARCANTIA - Windows-Launcher fuer LAN (Hogwarts Legacy Multiplayer)
    LAN-Server.
 
 Hinweis:
-- Sprache (DE, EN, FR, ES, PT, IT) laesst sich oben rechts im Launcher wechseln.
+- Sprache (DE, EN, FR, ES, PT, IT) laesst sich unten links in der Seitenleiste des Launchers wechseln.
 - Im Spiel oeffnet [Enter] den Chat; tippe "/" (und [Tab]) fuer alle Koop- und
   Story-Befehle (/story, /story sammeln, /zusammen, /geben, /duell).

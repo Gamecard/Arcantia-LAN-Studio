@@ -109,6 +109,15 @@ impl ManagedMySql {
             initialize(&mysqld, &base_dir, &datadir, &logs, &credentials_path).await?
         };
 
+        let (removed_binlogs, freed_bytes) = purge_stale_binlogs(&datadir);
+        if removed_binlogs > 0 {
+            info!(
+                files = removed_binlogs,
+                freed_bytes,
+                "veraltete MySQL-Binlogs vor Start bereinigt"
+            );
+        }
+
         let port = free_port(config.port)?;
         if port != config.port {
             warn!(
@@ -124,6 +133,7 @@ impl ManagedMySql {
             .arg(format!("--datadir={}", datadir.display()))
             .arg(format!("--port={port}"))
             .arg("--bind-address=127.0.0.1")
+            .arg("--skip-log-bin")
             .arg("--mysqlx=OFF")
             .arg("--character-set-server=utf8mb4")
             .arg("--max-connections=200")
@@ -281,6 +291,39 @@ fn is_initialized(datadir: &Path) -> bool {
     datadir.join("mysql.ibd").is_file()
 }
 
+/// Löscht veraltete MySQL-Binlog-Dateien (`binlog.0*` sowie `binlog.index`) aus `datadir`
+/// vor dem Start von `mysqld --skip-log-bin`. Gibt `(gelöschte_dateien, freigegebene_bytes)` zurück.
+fn purge_stale_binlogs(datadir: &Path) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(datadir) else {
+        return (0, 0);
+    };
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_binlog = name == "binlog.index"
+            || (name.starts_with("binlog.0")
+                && name["binlog.".len()..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit()));
+        if !is_binlog {
+            continue;
+        }
+        let size = entry.metadata().map_or(0, |m| m.len());
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+            freed = freed.saturating_add(size);
+        }
+    }
+    (removed, freed)
+}
+
 fn read_credentials(path: &Path) -> anyhow::Result<Credentials> {
     let text = std::fs::read_to_string(path).with_context(|| {
         format!(
@@ -321,6 +364,7 @@ async fn initialize(
     cmd.arg("--no-defaults")
         .arg(format!("--basedir={}", base_dir.display()))
         .arg(format!("--datadir={}", datadir.display()))
+        .arg("--skip-log-bin")
         .arg("--initialize-insecure")
         .arg(format!("--init-file={}", init_sql.display()))
         .arg(format!("--log-error={}", init_log.display()))
@@ -484,6 +528,31 @@ mod tests {
         let port = busy.local_addr().unwrap().port();
         let free = free_port(port).unwrap();
         assert_ne!(free, port);
+    }
+
+    #[test]
+    fn purges_only_stale_binlog_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "arcantia-binlog-purge-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("binlog.000001"), vec![0xAA; 1024]).unwrap();
+        std::fs::write(dir.join("binlog.000062"), vec![0xBB; 2048]).unwrap();
+        std::fs::write(dir.join("binlog.index"), b"./binlog.000001\n").unwrap();
+        std::fs::write(dir.join("ibdata1"), b"keep-innodb").unwrap();
+        std::fs::write(dir.join("mysql.ibd"), b"keep-mysql").unwrap();
+
+        let (count, bytes) = purge_stale_binlogs(&dir);
+        assert_eq!(count, 3);
+        assert_eq!(bytes, 1024 + 2048 + 16);
+        assert!(!dir.join("binlog.000001").exists());
+        assert!(!dir.join("binlog.000062").exists());
+        assert!(!dir.join("binlog.index").exists());
+        assert!(dir.join("ibdata1").is_file());
+        assert!(dir.join("mysql.ibd").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Sobe o MySQL de verdade se o runtime estiver em `builds/cache/mysql/runtime` (gerado pelo

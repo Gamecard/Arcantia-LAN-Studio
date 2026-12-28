@@ -1,10 +1,9 @@
-use std::path::Path;
-#[cfg(not(windows))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
 use crate::config::server_bin_in;
@@ -61,14 +60,16 @@ struct GithubRelease {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-struct GithubAsset {
-    name: String,
-    browser_download_url: String,
+pub(crate) struct GithubAsset {
+    pub name: String,
+    pub browser_download_url: String,
     #[serde(default)]
-    size: u64,
+    pub size: u64,
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
-/// Parst eine SemVer-Zeichenkette (`"v1.3.1"`, `"1.4.0-beta.1"`) in `(major, minor, patch)`.
+/// Parst eine SemVer-Zeichenkette (`"v1.5.2"`, `"1.5.2-beta.1"`) in `(major, minor, patch)`.
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     let clean = raw.trim().trim_start_matches(['v', 'V']);
     let core = clean.split(['-', '+']).next()?;
@@ -102,11 +103,58 @@ pub fn is_allowed_download_url(url: &str) -> bool {
     )
 }
 
+fn verify_asset_magic(asset_name: &str, head: &[u8]) -> Result<(), &'static str> {
+    let lower = asset_name.to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        if head.starts_with(b"PK\x03\x04") {
+            Ok(())
+        } else {
+            Err("Ungültige ZIP-Signatur (Magic-Bytes PK\\x03\\x04 fehlen)")
+        }
+    } else if lower.ends_with(".exe") || lower.ends_with(".dll") {
+        if head.starts_with(b"MZ") {
+            Ok(())
+        } else {
+            Err("Ungültige PE-Signatur (Magic-Bytes MZ fehlen)")
+        }
+    } else if head.starts_with(b"\x7fELF") {
+        Ok(())
+    } else {
+        Err("Ungültige ELF-Signatur (Magic-Bytes \\x7fELF fehlen)")
+    }
+}
+
+fn verify_sha256_digest(digest_opt: Option<&str>, actual_hex: &str) -> Result<(), String> {
+    let Some(raw_digest) = digest_opt else {
+        return Ok(());
+    };
+    let trimmed = raw_digest.trim();
+    if let Some(expected_hex) = trimmed.strip_prefix("sha256:") {
+        let expected = expected_hex.trim();
+        if expected.len() != 64 || !actual_hex.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "erwartet {expected}, berechnet {actual_hex}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Zu viele HTTP-Weiterleitungen");
+        }
+        if !is_allowed_download_url(attempt.url().as_str()) {
+            return attempt.error("Unsicheres Redirect-Ziel außerhalb offizieller GitHub-Domains abgelehnt");
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .user_agent(format!("Arcantia-Launcher/{CURRENT_VERSION}"))
+        .redirect(redirect_policy)
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(12))
         .build()
@@ -224,11 +272,10 @@ fn emit_progress(
     total: u64,
     message: String,
 ) {
-    let percent = if total > 0 {
-        ((downloaded.saturating_mul(100)) / total).min(100) as u8
-    } else {
-        0
-    };
+    let percent = downloaded
+        .saturating_mul(100)
+        .checked_div(total)
+        .map_or(0, |p| p.min(100) as u8);
     let _ = app.emit(
         "update-progress",
         UpdateProgressDto {
@@ -242,45 +289,31 @@ fn emit_progress(
     );
 }
 
-async fn download_asset(
+async fn download_asset_inner(
     client: &reqwest::Client,
     app: &AppHandle,
     asset: &GithubAsset,
     dest: &Path,
     lang: &str,
 ) -> Result<(), String> {
-    if !is_allowed_download_url(&asset.browser_download_url) {
-        return Err(format!(
-            "{}: {}",
-            i18n::tr(lang, "Unsichere Download-URL abgelehnt", "Blocked untrusted download URL"),
-            asset.browser_download_url
-        ));
-    }
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("Ordner-Fehler ({}): {e}", parent.display()))?;
-    }
-
-    emit_progress(
-        app,
-        "downloading",
-        &asset.name,
-        0,
-        asset.size,
-        format!(
-            "{} {}…",
-            i18n::tr(lang, "Lade herunter:", "Downloading:"),
-            asset.name
-        ),
-    );
-
     let mut resp = client
         .get(&asset.browser_download_url)
         .header("Accept", "application/octet-stream")
         .send()
         .await
         .map_err(|e| format!("Download-Fehler ({}): {e}", asset.name))?;
+
+    if !is_allowed_download_url(resp.url().as_str()) {
+        return Err(format!(
+            "{}: {}",
+            i18n::tr(
+                lang,
+                "Unsicheres Download-Ziel abgelehnt",
+                "Blocked untrusted download target"
+            ),
+            resp.url()
+        ));
+    }
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -290,14 +323,18 @@ async fn download_asset(
         ));
     }
 
-    let total = resp.content_length().unwrap_or(asset.size);
+    let content_length = resp.content_length();
+    let total = content_length.unwrap_or(asset.size);
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| format!("Datei konnte nicht erstellt werden ({}): {e}", dest.display()))?;
 
     use tokio::io::AsyncWriteExt;
+    let mut hasher = Sha256::new();
+    let mut magic_head: Vec<u8> = Vec::with_capacity(4);
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
+
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -306,7 +343,13 @@ async fn download_asset(
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("Schreibfehler ({}): {e}", dest.display()))?;
+        hasher.update(&chunk);
+        if magic_head.len() < 4 {
+            let take = (4 - magic_head.len()).min(chunk.len());
+            magic_head.extend_from_slice(&chunk[..take]);
+        }
         downloaded = downloaded.saturating_add(chunk.len() as u64);
+
         if last_emit.elapsed() >= Duration::from_millis(120) {
             let mb_done = downloaded as f64 / (1024.0 * 1024.0);
             let mb_tot = total as f64 / (1024.0 * 1024.0);
@@ -330,11 +373,65 @@ async fn download_asset(
     file.flush()
         .await
         .map_err(|e| format!("Flush-Fehler ({}): {e}", dest.display()))?;
+    drop(file);
 
     if downloaded == 0 {
-        let _ = tokio::fs::remove_file(dest).await;
         return Err(format!("Leere Datei heruntergeladen: {}", asset.name));
     }
+    if asset.size > 0 && downloaded != asset.size {
+        return Err(format!(
+            "{} ({}): {} / {} Bytes",
+            i18n::tr(
+                lang,
+                "Unvollständiger Download",
+                "Incomplete download size mismatch"
+            ),
+            asset.name,
+            downloaded,
+            asset.size
+        ));
+    }
+    if let Some(cl) = content_length
+        && cl > 0
+        && downloaded != cl
+    {
+        return Err(format!(
+            "{} ({}): {} / {} Bytes (Content-Length)",
+            i18n::tr(
+                lang,
+                "Unvollständiger Download",
+                "Incomplete download size mismatch"
+            ),
+            asset.name,
+            downloaded,
+            cl
+        ));
+    }
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+    verify_sha256_digest(asset.digest.as_deref(), &actual_sha256).map_err(|detail| {
+        format!(
+            "{} ({}): {detail}",
+            i18n::tr(
+                lang,
+                "SHA-256-Integritätsprüfung fehlgeschlagen",
+                "SHA-256 integrity check failed"
+            ),
+            asset.name
+        )
+    })?;
+
+    verify_asset_magic(&asset.name, &magic_head).map_err(|why| {
+        format!(
+            "{} ({}): {why}",
+            i18n::tr(
+                lang,
+                "Heruntergeladene Datei ist beschädigt oder ungültig",
+                "Downloaded file is corrupted or has invalid format"
+            ),
+            asset.name
+        )
+    })?;
 
     emit_progress(
         app,
@@ -344,11 +441,73 @@ async fn download_asset(
         total.max(downloaded),
         format!(
             "{} {}",
-            i18n::tr(lang, "Heruntergeladen:", "Downloaded:"),
+            i18n::tr(lang, "Verifiziert:", "Verified:"),
             asset.name
         ),
     );
     Ok(())
+}
+
+async fn download_asset(
+    client: &reqwest::Client,
+    app: &AppHandle,
+    asset: &GithubAsset,
+    dest: &Path,
+    lang: &str,
+) -> Result<(), String> {
+    if !is_allowed_download_url(&asset.browser_download_url) {
+        return Err(format!(
+            "{}: {}",
+            i18n::tr(
+                lang,
+                "Unsichere Download-URL abgelehnt",
+                "Blocked untrusted download URL"
+            ),
+            asset.browser_download_url
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Ordner-Fehler ({}): {e}", parent.display()))?;
+    }
+
+    emit_progress(
+        app,
+        "downloading",
+        &asset.name,
+        0,
+        asset.size,
+        format!(
+            "{} {}…",
+            i18n::tr(lang, "Lade herunter:", "Downloading:"),
+            asset.name
+        ),
+    );
+
+    let res = download_asset_inner(client, app, asset, dest, lang).await;
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    res
+}
+
+fn update_done_message(lang: &str, launcher_updated: bool) -> String {
+    if launcher_updated {
+        i18n::tr(
+            lang,
+            "Update erfolgreich installiert — Launcher startet neu.",
+            "Update installed successfully — restarting launcher.",
+        )
+        .to_owned()
+    } else {
+        i18n::tr(
+            lang,
+            "Update erfolgreich installiert.",
+            "Update installed successfully.",
+        )
+        .to_owned()
+    }
 }
 
 #[cfg(not(windows))]
@@ -412,22 +571,48 @@ pub async fn install_update(
     lang: &str,
 ) -> Result<UpdateInstallResultDto, String> {
     let release = fetch_latest_release(lang).await?;
+    if !is_newer_version(CURRENT_VERSION, &release.tag_name) {
+        return Err(i18n::tr(
+            lang,
+            "Keine neuere Version verfügbar (Downgrade-Schutz aktiv).",
+            "No newer version available (downgrade protection active).",
+        )
+        .to_owned());
+    }
+
     let client = http_client(300)?;
     let exe_path = clean_current_exe()?;
 
     let mut updated_files = Vec::new();
     let mut launcher_updated = false;
 
-    // 1. arcantia_mod.dll
+    // 1. arcantia_mod.dll (nur ersetzen, wenn HogwartsLegacy.exe nicht gerade unter Proton läuft)
     if let Some(asset) = release.assets.iter().find(|a| a.name == "arcantia_mod.dll") {
+        if crate::game::is_game_running() {
+            return Err(i18n::tr(
+                lang,
+                "Bitte schließe zuerst Hogwarts Legacy, bevor das Update installiert wird.",
+                "Please close Hogwarts Legacy first before installing the update.",
+            )
+            .to_owned());
+        }
         let dst = find_linux_mod_dll_target(&exe_path);
         let tmp = dst.with_extension("dll.new");
         download_asset(&client, app, asset, &tmp, lang).await?;
+        if crate::game::is_game_running() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(i18n::tr(
+                lang,
+                "Bitte schließe zuerst Hogwarts Legacy, bevor das Update installiert wird.",
+                "Please close Hogwarts Legacy first before installing the update.",
+            )
+            .to_owned());
+        }
         atomic_install_file(&tmp, &dst, false)?;
         updated_files.push("arcantia_mod.dll".to_owned());
     }
 
-    // 2. arcantia-server (nur wenn dieser PC den LAN-Server hat)
+    // 2. arcantia-server (nur wenn dieser PC den LAN-Server hat; main.rs hat ihn per stop_and_wait gestoppt)
     let server_bin = server_bin_in(server_dir);
     if server_bin.is_file()
         && let Some(asset) = release.assets.iter().find(|a| a.name == "arcantia-server")
@@ -460,22 +645,22 @@ pub async fn install_update(
         .to_owned());
     }
 
+    let message = update_done_message(lang, launcher_updated);
     emit_progress(
         app,
-        "restarting",
+        if launcher_updated {
+            "restarting"
+        } else {
+            "finished"
+        },
         "",
         100,
         100,
-        i18n::tr(
-            lang,
-            "Update installiert — Launcher startet neu…",
-            "Update installed — restarting launcher…",
-        )
-        .to_owned(),
+        message.clone(),
     );
 
     if launcher_updated {
-        let relaunch = exe_path.clone();
+        let relaunch = exe_path;
         let handle = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(450));
@@ -488,12 +673,7 @@ pub async fn install_update(
         tag: release.tag_name,
         updated_files,
         restarting: launcher_updated,
-        message: i18n::tr(
-            lang,
-            "Update erfolgreich installiert — Launcher startet neu.",
-            "Update installed successfully — restarting launcher.",
-        )
-        .to_owned(),
+        message,
     })
 }
 
@@ -501,8 +681,8 @@ pub async fn install_update(
 fn extract_zip_safe(zip_path: &Path, out_dir: &Path) -> Result<Vec<String>, String> {
     let file = std::fs::File::open(zip_path)
         .map_err(|e| format!("ZIP konnte nicht geöffnet werden: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("Ungültiges ZIP-Archiv: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Ungültiges ZIP-Archiv: {e}"))?;
 
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("Entpack-Ordner fehlgeschlagen: {e}"))?;
@@ -534,13 +714,101 @@ fn extract_zip_safe(zip_path: &Path, out_dir: &Path) -> Result<Vec<String>, Stri
 }
 
 #[cfg(windows)]
+fn old_backup_path(dst: &Path) -> PathBuf {
+    let mut os = dst.as_os_str().to_os_string();
+    os.push(".old");
+    PathBuf::from(os)
+}
+
+#[cfg(windows)]
+fn apply_extracted_windows_update(
+    extracted_dir: &Path,
+    extracted_files: &[String],
+    exe_dir: &Path,
+    current_exe_path: &Path,
+    lang: &str,
+) -> Result<(), String> {
+    let mut renamed_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut newly_written: Vec<PathBuf> = Vec::new();
+
+    let rollback = |backups: &[(PathBuf, PathBuf)], written: &[PathBuf]| {
+        for w in written {
+            let _ = std::fs::remove_file(w);
+        }
+        for (orig_dst, old_dst) in backups.iter().rev() {
+            let _ = std::fs::remove_file(orig_dst);
+            let _ = std::fs::rename(old_dst, orig_dst);
+        }
+    };
+
+    for fname in extracted_files {
+        let src = extracted_dir.join(fname);
+        let dst = if fname.eq_ignore_ascii_case("Arcantia-Launcher.exe") {
+            current_exe_path.to_path_buf()
+        } else {
+            exe_dir.join(fname)
+        };
+
+        if dst.exists() {
+            let dst_old = old_backup_path(&dst);
+            let _ = std::fs::remove_file(&dst_old);
+            if let Err(e) = std::fs::rename(&dst, &dst_old) {
+                rollback(&renamed_backups, &newly_written);
+                return Err(format!(
+                    "{} ({}): {e}",
+                    i18n::tr(
+                        lang,
+                        "Laufende Datei konnte nicht für das Update umbenannt werden",
+                        "Could not rename existing file for update"
+                    ),
+                    dst.display()
+                ));
+            }
+            renamed_backups.push((dst.clone(), dst_old));
+        }
+
+        // Versuche erst schnelles rename (selbes Laufwerk), sonst copy (z. B. %TEMP% auf C:\ -> Spiel/Launcher auf D:\).
+        let placed = std::fs::rename(&src, &dst)
+            .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()));
+        if let Err(e) = placed {
+            let _ = std::fs::remove_file(&dst);
+            rollback(&renamed_backups, &newly_written);
+            return Err(format!(
+                "{} ({}): {e}",
+                i18n::tr(
+                    lang,
+                    "Update-Datei konnte nicht installiert werden (Änderungen wurden zurückgerollt)",
+                    "Could not install update file (changes were rolled back)"
+                ),
+                dst.display()
+            ));
+        }
+        newly_written.push(dst);
+    }
+
+    // Nicht gesperrte `.old`-Dateien sofort wegräumen; gesperrte (`.exe.old`, `WebView2Loader.dll.old`)
+    // räumt die neue Instanz beim Start in `main()` automatisch auf.
+    for (_, old_dst) in &renamed_backups {
+        let _ = std::fs::remove_file(old_dst);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub async fn install_update(
     app: &AppHandle,
     _server_dir: &str,
     lang: &str,
 ) -> Result<UpdateInstallResultDto, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let release = fetch_latest_release(lang).await?;
+    if !is_newer_version(CURRENT_VERSION, &release.tag_name) {
+        return Err(i18n::tr(
+            lang,
+            "Keine neuere Version verfügbar (Downgrade-Schutz aktiv).",
+            "No newer version available (downgrade protection active).",
+        )
+        .to_owned());
+    }
 
     if crate::game::is_game_running() {
         return Err(i18n::tr(
@@ -551,7 +819,6 @@ pub async fn install_update(
         .to_owned());
     }
 
-    let release = fetch_latest_release(lang).await?;
     let client = http_client(300)?;
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Eigener Programmpfad unbekannt: {e}"))?;
@@ -572,7 +839,10 @@ pub async fn install_update(
         .find(|a| a.name == "Arcantia-Client-Windows.zip")
     {
         let zip_path = stage_root.join("Arcantia-Client-Windows.zip");
-        download_asset(&client, app, zip_asset, &zip_path, lang).await?;
+        if let Err(e) = download_asset(&client, app, zip_asset, &zip_path, lang).await {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            return Err(e);
+        }
 
         emit_progress(
             app,
@@ -580,12 +850,26 @@ pub async fn install_update(
             "Arcantia-Client-Windows.zip",
             100,
             100,
-            i18n::tr(lang, "Entpacke Update-Paket…", "Extracting update package…").to_owned(),
+            i18n::tr(
+                lang,
+                "Entpacke Update-Paket…",
+                "Extracting update package…",
+            )
+            .to_owned(),
         );
 
         let extracted_dir = stage_root.join("extracted");
-        let extracted = extract_zip_safe(&zip_path, &extracted_dir)?;
-        if !extracted.iter().any(|f| f.eq_ignore_ascii_case("Arcantia-Launcher.exe")) {
+        let extracted = match extract_zip_safe(&zip_path, &extracted_dir) {
+            Ok(list) => list,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&stage_root);
+                return Err(e);
+            }
+        };
+        let launcher_updated = extracted
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("Arcantia-Launcher.exe"));
+        if !launcher_updated {
             let _ = std::fs::remove_dir_all(&stage_root);
             return Err(i18n::tr(
                 lang,
@@ -595,65 +879,36 @@ pub async fn install_update(
             .to_owned());
         }
 
-        let script_path = stage_root.join("apply-update.cmd");
-        let script = r#"@echo off
-setlocal
-set "SRC=%~1"
-set "DST=%~2"
-set "PID=%~3"
-:wait
-tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL
-if not errorlevel 1 (
-  timeout /t 1 /nobreak >NUL
-  goto wait
-)
-timeout /t 1 /nobreak >NUL
-set /a tries=0
-:copy_loop
-xcopy /Y /Q "%SRC%\*" "%DST%\" >NUL 2>&1
-if errorlevel 1 (
-  set /a tries+=1
-  if %tries% LSS 8 (
-    timeout /t 1 /nobreak >NUL
-    goto copy_loop
-  )
-)
-start "" "%DST%\Arcantia-Launcher.exe"
-rd /S /Q "%SRC%\.." >NUL 2>&1
-exit /b 0
-"#;
-        std::fs::write(&script_path, script)
-            .map_err(|e| format!("Update-Skript konnte nicht geschrieben werden: {e}"))?;
-
-        emit_progress(
-            app,
-            "restarting",
-            "",
-            100,
-            100,
-            i18n::tr(
+        if crate::game::is_game_running() {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            return Err(i18n::tr(
                 lang,
-                "Installiere Update & starte Launcher neu…",
-                "Installing update & restarting launcher…",
+                "Bitte schließe zuerst Hogwarts Legacy, bevor das Update installiert wird.",
+                "Please close Hogwarts Legacy first before installing the update.",
             )
-            .to_owned(),
-        );
+            .to_owned());
+        }
 
-        Command::new("cmd.exe")
-            .args([
-                "/C",
-                &script_path.to_string_lossy(),
-                &extracted_dir.to_string_lossy(),
-                &exe_dir.to_string_lossy(),
-                &pid.to_string(),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Update-Prozess konnte nicht gestartet werden: {e}"))?;
+        if let Err(e) = apply_extracted_windows_update(
+            &extracted_dir,
+            &extracted,
+            &exe_dir,
+            &exe_path,
+            lang,
+        ) {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            return Err(e);
+        }
+        let _ = std::fs::remove_dir_all(&stage_root);
 
+        let message = update_done_message(lang, true);
+        emit_progress(app, "restarting", "", 100, 100, message.clone());
+
+        let relaunch = exe_path;
         let handle = app.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(350));
+            let _ = Command::new(&relaunch).spawn();
             handle.exit(0);
         });
 
@@ -661,12 +916,7 @@ exit /b 0
             tag: release.tag_name,
             updated_files: extracted,
             restarting: true,
-            message: i18n::tr(
-                lang,
-                "Update wird installiert — Launcher startet gleich automatisch neu.",
-                "Installing update — launcher will restart automatically.",
-            )
-            .to_owned(),
+            message,
         });
     }
 
@@ -674,20 +924,33 @@ exit /b 0
     if let Some(dll_asset) = release.assets.iter().find(|a| a.name == "arcantia_mod.dll") {
         let tmp = exe_dir.join("arcantia_mod.dll.new");
         let dst = exe_dir.join("arcantia_mod.dll");
-        download_asset(&client, app, dll_asset, &tmp, lang).await?;
-        std::fs::rename(&tmp, &dst)
-            .map_err(|e| format!("arcantia_mod.dll konnte nicht ersetzt werden: {e}"))?;
+        if let Err(e) = download_asset(&client, app, dll_asset, &tmp, lang).await {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            return Err(e);
+        }
+        let dst_old = old_backup_path(&dst);
+        if dst.exists() {
+            let _ = std::fs::remove_file(&dst_old);
+            let _ = std::fs::rename(&dst, &dst_old);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            if dst_old.exists() {
+                let _ = std::fs::rename(&dst_old, &dst);
+            }
+            let _ = std::fs::remove_dir_all(&stage_root);
+            return Err(format!("arcantia_mod.dll konnte nicht ersetzt werden: {e}"));
+        }
+        let _ = std::fs::remove_file(&dst_old);
         let _ = std::fs::remove_dir_all(&stage_root);
+
+        let message = update_done_message(lang, false);
+        emit_progress(app, "finished", "", 100, 100, message.clone());
         return Ok(UpdateInstallResultDto {
             tag: release.tag_name,
             updated_files: vec!["arcantia_mod.dll".to_owned()],
             restarting: false,
-            message: i18n::tr(
-                lang,
-                "arcantia_mod.dll wurde aktualisiert!",
-                "arcantia_mod.dll has been updated!",
-            )
-            .to_owned(),
+            message,
         });
     }
 
@@ -707,26 +970,62 @@ mod tests {
     #[test]
     fn semver_parsing_and_comparison() {
         assert_eq!(parse_semver("v1.3.1"), Some((1, 3, 1)));
-        assert_eq!(parse_semver("1.4.0-rc1"), Some((1, 4, 0)));
+        assert_eq!(parse_semver("1.5.2-rc1"), Some((1, 5, 2)));
         assert_eq!(parse_semver("V2.0"), Some((2, 0, 0)));
         assert_eq!(parse_semver("invalid"), None);
 
-        assert!(is_newer_version("1.3.0", "v1.3.1"));
-        assert!(is_newer_version("1.3.1", "v1.4.0"));
-        assert!(is_newer_version("1.3.1", "v2.0.0"));
-        assert!(!is_newer_version("1.3.1", "v1.3.1"));
-        assert!(!is_newer_version("1.3.1", "v1.3.0"));
+        assert!(is_newer_version("1.5.1", "v1.5.2"));
+        assert!(is_newer_version("1.5.2", "v1.6.0"));
+        assert!(is_newer_version("1.5.2", "v2.0.0"));
+        assert!(!is_newer_version("1.5.2", "v1.5.2"));
+        assert!(!is_newer_version("1.5.2", "v1.5.1"));
     }
 
     #[test]
     fn download_url_allowlist() {
         assert!(is_allowed_download_url(
-            "https://github.com/Gamecard/Arcantia-LAN-Studio/releases/download/v1.3.1/Arcantia-Client-Windows.zip"
+            "https://github.com/Gamecard/Arcantia-LAN-Studio/releases/download/v1.5.2/Arcantia-Client-Windows.zip"
         ));
         assert!(is_allowed_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset-123/test"
         ));
         assert!(!is_allowed_download_url("http://github.com/test"));
-        assert!(!is_allowed_download_url("https://evil.example.com/payload.exe"));
+        assert!(!is_allowed_download_url(
+            "https://evil.example.com/payload.exe"
+        ));
+    }
+
+    #[test]
+    fn magic_bytes_and_sha256_verification() {
+        assert!(verify_asset_magic("Arcantia-Launcher", b"\x7fELF\x02\x01").is_ok());
+        assert!(verify_asset_magic("arcantia-server", b"\x7fELF").is_ok());
+        assert!(verify_asset_magic("Arcantia-Launcher", b"<html>").is_err());
+
+        assert!(verify_asset_magic("arcantia_mod.dll", b"MZ\x90\x00").is_ok());
+        assert!(verify_asset_magic("Arcantia-Launcher.exe", b"MZ\x90\x00").is_ok());
+        assert!(verify_asset_magic("arcantia_mod.dll", b"\x7fELF").is_err());
+
+        assert!(verify_asset_magic("Arcantia-Client-Windows.zip", b"PK\x03\x04").is_ok());
+        assert!(verify_asset_magic("Arcantia-Client-Windows.zip", b"MZ\x90\x00").is_err());
+
+        let mut h = Sha256::new();
+        h.update(b"arcantia-v1.5.2");
+        let hex_digest = hex::encode(h.finalize());
+        assert!(verify_sha256_digest(Some(&format!("sha256:{hex_digest}")), &hex_digest).is_ok());
+        assert!(
+            verify_sha256_digest(
+                Some(&format!("sha256:{}", hex_digest.to_ascii_uppercase())),
+                &hex_digest
+            )
+            .is_ok()
+        );
+        assert!(verify_sha256_digest(None, &hex_digest).is_ok());
+        assert!(
+            verify_sha256_digest(
+                Some("sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+                &hex_digest
+            )
+            .is_err()
+        );
     }
 }

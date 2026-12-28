@@ -200,7 +200,12 @@ pub fn game_state_chunk(
     if total_len == 0 || (total_len as usize) > GAME_STATE_MAX_BYTES {
         return Err("ungültige Gesamtgröße des Spielstands".into());
     }
-    if data.is_empty() || data.len() > GAME_STATE_CHUNK_MAX {
+    let total = total_len as usize;
+    let chunks = usize::from(total_chunks);
+    if total < chunks || total > chunks.saturating_mul(GAME_STATE_CHUNK_MAX) {
+        return Err("Gesamtgröße passt nicht zur Chunk-Anzahl".into());
+    }
+    if data.is_empty() || data.len() > GAME_STATE_CHUNK_MAX || data.len() > total {
         return Err("ungültige Chunk-Größe".into());
     }
     Ok(())
@@ -273,10 +278,65 @@ fn mission_entry(
             return Err(format!("ungültiger Task-Name in {}", m.mission_id));
         }
     }
-    if m.progress_num < 0 || m.progress_goal < 0 {
-        return Err(format!("negativer Missionsfortschritt in {}", m.mission_id));
+    if m.progress_num < 0
+        || m.progress_goal < 0
+        || m.progress_goal > 1_000_000
+        || m.progress_num > m.progress_goal.max(1_000_000)
+    {
+        return Err(format!("ungültiger Missionsfortschritt in {}", m.mission_id));
     }
     Ok(())
+}
+
+/// Validiert Metadaten eines vom Gruppenleiter/Host gespiegelten Welt-NPCs (v7/v11).
+pub fn host_npc_info(info: &crate::gameplay::EntityInfo) -> Result<(), String> {
+    if !crate::gameplay::is_host_npc_id(info.entity) {
+        return Err(format!("ungültige Host-NPC-EntityId: {}", info.entity));
+    }
+    let p = info.position;
+    if !p.is_finite()
+        || !info.yaw.is_finite()
+        || !info.scale.is_finite()
+        || !(0.05..=20.0).contains(&info.scale)
+        || p.x.abs() > WORLD_BOUND
+        || p.y.abs() > WORLD_BOUND
+        || p.z.abs() > WORLD_BOUND
+    {
+        return Err("ungültige Position/Skalierung in HostNpcInfo".into());
+    }
+    if info.archetype.is_empty()
+        || info.archetype.len() > 128
+        || !info
+            .archetype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        return Err(format!("ungültiger Host-NPC-Archetype: {:?}", info.archetype));
+    }
+    if info.name.len() > 128 || info.name.chars().any(char::is_control) {
+        return Err("ungültiger Host-NPC-Name".into());
+    }
+    if !info.vitals.health.is_finite()
+        || !info.vitals.max_health.is_finite()
+        || info.vitals.health < 0.0
+        || info.vitals.max_health <= 0.0
+        || info.vitals.max_health > 10_000_000.0
+        || info.vitals.health > info.vitals.max_health * 1.5
+    {
+        return Err("ungültige Vitals in HostNpcInfo".into());
+    }
+    Ok(())
+}
+
+/// Prüft ein einzelnes Bewegungs-Update eines gespiegelten Host-NPCs.
+pub fn host_npc_state(st: &crate::gameplay::EntityState) -> bool {
+    let p = st.position;
+    crate::gameplay::is_host_npc_id(st.entity)
+        && p.is_finite()
+        && st.yaw.is_finite()
+        && p.x.abs() <= WORLD_BOUND
+        && p.y.abs() <= WORLD_BOUND
+        && p.z.abs() <= WORLD_BOUND
 }
 
 /// Validiert einen Batch von Lebenspunkte-Updates für gespiegelte Host-NPCs/Story-Gegner (v11).
@@ -285,7 +345,7 @@ pub fn host_npc_vitals(batch: &[crate::story::HostNpcVitals]) -> Result<(), Stri
         return Err("ungültige Anzahl HostNpcVitals".into());
     }
     for item in batch {
-        if !(crate::gameplay::HOST_NPC_ID_BASE..2_000_000_000).contains(&item.entity) {
+        if !crate::gameplay::is_host_npc_id(item.entity) {
             return Err(format!("ungültige Host-NPC-EntityId: {}", item.entity));
         }
         if !item.vitals.health.is_finite()

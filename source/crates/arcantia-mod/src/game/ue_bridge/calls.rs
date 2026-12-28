@@ -4,7 +4,9 @@
 //! `UeBridge::on_game_thread`). Nomes de classes, funções, parâmetros e offsets vêm do SDK
 //! gerado (conferidos no dump); parâmetros são resolvidos pela reflexão do jogo em runtime.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -24,7 +26,7 @@ use crate::game::{CreatedCharacter, server_gender};
 use crate::sync::anim::{Clip, PuppetMotion, yaw_quat};
 use crate::sync::loadout::{Loadout, SpellSlot};
 use crate::ue::call::{
-    RawArray, SoftPtrMap, UeString, read_fstring, read_name_name_map, read_u8_name_map,
+    CallFrame, RawArray, SoftPtrMap, UeString, read_fstring, read_name_name_map, read_u8_name_map,
 };
 use crate::ue::memory::{read_checked, write};
 use crate::ue::{Engine, ObjectPtr, hooks};
@@ -35,6 +37,33 @@ const DELEGATE_SIZE: usize = 0x10;
 const MAX_WEATHER_PRESETS: i32 = 256;
 /// Nome do "cadeado" de `Scheduler.StopTime` usado pelo ARCANTIA.
 const TIME_LOCK_NAME: &str = "ARCANTIA";
+
+/// `true`, solange alle Remote-Puppets, Besen, Reittiere und Zauberstäbe wegen einer laufenden
+/// lokalen Cutscene (`ABiped_Player::InCinematic`) ausgeblendet bleiben müssen.
+static CINEMATIC_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_cinematic_hidden_flag(hidden: bool) {
+    CINEMATIC_HIDDEN.store(hidden, Ordering::Release);
+}
+
+pub(super) fn is_cinematic_hidden() -> bool {
+    CINEMATIC_HIDDEN.load(Ordering::Acquire)
+}
+
+thread_local! {
+    /// Persistenter CallFrame auf der Game-Thread für `GetGearAppearanceFromGearIDs`
+    /// (`ReturnValue` = `TMap<FName, FName>`). Niemals `.reset()` aufrufen, damit UE4s
+    /// `TMap::operator=` den vorigen `TSparseArray`-Puffer im Spiel-Heap sauber freigibt!
+    static TL_GEAR_APPEARANCE_FROM_IDS_FRAME: RefCell<Option<CallFrame>> = const { RefCell::new(None) };
+    /// Persistenter CallFrame auf der Game-Thread für `GetEquippedGearAppearanceOverrideID`
+    /// (`ReturnValue` = `FString`). Niemals `.reset()` aufrufen, damit UE4s `FString::operator=`
+    /// den vorigen String-Puffer im Spiel-Heap sauber freigibt!
+    static TL_GEAR_APPEARANCE_OVERRIDE_FRAME: RefCell<Option<CallFrame>> = const { RefCell::new(None) };
+    /// Persistenter CallFrame auf der Game-Thread für `K2_GetComponentsByClass`
+    /// (`ReturnValue` = `TArray<UActorComponent*>`). Niemals `.reset()` aufrufen, damit UE4s
+    /// `TArray::operator=` den vorigen Array-Puffer im Spiel-Heap sauber freigibt!
+    static TL_GET_COMPONENTS_BY_CLASS_FRAME: RefCell<Option<CallFrame>> = const { RefCell::new(None) };
+}
 
 pub(super) fn fvector(v: Vec3) -> FVector {
     FVector {
@@ -437,23 +466,26 @@ fn resolve_gear_appearances_now(
     if gear_ids.is_empty() {
         return out;
     }
-    let Ok(mut f) = engine.frame(&GEAR_GET_APPEARANCE_FROM_IDS) else {
-        return out;
-    };
     let arr = RawArray {
         data: gear_ids.as_ptr() as usize,
         num: i32::try_from(gear_ids.len()).unwrap_or(0),
         max: i32::try_from(gear_ids.len()).unwrap_or(0),
     };
-    if f.set("GearIDs", arr).is_err() {
-        return out;
-    }
-    // SAFETY: game thread; statische Methode auf CDO; `gear_ids` lebt bis nach invoke.
-    unsafe { engine.invoke(gear_cdo, &mut f) };
-    let Ok(raw_map) = f.raw("ReturnValue") else {
-        return out;
-    };
-    let Ok(pairs) = read_name_name_map(raw_map) else {
+    let pairs_opt = TL_GEAR_APPEARANCE_FROM_IDS_FRAME.with(|slot| -> Option<Vec<(FName, FName)>> {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_none_or(|f| !f.is_function_valid(engine)) {
+            *guard = engine.frame(&GEAR_GET_APPEARANCE_FROM_IDS).ok();
+        }
+        let f = guard.as_mut()?;
+        // KEIN `f.reset()`: `ReturnValue` (`TMap<FName, FName>`) bleibt erhalten, damit UE4 den
+        // vorherigen Puffer bei der Zuweisung freigibt.
+        f.set("GearIDs", arr).ok()?;
+        // SAFETY: game thread; statische Methode auf CDO; `gear_ids` lebt bis nach invoke.
+        unsafe { engine.invoke(gear_cdo, f) };
+        let raw_map = f.raw("ReturnValue").ok()?;
+        read_name_name_map(raw_map).ok()
+    });
+    let Some(pairs) = pairs_opt else {
         return out;
     };
     for (k, v) in pairs {
@@ -510,7 +542,7 @@ pub(super) fn read_outfit_now(
 
     if let Ok(gear_cdo) = cdo(engine, GEAR_MANAGER_CLASS)
         && let Ok(mut eq_f) = engine.frame(&GEAR_GET_ACTOR_EQUIPPED)
-        && let Ok(mut ov_f) = engine.frame(&GEAR_GET_APPEARANCE_OVERRIDE)
+        && engine.frame(&GEAR_GET_APPEARANCE_OVERRIDE).is_ok()
     {
         let mut raw_slots: [Option<(FName, String, Option<String>)>; 6] = Default::default();
         let mut lookup_ids: Vec<FName> = Vec::new();
@@ -518,17 +550,27 @@ pub(super) fn read_outfit_now(
 
         for slot in 0u8..6u8 {
             // 1. Transmog-Override prüfen (`GetEquippedGearAppearanceOverrideID`).
-            ov_f.reset();
-            let mut override_str = String::new();
-            if ov_f.set("ActorId", actor_id_ue.as_fstring()).is_ok()
-                && ov_f.set::<u8>("SlotID", slot).is_ok()
-            {
-                // SAFETY: game thread; statische Methode auf CDO; `actor_id_ue` lebt.
-                unsafe { engine.invoke(gear_cdo, &mut ov_f) };
-                if let Ok(ret) = ov_f.get::<RawArray>("ReturnValue") {
-                    override_str = read_fstring(ret);
+            // WICHTIG: Persistenter `thread_local!`-CallFrame OHNE `.reset()` auf dem
+            // `ReturnValue`-`FString`, damit UE4s `FString::operator=` den vorigen Heap-Puffer freigibt!
+            let override_str = TL_GEAR_APPEARANCE_OVERRIDE_FRAME.with(|tl| -> String {
+                let mut guard = tl.borrow_mut();
+                if guard.as_ref().is_none_or(|f| !f.is_function_valid(engine)) {
+                    *guard = engine.frame(&GEAR_GET_APPEARANCE_OVERRIDE).ok();
                 }
-            }
+                let Some(ov_f) = guard.as_mut() else {
+                    return String::new();
+                };
+                if ov_f.set("ActorId", actor_id_ue.as_fstring()).is_ok()
+                    && ov_f.set::<u8>("SlotID", slot).is_ok()
+                {
+                    // SAFETY: game thread; statische Methode auf CDO; `actor_id_ue` lebt.
+                    unsafe { engine.invoke(gear_cdo, ov_f) };
+                    if let Ok(ret) = ov_f.get::<RawArray>("ReturnValue") {
+                        return read_fstring(ret);
+                    }
+                }
+                String::new()
+            });
 
             // 2. Ausgerüstetes Item lesen (`GetActorEquippedGearItemID`).
             eq_f.reset();
@@ -1118,6 +1160,7 @@ fn ground_height_now(engine: &Engine, actor: ObjectPtr, position: Vec3) -> Optio
 
     // 1. Primär: echter UE4-Kapsel-Sweep mit Kollisionsprofil "Pawn" (wie der echte Spieler).
     let mut swept: Option<(f32, f32, &'static str)> = None;
+    // SAFETY: game thread; FNamePool in Engine::init validiert.
     if let Ok(profile) = unsafe { engine.make_name("Pawn") }
         && let Ok(mut trace) = engine.frame(&functions::CAPSULE_TRACE_SINGLE_BY_PROFILE)
     {
@@ -1454,7 +1497,7 @@ pub(super) fn spawn_broom_prop_now(
             unsafe { engine.invoke(mc, &mut deact) };
         }
     }
-    let _ = show_now(engine, broom);
+    let _ = set_actor_hidden_now(engine, broom, is_cinematic_hidden());
     Ok(broom)
 }
 
@@ -1468,28 +1511,17 @@ pub(super) fn is_flying_broom(engine: &Engine, actor: ObjectPtr) -> bool {
 }
 
 /// Ermittelt den Reittier-Flag (`MOUNT_THESTRAL`, `MOUNT_GRAPHORN` oder `MOUNT_HIPPOGRIFF`) für
-/// ein nicht-Besen-Reittier anhand seiner UE4-Klassenhierarchie.
-pub(super) fn detect_creature_mount_flag(engine: &Engine, mount_actor: ObjectPtr) -> u16 {
-    use arcantia_protocol::state_flags;
+/// ein echtes Kreaturen-Reittier anhand seiner UE4-Klassenhierarchie. Gibt `None` zurück für alle
+/// Nicht-Reittier-Pawns (Pause-/Field-Guide-3D-Bühne, Karte, Schlösserknacken, Teleskop)!
+pub(super) fn detect_creature_mount_flag(engine: &Engine, mount_actor: ObjectPtr) -> Option<u16> {
     if !engine.is_live(mount_actor) {
-        return state_flags::MOUNT_HIPPOGRIFF;
+        return None;
     }
     let class = read_checked::<UObjectBase>(mount_actor)
         .map(|h| h.class_private as ObjectPtr)
         .unwrap_or(0);
-    for name in engine.class_chain_names(class) {
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("thestral") {
-            return state_flags::MOUNT_THESTRAL;
-        }
-        if lower.contains("graphorn") {
-            return state_flags::MOUNT_GRAPHORN;
-        }
-        if lower.contains("hippogriff") {
-            return state_flags::MOUNT_HIPPOGRIFF;
-        }
-    }
-    state_flags::MOUNT_HIPPOGRIFF
+    let names = engine.class_chain_names(class);
+    crate::game::creature_mount_flag_for_class_chain(names.iter().map(String::as_str))
 }
 
 /// Spawnt ein rein visuelles, KI-deaktiviertes Reittier (`Hippogreif`, `Thestral`, `Graphorn`)
@@ -1510,7 +1542,7 @@ pub(super) fn spawn_mount_prop_now(
         // SAFETY: game thread; mount vivo.
         unsafe { engine.invoke(mount, &mut tick) };
     }
-    let _ = show_now(engine, mount);
+    let _ = set_actor_hidden_now(engine, mount, is_cinematic_hidden());
     Ok(mount)
 }
 
@@ -1615,13 +1647,21 @@ pub(super) fn find_mesh_with_skeleton_now(engine: &Engine, actor: ObjectPtr) -> 
         return Some(primary);
     }
     let comp_class = engine.find_class(engine::skeletal_mesh_component::FULL_NAME)?;
-    let mut frame = engine
-        .frame(&engine::actor::functions::K2_GET_COMPONENTS_BY_CLASS)
-        .ok()?;
-    frame.set("ComponentClass", comp_class).ok()?;
-    // SAFETY: game thread; actor vivo.
-    unsafe { engine.invoke(actor, &mut frame) };
-    let arr: RawArray = frame.get("ReturnValue").ok()?;
+    let arr = TL_GET_COMPONENTS_BY_CLASS_FRAME.with(|slot| -> Option<RawArray> {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_none_or(|f| !f.is_function_valid(engine)) {
+            *guard = engine
+                .frame(&engine::actor::functions::K2_GET_COMPONENTS_BY_CLASS)
+                .ok();
+        }
+        let frame = guard.as_mut()?;
+        // KEIN `frame.reset()`: `ReturnValue` (`TArray<UActorComponent*>`) bleibt erhalten, damit
+        // UE4 den vorigen Array-Puffer beim nächsten Aufruf leckfrei freigibt.
+        frame.set("ComponentClass", comp_class).ok()?;
+        // SAFETY: game thread; actor vivo.
+        unsafe { engine.invoke(actor, frame) };
+        frame.get("ReturnValue").ok()
+    })?;
     let count = usize::try_from(arr.num).ok()?.min(32);
     for i in 0..count {
         let ptr = read_checked::<usize>(arr.data + i * 8).unwrap_or(0);
@@ -1861,6 +1901,41 @@ pub(super) fn is_fast_traveling_now(engine: &Engine) -> bool {
         }
     }
     in_fast_travel_window()
+}
+
+/// Prüft auf der Game-Thread direkt den echten Engine-Reisezustand (`FastTravelManager.IsFastTravelling()`
+/// oder ein aktives `LOADING_WIDGET` im Viewport) — **ohne** `in_fast_travel_window()`, damit auch
+/// das Ende einer Karten-Schnellreise (`M`, Übergang `true -> false`) in `InWorld` erkannt wird!
+pub(super) fn query_in_game_fast_travel_now(
+    engine: &Engine,
+    loading_widgets: &[ObjectPtr],
+) -> bool {
+    if let Some(manager) = engine.first_instance(phoenix::fast_travel_manager::FULL_NAME)
+        && engine.is_live(manager)
+        && let Ok(mut frame) =
+            engine.frame(&phoenix::fast_travel_manager::functions::IS_FAST_TRAVELLING)
+    {
+        // SAFETY: game thread; manager vivo.
+        unsafe { engine.invoke(manager, &mut frame) };
+        if frame.get_bool("ReturnValue").unwrap_or(false) {
+            return true;
+        }
+    }
+    if !loading_widgets.is_empty()
+        && let Ok(mut frame) = engine.frame(&umg::user_widget::functions::IS_IN_VIEWPORT)
+    {
+        for &widget in loading_widgets {
+            if widget != 0 && engine.is_live(widget) {
+                frame.reset();
+                // SAFETY: game thread; widget vivo.
+                unsafe { engine.invoke(widget, &mut frame) };
+                if frame.get_bool("ReturnValue").unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Carrega a classe de um blueprint pelo caminho (`/Game/.../BP_X.BP_X_C`). Trava o jogo
@@ -2294,12 +2369,15 @@ fn play_clip_now(
             })
             .unwrap_or(false);
         if first {
+            // SAFETY: skeleton und clip wurden vorab mit `is_live` validiert.
             let sk_name = unsafe { engine.name_of(skeleton) }.unwrap_or_default();
+            // SAFETY: `clip` ist ein lebendiges Animations-UObject.
             let clip_name = unsafe { engine.name_of(clip) }.unwrap_or_default();
             let final_playing = engine
                 .frame(&functions::IS_PLAYING)
                 .ok()
                 .and_then(|mut f| {
+                    // SAFETY: game thread; `mesh` ist lebendig.
                     unsafe { engine.invoke(mesh, &mut f) };
                     f.get_bool("ReturnValue").ok()
                 });
@@ -2328,11 +2406,13 @@ pub(super) fn apply_motion_now(
     motion: PuppetMotion,
     clips: &Clips,
 ) -> bool {
-    let hidden = engine::actor::offsets::B_HIDDEN;
-    if read_checked::<u8>(actor + hidden.offset).is_some_and(|b| b & hidden.mask() != 0)
-        && let Err(e) = show_now(engine, actor)
-    {
-        debug!("mostrar boneco: {e:#}");
+    if !is_cinematic_hidden() {
+        let hidden = engine::actor::offsets::B_HIDDEN;
+        if read_checked::<u8>(actor + hidden.offset).is_some_and(|b| b & hidden.mask() != 0)
+            && let Err(e) = show_now(engine, actor)
+        {
+            debug!("mostrar boneco: {e:#}");
+        }
     }
     let Some(character) = engine.find_class(engine::character::FULL_NAME) else {
         return true;
@@ -2538,10 +2618,18 @@ fn stop_npc_ai_now(engine: &Engine, actor: ObjectPtr) {
             unsafe { engine.invoke(actor, &mut perc) };
         }
     }
+
+    if engine.is_live(actor)
+        && let Ok(mut tick) = engine.frame(&engine::actor::functions::SET_ACTOR_TICK_ENABLED)
+        && tick.set_bool("bEnabled", false).is_ok()
+    {
+        // SAFETY: game thread; actor vivo.
+        unsafe { engine.invoke(actor, &mut tick) };
+    }
 }
 
 /// Desliga a física própria do boneco: quem o move somos nós.
-fn stop_physics_now(engine: &Engine, actor: ObjectPtr) -> Result<()> {
+pub(super) fn stop_physics_now(engine: &Engine, actor: ObjectPtr) -> Result<()> {
     stop_npc_ai_now(engine, actor);
     let class = engine::character_movement_component::FULL_NAME;
     let component = component_now(engine, actor, class)?;
@@ -2942,6 +3030,7 @@ fn unlock_map_now(engine: &Engine, ui_manager: ObjectPtr, lock_manager: ObjectPt
     // und sperrt Ausrüstung + Karte (`M`).
     let mut fg_stat_after: Option<i32> = None;
     if let Ok(stats_cdo) = cdo(engine, STATS_CLASS)
+        // SAFETY: game thread; FNamePool in Engine::init validiert.
         && let Ok(stat_name) = unsafe { engine.make_name("M_WEK_01_FieldGuideGiven") }
     {
         if let Ok(mut add) = engine.frame(&STATS_ADD_NEW)
@@ -2982,6 +3071,7 @@ fn unlock_map_now(engine: &Engine, ui_manager: ObjectPtr, lock_manager: ObjectPt
         "MenuTab_Quests",
         "MenuTab_Talents",
     ] {
+        // SAFETY: game thread; FNamePool in Engine::init validiert.
         if let Ok(id) = unsafe { engine.make_name(lock_name) }
             && let Ok(mut frame) = engine.frame(&locks::functions::UNLOCK)
             && frame.set("LockId", id).is_ok()
@@ -3037,6 +3127,7 @@ fn unlock_map_now(engine: &Engine, ui_manager: ObjectPtr, lock_manager: ObjectPt
         unsafe { engine.invoke(map_sub, &mut fig01) };
     }
     let intro_after = engine.frame(&MAP_GET_INTRO).ok().and_then(|mut f| {
+        // SAFETY: game thread; map_sub vivo.
         unsafe { engine.invoke(map_sub, &mut f) };
         f.get_bool("ReturnValue").ok()
     });
@@ -3845,7 +3936,7 @@ pub(super) fn spawn_wand_prop_now(
         style.to_owned()
     };
     let style_ok = set_wand_style_now(engine, wand, &effective_style).unwrap_or(false);
-    let _ = set_actor_hidden_now(engine, wand, false);
+    let _ = set_actor_hidden_now(engine, wand, is_cinematic_hidden());
     info!(
         socket = %socket_name,
         style = %effective_style,
@@ -3892,14 +3983,56 @@ pub(super) fn ensure_wand_attached_now(
     Ok(true)
 }
 
-/// Blendet einen Actor (z. B. Remote-Zauberstab während des Besenflugs) ein oder aus.
+/// Blendet einen Actor (Puppet, Reittier, Besen oder Remote-Zauberstab) ein oder aus.
+///
+/// Bei `Character`-Puppets (und Besen) wird zusätzlich `ManagedStateComponent` mit
+/// `HIGHEST_VISIBILITY_PRIORITY` (`15`) gesetzt bzw. beim Wieder-Einblenden beendet/`show_now`
+/// gerufen, damit ein vorheriges `show_now(Priority = 15)` das Ausblenden in Cutscenes niemals blockiert.
 pub(super) fn set_actor_hidden_now(
     engine: &Engine,
     actor: ObjectPtr,
     hidden: bool,
 ) -> Result<()> {
+    use arcantia_sdk::utilitiesruntime::managed_state_component as managed;
+
     if !engine.is_live(actor) {
         return Ok(());
+    }
+    let uses_managed_visibility = engine
+        .find_class(engine::character::FULL_NAME)
+        // SAFETY: `actor` ist geprüft live; `cls` stammt aus GObjects.
+        .is_some_and(|cls| unsafe { engine.is_a(actor, cls) })
+        || is_flying_broom(engine, actor);
+    if uses_managed_visibility
+        && let Ok(mgr) = cdo(engine, managed::FULL_NAME)
+    {
+        if let Ok(mut finish) =
+            engine.frame(&managed::functions::BP_FINISH_SETTING_HIDDEN_PRIORITIZED)
+            && finish.set("Actor", actor).is_ok()
+            && finish
+                .set::<u8>("Priority", HIGHEST_VISIBILITY_PRIORITY)
+                .is_ok()
+            && finish.set("Provider", actor).is_ok()
+        {
+            // SAFETY: game thread; statische Funktion auf CDO; actor lebt.
+            unsafe { engine.invoke(mgr, &mut finish) };
+        }
+        if hidden {
+            if let Ok(mut hide_f) =
+                engine.frame(&managed::functions::BP_START_SETTING_HIDDEN_PRIORITIZED)
+                && hide_f.set("Actor", actor).is_ok()
+                && hide_f.set_bool("IsHidden", true).is_ok()
+                && hide_f
+                    .set::<u8>("Priority", HIGHEST_VISIBILITY_PRIORITY)
+                    .is_ok()
+                && hide_f.set("Provider", actor).is_ok()
+            {
+                // SAFETY: game thread; statische Funktion auf CDO; actor lebt.
+                unsafe { engine.invoke(mgr, &mut hide_f) };
+            }
+        } else {
+            let _ = show_now(engine, actor);
+        }
     }
     let mut f = engine.frame(&engine::actor::functions::SET_ACTOR_HIDDEN_IN_GAME)?;
     f.set_bool("bNewHidden", hidden)?;
@@ -3915,7 +4048,13 @@ pub(super) fn wand_tip_location_now(engine: &Engine, wand_actor: ObjectPtr) -> O
         return None;
     }
     // `ABP_CustomizableWand_C::Wand Mesh Component` liegt laut BP_CustomizableWand_classes.h bei +0x250.
-    if let Some(wand_mesh) = pointer(wand_actor, 0x250).filter(|p| engine.is_live(*p))
+    // Zusätzlich mit `is_a(scene_comp_cls)` absichern, falls der Fallback `BP_PlayerWand_SR_C` aktiv ist!
+    if let Some(scene_comp_cls) = engine.find_class(engine::scene_component::FULL_NAME)
+        && let Some(wand_mesh) = pointer(wand_actor, 0x250).filter(|p| {
+            engine.is_live(*p)
+                // SAFETY: `*p` ist geprüft live; `scene_comp_cls` stammt aus GObjects.
+                && unsafe { engine.is_a(*p, scene_comp_cls) }
+        })
         // SAFETY: game thread (contrato do módulo).
         && let Ok(tip_fname) = (unsafe { engine.make_name("WandSocketTip") })
         && let Ok(mut check) = engine.frame(&SCENE_DOES_SOCKET_EXIST)
