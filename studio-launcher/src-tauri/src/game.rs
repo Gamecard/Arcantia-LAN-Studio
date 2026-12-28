@@ -24,8 +24,9 @@ pub fn write_launch_ticket(
     grant: &LoginGrant,
     lang: &str,
     host_npc_sync: bool,
+    game_dir: &str,
 ) -> Result<PathBuf, String> {
-    let dir = mod_handoff_dir().ok_or_else(|| {
+    let dir = mod_handoff_dir(game_dir).ok_or_else(|| {
         i18n::tr(lang, "Konnte Arcantia-Datenordner nicht finden.", "Could not locate Arcantia data folder.").to_owned()
     })?;
     std::fs::create_dir_all(&dir).map_err(|e| {
@@ -67,8 +68,8 @@ pub fn write_launch_ticket(
     Ok(path)
 }
 
-pub fn read_mod_status(lang: &str) -> ModStatusDto {
-    let Some(dir) = mod_handoff_dir() else {
+pub fn read_mod_status(lang: &str, game_dir: &str) -> ModStatusDto {
+    let Some(dir) = mod_handoff_dir(game_dir) else {
         return ModStatusDto {
             active: false,
             stage: "idle".into(),
@@ -182,13 +183,30 @@ fn win_launch_and_inject(game_dir: &str, dll: &std::path::Path) -> Result<(), St
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
-    // Wenn das Spiel noch nicht läuft, über Steam (oder direkte Exe) starten
+    // Wenn das Spiel noch nicht läuft, über Steam (oder bei Nicht-Steam-Installation direkt über HogwartsLegacy.exe) starten
     if win_find_real_game_pid().is_none() {
-        let exe = PathBuf::from(game_dir).join("HogwartsLegacy.exe");
-        if exe.is_file() {
-            let _ = Command::new("cmd")
-                .args(["/C", "start", "", "steam://rungameid/990080"])
-                .spawn();
+        let base = PathBuf::from(game_dir);
+        let direct_exe = [
+            base.join(r"Phoenix\Binaries\Win64\HogwartsLegacy.exe"),
+            base.join("HogwartsLegacy.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        let is_steam_install = crate::config::steamapps_ancestor(&base)
+            .is_some_and(|sa| sa.join("appmanifest_990080.acf").is_file());
+
+        if let Some(exe) = direct_exe
+            && !is_steam_install
+        {
+            if Command::new(&exe)
+                .current_dir(exe.parent().unwrap_or(&base))
+                .spawn()
+                .is_err()
+            {
+                let _ = Command::new("cmd")
+                    .args(["/C", "start", "", "steam://rungameid/990080"])
+                    .spawn();
+            }
         } else {
             let _ = Command::new("cmd")
                 .args(["/C", "start", "", "steam://rungameid/990080"])

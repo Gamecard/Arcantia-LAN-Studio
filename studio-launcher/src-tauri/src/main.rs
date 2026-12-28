@@ -6,7 +6,6 @@ mod i18n;
 mod server;
 mod updater;
 
-use std::path::Path;
 use std::sync::Mutex;
 
 use arcantia_net::{CertVerification, NetError};
@@ -17,7 +16,7 @@ use arcantia_protocol::{Gender, House, PROTOCOL_VERSION, PvpMode};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
-use config::{LauncherConfig, ServerEntry, detect_lan_ip, server_bin_in};
+use config::{LauncherConfig, ServerEntry, detect_lan_ip, is_valid_game_dir, server_bin_in};
 use game::ModStatusDto;
 use server::{ManagedServer, ServerUiStatus};
 
@@ -203,7 +202,7 @@ fn get_init_state(state: State<'_, AppState>) -> InitStateDto {
     let cfg = state.config.lock().unwrap().clone();
     let sess = state.session.lock().unwrap().as_ref().map(session_to_dto);
     let can_host = server_bin_in(&cfg.server_dir).is_file();
-    let game_found = !cfg.game_dir.trim().is_empty() && Path::new(&cfg.game_dir).is_dir();
+    let game_found = !cfg.game_dir.trim().is_empty() && is_valid_game_dir(std::path::Path::new(&cfg.game_dir));
     let lan_ip = detect_lan_ip()
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "127.0.0.1".into());
@@ -606,14 +605,105 @@ fn launch_game(state: State<'_, AppState>) -> Result<String, String> {
         (entry, cfg.game_dir.clone(), sess.grant.clone(), lang, can_host)
     };
 
-    game::write_launch_ticket(&entry.address, entry.pinned(), &grant, &lang, host_npc_sync)?;
+    game::write_launch_ticket(&entry.address, entry.pinned(), &grant, &lang, host_npc_sync, &game_dir)?;
     game::start_game_with_mod(&game_dir, &lang)
+}
+
+#[derive(Serialize)]
+struct GameDirResultDto {
+    config: LauncherConfig,
+    game_found: bool,
+}
+
+#[tauri::command]
+fn set_game_dir(path: String, state: State<'_, AppState>) -> Result<GameDirResultDto, String> {
+    let mut cfg = state.config.lock().unwrap();
+    let lang = cfg.lang.clone();
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        if let Some(detected) = config::detect_game_dir() {
+            cfg.game_dir = detected.to_string_lossy().into_owned();
+            cfg.save()?;
+            return Ok(GameDirResultDto {
+                config: cfg.clone(),
+                game_found: true,
+            });
+        }
+        cfg.game_dir.clear();
+        cfg.save()?;
+        return Ok(GameDirResultDto {
+            config: cfg.clone(),
+            game_found: false,
+        });
+    }
+
+    let Some(normalized) = config::normalize_game_dir(trimmed) else {
+        return Err(i18n::tr(
+            &lang,
+            "HogwartsLegacy.exe wurde in diesem Ordner nicht gefunden. Bitte den Installationsordner 'Hogwarts Legacy' auswählen.",
+            "HogwartsLegacy.exe was not found in this folder. Please select your 'Hogwarts Legacy' installation folder.",
+        )
+        .into());
+    };
+
+    cfg.game_dir = normalized.to_string_lossy().into_owned();
+    cfg.save()?;
+    Ok(GameDirResultDto {
+        config: cfg.clone(),
+        game_found: true,
+    })
+}
+
+#[tauri::command]
+fn auto_detect_game_dir(state: State<'_, AppState>) -> Result<GameDirResultDto, String> {
+    let mut cfg = state.config.lock().unwrap();
+    let lang = cfg.lang.clone();
+    let Some(detected) = config::detect_game_dir() else {
+        return Err(i18n::tr(
+            &lang,
+            "Hogwarts Legacy konnte nicht automatisch in Steam oder Epic gefunden werden. Bitte wähle den Ordner manuell aus.",
+            "Could not automatically locate Hogwarts Legacy in Steam or Epic. Please select the folder manually.",
+        )
+        .into());
+    };
+    cfg.game_dir = detected.to_string_lossy().into_owned();
+    cfg.save()?;
+    Ok(GameDirResultDto {
+        config: cfg.clone(),
+        game_found: true,
+    })
+}
+
+#[tauri::command]
+async fn browse_game_dir(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let (initial, lang) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.game_dir.clone(), cfg.lang.clone())
+    };
+    let title = i18n::tr(
+        &lang,
+        "Hogwarts Legacy Installationsordner auswählen",
+        "Select Hogwarts Legacy installation folder",
+    )
+    .to_owned();
+    let picked = tokio::task::spawn_blocking(move || config::pick_folder_dialog(&initial, &title))
+        .await
+        .map_err(|e| format!("Dialog-Fehler: {e}"))?;
+    Ok(picked.map(|p| {
+        config::normalize_game_dir(&p.to_string_lossy())
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    }))
 }
 
 #[tauri::command]
 fn get_mod_status(state: State<'_, AppState>) -> ModStatusDto {
-    let lang = state.config.lock().unwrap().lang.clone();
-    game::read_mod_status(&lang)
+    let (lang, game_dir) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.lang.clone(), cfg.game_dir.clone())
+    };
+    game::read_mod_status(&lang, &game_dir)
 }
 
 #[tauri::command]
@@ -777,6 +867,9 @@ fn main() {
             create_character,
             logout,
             launch_game,
+            set_game_dir,
+            auto_detect_game_dir,
+            browse_game_dir,
             get_mod_status,
             server_status,
             server_start,

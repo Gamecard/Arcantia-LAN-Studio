@@ -101,6 +101,13 @@ const STRINGS = {
     updateUpToDate: "Arcantia ist auf dem neuesten Stand",
     updateNoNotes: "Keine Änderungsnotizen vorhanden.",
     updateBadgeNew: "NEU",
+    gameDirTitle: "Spielordner konfigurieren",
+    gameDirSub: "Steam-Bibliotheken (libraryfolders.vdf), Proton und Epic werden automatisch erkannt. Liegt das Spiel an einem anderen Ort, kannst du den Ordner hier festlegen.",
+    gameDirBrowse: "Durchsuchen…",
+    gameDirAuto: "Auto-Erkennung",
+    gameDirCancel: "Abbrechen",
+    gameDirSaved: "Spielordner gespeichert!",
+    gameDirPlaceholder: "Pfad zum Ordner 'Hogwarts Legacy'",
   },
   en: {
     brandSub: "HOGWARTS MULTIPLAYER",
@@ -202,6 +209,13 @@ const STRINGS = {
     updateUpToDate: "Arcantia is up to date",
     updateNoNotes: "No release notes provided.",
     updateBadgeNew: "NEW",
+    gameDirTitle: "Configure Game Folder",
+    gameDirSub: "Steam libraries (libraryfolders.vdf), Proton, and Epic are detected automatically. If your game is installed elsewhere, choose the folder here.",
+    gameDirBrowse: "Browse…",
+    gameDirAuto: "Auto-detect",
+    gameDirCancel: "Cancel",
+    gameDirSaved: "Game folder saved!",
+    gameDirPlaceholder: "Path to 'Hogwarts Legacy' folder",
   },
   fr: {
     brandSub: "HOGWARTS MULTIJOUEUR",
@@ -303,6 +317,13 @@ const STRINGS = {
     updateUpToDate: "Arcantia est à jour",
     updateNoNotes: "Aucune note de version.",
     updateBadgeNew: "NOUVEAU",
+    gameDirTitle: "Configurer le dossier du jeu",
+    gameDirSub: "Les bibliothèques Steam (libraryfolders.vdf), Proton et Epic sont détectées automatiquement. Vous pouvez aussi définir un dossier personnalisé ici.",
+    gameDirBrowse: "Parcourir…",
+    gameDirAuto: "Détection auto",
+    gameDirCancel: "Annuler",
+    gameDirSaved: "Dossier du jeu enregistré !",
+    gameDirPlaceholder: "Chemin vers le dossier 'Hogwarts Legacy'",
   },
   es: {
     brandSub: "HOGWARTS MULTIJUGADOR",
@@ -404,6 +425,13 @@ const STRINGS = {
     updateUpToDate: "Arcantia está actualizado",
     updateNoNotes: "Sin notas de versión.",
     updateBadgeNew: "NUEVO",
+    gameDirTitle: "Configurar carpeta del juego",
+    gameDirSub: "Las bibliotecas de Steam (libraryfolders.vdf), Proton y Epic se detectan automáticamente. Si el juego está en otra ruta, selecciónala aquí.",
+    gameDirBrowse: "Examinar…",
+    gameDirAuto: "Detección auto",
+    gameDirCancel: "Cancelar",
+    gameDirSaved: "¡Carpeta del juego guardada!",
+    gameDirPlaceholder: "Ruta a la carpeta 'Hogwarts Legacy'",
   },
   pt: {
     brandSub: "HOGWARTS MULTIJOGADOR",
@@ -505,6 +533,13 @@ const STRINGS = {
     updateUpToDate: "Arcantia está atualizado",
     updateNoNotes: "Sem notas da versão.",
     updateBadgeNew: "NOVO",
+    gameDirTitle: "Configurar pasta do jogo",
+    gameDirSub: "Bibliotecas Steam (libraryfolders.vdf), Proton e Epic são detectadas automaticamente. Se o jogo estiver em outro local, escolha a pasta aqui.",
+    gameDirBrowse: "Procurar…",
+    gameDirAuto: "Detecção auto",
+    gameDirCancel: "Cancelar",
+    gameDirSaved: "Pasta do jogo salva!",
+    gameDirPlaceholder: "Caminho para a pasta 'Hogwarts Legacy'",
   },
   it: {
     brandSub: "HOGWARTS MULTIGIOCATORE",
@@ -606,6 +641,13 @@ const STRINGS = {
     updateUpToDate: "Arcantia è aggiornato",
     updateNoNotes: "Nessuna nota di rilascio.",
     updateBadgeNew: "NUOVO",
+    gameDirTitle: "Configura cartella del gioco",
+    gameDirSub: "Le librerie Steam (libraryfolders.vdf), Proton ed Epic vengono rilevate automaticamente. Se il gioco è in un altro percorso, selezionalo qui.",
+    gameDirBrowse: "Sfoglia…",
+    gameDirAuto: "Rileva auto",
+    gameDirCancel: "Annulla",
+    gameDirSaved: "Cartella del gioco salvata!",
+    gameDirPlaceholder: "Percorso della cartella 'Hogwarts Legacy'",
   },
 };
 
@@ -749,6 +791,12 @@ function renderAll() {
   $("quick-host-pill").classList.toggle("hidden", !state.canHost);
   renderUpdateUi();
 
+  const gameDirTip = state.config.game_dir
+    ? `${t("gameDirTitle")}: ${state.config.game_dir}`
+    : `${t("gameDirTitle")} (${t("gameMissing")})`;
+  $("btn-game-dir-sidebar").title = gameDirTip;
+  $("btn-game-dir-sidebar").classList.toggle("missing", !state.gameFound);
+
   // Hero Header
   const rawServerName = (probe && probe.status === "online" && probe.server_name) || (srv ? srv.name : "Arcantia");
   $("hero-server-name").textContent = localizeMultilingual(rawServerName);
@@ -825,6 +873,8 @@ function renderAll() {
     $("char-emblem").textContent = c.house.slice(0, 1).toUpperCase();
     $("char-emblem").style.background = HOUSE_COLORS[c.house] || HOUSE_COLORS.Gryffindor;
     $("meta-game-status").textContent = state.gameFound ? t("gameOk") : t("gameMissing");
+    $("meta-game-status").classList.toggle("missing", !state.gameFound);
+    $("meta-game-card").title = gameDirTip;
     $("meta-server-addr").textContent = srv ? srv.address : "—";
     $("meta-rates").textContent = (probe && probe.rates) || "1x";
   }
@@ -1492,4 +1542,386 @@ $("btn-update-close").addEventListener("click", () => {
 });
 $("btn-update-install").addEventListener("click", () => runInstallUpdate());
 
+function openGameDirModal() {
+  $("input-game-dir").value = (state.config && state.config.game_dir) || "";
+  $("input-game-dir").placeholder = t("gameDirPlaceholder");
+  $("game-dir-status-pill").textContent = state.gameFound ? t("gameOk") : t("gameMissing");
+  $("game-dir-error").classList.add("hidden");
+  $("game-dir-modal").classList.remove("hidden");
+  setTimeout(() => $("input-game-dir").focus(), 30);
+}
+
+$("btn-game-dir-sidebar").addEventListener("click", openGameDirModal);
+$("meta-game-card").addEventListener("click", openGameDirModal);
+$("meta-game-card").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    openGameDirModal();
+  }
+});
+$("btn-game-dir-close").addEventListener("click", () => {
+  $("game-dir-modal").classList.add("hidden");
+});
+$("btn-browse-game-dir").addEventListener("click", async () => {
+  $("game-dir-error").classList.add("hidden");
+  try {
+    const picked = await invoke("browse_game_dir");
+    if (picked) {
+      $("input-game-dir").value = picked;
+    }
+  } catch (err) {
+    $("game-dir-error").textContent = String(err);
+    $("game-dir-error").classList.remove("hidden");
+  }
+});
+$("btn-detect-game-dir").addEventListener("click", async () => {
+  $("game-dir-error").classList.add("hidden");
+  try {
+    const res = await invoke("auto_detect_game_dir");
+    state.config = res.config;
+    state.gameFound = res.game_found;
+    $("input-game-dir").value = state.config.game_dir || "";
+    $("game-dir-status-pill").textContent = state.gameFound ? t("gameOk") : t("gameMissing");
+    renderAll();
+    showToast(`${t("gameDirSaved")} (${state.config.game_dir})`);
+  } catch (err) {
+    $("game-dir-error").textContent = String(err);
+    $("game-dir-error").classList.remove("hidden");
+  }
+});
+$("btn-save-game-dir").addEventListener("click", async () => {
+  $("game-dir-error").classList.add("hidden");
+  try {
+    const res = await invoke("set_game_dir", { path: $("input-game-dir").value });
+    state.config = res.config;
+    state.gameFound = res.game_found;
+    $("game-dir-modal").classList.add("hidden");
+    renderAll();
+    showToast(t("gameDirSaved"));
+  } catch (err) {
+    $("game-dir-error").textContent = String(err);
+    $("game-dir-error").classList.remove("hidden");
+  }
+});
+$("input-game-dir").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    $("btn-save-game-dir").click();
+  }
+});
+
+// ---------- Ressourcen-schonende 24-FPS-Hintergrundanimation (0 backdrop-filter, 0.35x Canvas) ----------
+function initAnimatedBackdrop() {
+  const canvas = $("backdrop-canvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d", { alpha: true });
+  if (!ctx) return;
+
+  const SIDEBAR_W = 256;
+  const RENDER_SCALE = 0.35; // Weiche Licht-/Nebel-Effekte brauchen keine scharfe 4K-Auflösung
+  const FOCUS_MS = 42; // ~24 FPS Kino-Takt im Fokus (statt 240 FPS!)
+  const UNFOCUS_MS = 84; // ~12 FPS wenn Launcher im Tiling-Layout nur nebenbei sichtbar ist
+  const IMG_ASPECT = 2.5;
+  const CSS_BG_SCALE = 1.03;
+
+  let portalDisc = null;
+  const heroImg = new Image();
+  heroImg.onload = () => {
+    const sz = 160;
+    const c = document.createElement("canvas");
+    c.width = sz;
+    c.height = sz;
+    const pctx = c.getContext("2d");
+    const srcCx = heroImg.naturalWidth * 0.590;
+    const srcCy = heroImg.naturalHeight * 0.538;
+    const srcRx = heroImg.naturalWidth * 0.064;
+    const srcRy = heroImg.naturalHeight * 0.212;
+    pctx.drawImage(heroImg, srcCx - srcRx, srcCy - srcRy, srcRx * 2, srcRy * 2, 0, 0, sz, sz);
+    pctx.globalCompositeOperation = "destination-in";
+    const r = sz / 2;
+    const mask = pctx.createRadialGradient(r, r, r * 0.14, r, r, r);
+    mask.addColorStop(0, "rgba(0, 0, 0, 0.62)");
+    mask.addColorStop(0.65, "rgba(0, 0, 0, 0.38)");
+    mask.addColorStop(1, "rgba(0, 0, 0, 0)");
+    pctx.fillStyle = mask;
+    pctx.fillRect(0, 0, sz, sz);
+    portalDisc = c;
+  };
+  heroImg.src = "assets/hero.jpg";
+
+  function makeRadialSprite(size, stops) {
+    const c = document.createElement("canvas");
+    c.width = size;
+    c.height = size;
+    const gctx = c.getContext("2d");
+    const r = size / 2;
+    const grad = gctx.createRadialGradient(r, r, 0, r, r, r);
+    for (const [pos, col] of stops) grad.addColorStop(pos, col);
+    gctx.fillStyle = grad;
+    gctx.fillRect(0, 0, size, size);
+    return c;
+  }
+
+  const glowGold = makeRadialSprite(64, [
+    [0, "rgba(255, 236, 175, 1)"],
+    [0.28, "rgba(245, 190, 88, 0.68)"],
+    [0.64, "rgba(218, 138, 38, 0.18)"],
+    [1, "rgba(218, 138, 38, 0)"],
+  ]);
+  const glowViolet = makeRadialSprite(64, [
+    [0, "rgba(232, 200, 255, 0.92)"],
+    [0.32, "rgba(168, 108, 255, 0.52)"],
+    [1, "rgba(80, 40, 180, 0)"],
+  ]);
+  const mistPuff = makeRadialSprite(96, [
+    [0, "rgba(186, 198, 232, 0.20)"],
+    [0.5, "rgba(148, 162, 204, 0.09)"],
+    [1, "rgba(120, 135, 180, 0)"],
+  ]);
+
+  let vw = window.innerWidth;
+  let vh = window.innerHeight;
+  let cw = 1;
+  let ch = 1;
+  function resize() {
+    vw = Math.max(1, window.innerWidth);
+    vh = Math.max(1, window.innerHeight);
+    cw = Math.max(1, vw - SIDEBAR_W);
+    ch = vh;
+    canvas.width = Math.max(1, Math.round(cw * RENDER_SCALE));
+    canvas.height = Math.max(1, Math.round(ch * RENDER_SCALE));
+  }
+  resize();
+  window.addEventListener("resize", resize);
+
+  const heroLanterns = [
+    { u: 0.4130, v: 0.6615, r: 0.046, phase: 0.2, amp: 0.34 },
+    { u: 0.4990, v: 0.6289, r: 0.042, phase: 3.1, amp: 0.40 },
+    { u: 0.6839, v: 0.6250, r: 0.042, phase: 4.4, amp: 0.40 },
+    { u: 0.7839, v: 0.6654, r: 0.046, phase: 5.3, amp: 0.34 },
+    { u: 0.3786, v: 0.3320, r: 0.056, phase: 0.9, amp: 0.16 },
+  ];
+
+  const serverLeyLines = [
+    { p0: [0.452, 0.268], p1: [0.285, 0.432], p2: [0.1225, 0.4766], speed: 0.26, offset: 0.0 },
+    { p0: [0.548, 0.268], p1: [0.722, 0.458], p2: [0.8931, 0.4812], speed: 0.23, offset: 0.37 },
+    { p0: [0.544, 0.302], p1: [0.675, 0.568], p2: [0.8112, 0.6359], speed: 0.29, offset: 0.71 },
+  ];
+
+  const mistBanks = Array.from({ length: 4 }, (_, i) => ({
+    u: (i / 4) * 1.15 + 0.1,
+    v: 0.60 + (i % 2) * 0.12,
+    rx: 0.21 + (i % 2) * 0.05,
+    ry: 0.06,
+    speed: 0.012 + (i % 2) * 0.004,
+    alpha: 0.36,
+  }));
+
+  function spawnEmber(initial = false) {
+    const fromPortal = Math.random() < 0.72;
+    const angle = Math.random() * Math.PI * 2;
+    const rad = Math.sqrt(Math.random());
+    return {
+      u: fromPortal ? 0.590 + Math.cos(angle) * 0.068 * rad : 0.34 + Math.random() * 0.56,
+      v: fromPortal ? 0.545 + Math.sin(angle) * 0.205 * rad : 0.54 + Math.random() * 0.36,
+      vu: (Math.random() - 0.5) * 0.012,
+      vv: -(0.016 + Math.random() * 0.025),
+      life: initial ? Math.random() : 0,
+      ttl: 3.6 + Math.random() * 3.4,
+      size: 0.0042 + Math.random() * 0.0068,
+      violet: fromPortal && Math.random() < 0.4,
+      wobble: Math.random() * Math.PI * 2,
+    };
+  }
+  const embers = Array.from({ length: 26 }, () => spawnEmber(true));
+
+  function computeCoverRect() {
+    const winAspect = vw / vh;
+    const baseW = winAspect > IMG_ASPECT ? vw : vh * IMG_ASPECT;
+    const baseH = winAspect > IMG_ASPECT ? vw / IMG_ASPECT : vh;
+    const drawW = baseW * CSS_BG_SCALE;
+    const drawH = baseH * CSS_BG_SCALE;
+    return {
+      x: (vw - drawW) * 0.5 - SIDEBAR_W,
+      y: (vh - drawH) * 0.5,
+      w: drawW,
+      h: drawH,
+    };
+  }
+
+  function flicker(t, phase) {
+    return 0.68 + 0.20 * Math.sin(t * 5.4 + phase) + 0.12 * Math.sin(t * 11.2 + phase * 1.7);
+  }
+
+  function drawSprite(sprite, cx, cy, rx, ry, alpha) {
+    if (alpha <= 0.004 || cx + rx < 0 || cx - rx > cw) return;
+    ctx.globalAlpha = Math.min(1, alpha);
+    ctx.drawImage(sprite, cx - rx, cy - ry, rx * 2, ry * 2);
+  }
+
+  function renderHeroOverlay(rect, t) {
+    const { x, y, w, h } = rect;
+    const ux = (u) => x + u * w;
+    const vy = (v) => y + v * h;
+    const pcx = ux(0.590);
+    const pcy = vy(0.538);
+    const prx = w * 0.064;
+    const pry = h * 0.212;
+
+    if (portalDisc) {
+      for (let layer = 0; layer < 2; layer++) {
+        const dir = layer === 0 ? 1 : -0.75;
+        const sc = layer === 0 ? 1.0 : 0.72;
+        ctx.save();
+        ctx.translate(pcx, pcy);
+        ctx.scale(sc, (pry / Math.max(1, prx)) * sc);
+        ctx.rotate(t * (0.28 + layer * 0.16) * dir);
+        ctx.globalAlpha = layer === 0 ? 0.62 : 0.48;
+        ctx.drawImage(portalDisc, -prx, -prx, prx * 2, prx * 2);
+        ctx.restore();
+      }
+    }
+
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const pulse = 0.74 + 0.26 * Math.sin(t * 1.85);
+    drawSprite(glowViolet, pcx, pcy, prx * 1.3, pry * 1.0, 0.28 * pulse);
+    drawSprite(glowGold, ux(0.590), vy(0.742), w * 0.09, h * 0.08, 0.26 + 0.13 * Math.sin(t * 2.3));
+    const starPulse = 0.76 + 0.24 * Math.sin(t * 2.6);
+    drawSprite(glowGold, ux(0.5823), vy(0.1888), w * 0.044 * starPulse, w * 0.044 * starPulse, 0.50);
+    for (const l of heroLanterns) {
+      const fl = flicker(t, l.phase);
+      const r = w * l.r * (0.88 + 0.15 * fl);
+      drawSprite(glowGold, ux(l.u), vy(l.v), r, r, l.amp * fl);
+    }
+    ctx.restore();
+  }
+
+  function renderServerOverlay(rect, t) {
+    const { x, y, w, h } = rect;
+    const ux = (u) => x + u * w;
+    const vy = (v) => y + v * h;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const pulse = 0.78 + 0.22 * Math.sin(t * 2.2);
+    drawSprite(glowGold, ux(0.4981), vy(0.1781), w * 0.068 * pulse, w * 0.068 * pulse, 0.52);
+    for (const line of serverLeyLines) {
+      for (let p = 0; p < 2; p++) {
+        const prog = (t * line.speed + line.offset + p * 0.5) % 1;
+        const inv = 1 - prog;
+        const u = inv * inv * line.p0[0] + 2 * inv * prog * line.p1[0] + prog * prog * line.p2[0];
+        const v = inv * inv * line.p0[1] + 2 * inv * prog * line.p1[1] + prog * prog * line.p2[1];
+        drawSprite(glowGold, ux(u), vy(v), w * 0.018, w * 0.018, 0.70 * Math.sin(prog * Math.PI));
+      }
+      const bFl = flicker(t, line.offset * 6.2);
+      drawSprite(glowGold, ux(line.p2[0]), vy(line.p2[1]), w * 0.026 * bFl, w * 0.026 * bFl, 0.44 * bFl);
+    }
+    ctx.restore();
+  }
+
+  function renderAtmosphere(rect, t, dt) {
+    const { x, y, w, h } = rect;
+    const ux = (u) => x + u * w;
+    const vy = (v) => y + v * h;
+    for (const m of mistBanks) {
+      m.u += m.speed * dt;
+      if (m.u - m.rx > 1.16) m.u = 0.08 - m.rx;
+      drawSprite(mistPuff, ux(m.u), vy(m.v), w * m.rx, h * m.ry, m.alpha);
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    for (let i = 0; i < embers.length; i++) {
+      const e = embers[i];
+      e.life += dt / e.ttl;
+      if (e.life >= 1) {
+        embers[i] = spawnEmber(false);
+        continue;
+      }
+      e.u += (e.vu + Math.sin(t * 1.9 + e.wobble) * 0.006) * dt;
+      e.v += e.vv * dt;
+      const env = Math.sin(e.life * Math.PI);
+      const r = w * e.size * (0.7 + 0.5 * env);
+      drawSprite(e.violet ? glowViolet : glowGold, ux(e.u), vy(e.v), r, r, 0.80 * env);
+    }
+    ctx.restore();
+  }
+
+  let timerId = null;
+  let rafId = null;
+  let running = false;
+  let focused = document.hasFocus ? document.hasFocus() : true;
+  let lastTs = performance.now();
+
+  function shouldAnimate() {
+    return !document.hidden && !state.launching;
+  }
+
+  function scheduleNext() {
+    if (!running) return;
+    timerId = setTimeout(() => {
+      timerId = null;
+      if (!running) return;
+      rafId = requestAnimationFrame(drawFrame);
+    }, focused ? FOCUS_MS : UNFOCUS_MS);
+  }
+
+  function drawFrame(now) {
+    rafId = null;
+    if (!shouldAnimate()) {
+      stopLoop();
+      return;
+    }
+    const dt = Math.min(0.12, Math.max(0.01, (now - lastTs) / 1000));
+    lastTs = now;
+    const t = now / 1000;
+
+    ctx.setTransform(RENDER_SCALE, 0, 0, RENDER_SCALE, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+
+    const rect = computeCoverRect();
+    if (document.body.classList.contains("mode-host")) {
+      renderServerOverlay(rect, t);
+    } else {
+      renderHeroOverlay(rect, t);
+    }
+    renderAtmosphere(rect, t, dt);
+
+    scheduleNext();
+  }
+
+  function startLoop() {
+    if (running || !shouldAnimate()) return;
+    running = true;
+    lastTs = performance.now();
+    rafId = requestAnimationFrame(drawFrame);
+  }
+
+  function stopLoop() {
+    running = false;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
+  window.addEventListener("focus", () => {
+    focused = true;
+    startLoop();
+  });
+  window.addEventListener("blur", () => {
+    focused = false;
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (shouldAnimate()) startLoop();
+    else stopLoop();
+  });
+
+  startLoop();
+}
+
+initAnimatedBackdrop();
 init();
