@@ -23,7 +23,7 @@ use crate::gameplay::{
     SpellInfo, Target, Vitals, WorldTime,
 };
 use crate::math::{Rot3, Vec3};
-use crate::story::{PartyStoryState, StoryDelta};
+use crate::story::{HermesEvent, HostNpcVitals, PartyStoryState, SceneRigEvent, StoryDelta};
 use crate::world_map::{
     MapObjectId, MapObjectInfo, MapObjectState, NativeObject, NativeRule, WaypointInfo, ZoneInfo,
 };
@@ -103,6 +103,19 @@ pub enum ClientMessage {
     // --- v10: Vanilla-Story-Koop (Gruppenleiter-Missions-Sync) ---
     /// Inkrementelles Missions-, Lock- und Stat-Update vom aktuellen Gruppenleiter.
     ReportStoryDelta(StoryDelta),
+    // --- v11: Vanilla-Story-Koop Stufe 2 (Story-Gegner-Kämpfe & Hermes-Rätsel-Sync) ---
+    /// Der Host/Gruppenleiter meldet geänderte Lebenspunkte oder den Tod gespiegelter Story-Gegner.
+    UpdateHostNpcVitals(Vec<HostNpcVitals>),
+    /// Ein Spieler meldet ein lokal ausgelöstes `Hermes`-Rätsel-/Skript-Event zum Spiegeln an die Gruppe.
+    ReportHermesEvent(HermesEvent),
+    /// Ein Spieler meldet einen ausgelösten Welt-/Rätsel-`SceneRigActor` (Stufe 3).
+    ReportSceneRig(SceneRigEvent),
+    /// Der Gruppenleiter meldet einen Persistent-Level-/Dungeon-Wechsel samt Eingangskoordinaten (Stufe 3).
+    ReportLevelChange {
+        level_name: String,
+        position: Vec3,
+        yaw: f32,
+    },
 }
 
 /// Servidor → cliente, no stream de controle.
@@ -261,6 +274,25 @@ pub enum ServerMessage {
     PartyStoryUpdated(PartyStoryState),
     /// Vom Gruppenleiter gemeldetes Story-Delta zum sofortigen Nachziehen auf Mitspielern.
     ApplyStoryDelta(StoryDelta),
+    // --- v11: Vanilla-Story-Koop Stufe 2 (Story-Gegner-Kämpfe & Hermes-Rätsel-Sync) ---
+    /// Weist den Gruppenleiter/Host an, den Zauberschaden eines Mitspielers auf dem echten UE4-Gegner anzuwenden.
+    ApplyHostNpcDamage {
+        entity: EntityId,
+        amount: f32,
+        spell_effect: String,
+        attacker: PlayerId,
+    },
+    /// Verteilt ein ausgelöstes `Hermes`-Rätsel-/Skript-Event an die übrigen Gruppenmitglieder.
+    TriggerHermesEvent(HermesEvent),
+    /// Verteilt einen ausgelösten Welt-/Rätsel-`SceneRigActor` an die übrigen Gruppenmitglieder (Stufe 3).
+    TriggerSceneRig(SceneRigEvent),
+    /// Zieht Mitspieler bei einem Persistent-Level-/Dungeon-Wechsel des Gruppenleiters nach (Stufe 3).
+    ChangeLevel {
+        level_name: String,
+        position: Vec3,
+        yaw: f32,
+        reason: String,
+    },
 }
 
 /// Máximo de mensagens em [`ServerMessage::ChatHistory`] (cabe com folga num quadro de controle).
@@ -475,6 +507,8 @@ pub mod state_flags {
     pub const MOUNT_THESTRAL: u16 = 1 << 9;
     /// Aktives Reittier: Graphorn (`ON_MOUNT` gesetzt, kein Besen).
     pub const MOUNT_GRAPHORN: u16 = 1 << 10;
+    /// Spieler befindet sich in einer aktiven Story-Cutscene / `SceneRig`-Kamera (`ABiped_Player::InCinematic`).
+    pub const IN_CINEMATIC: u16 = 1 << 11;
 
     pub const MOUNT_CREATURE_MASK: u16 =
         MOUNT_HIPPOGRIFF | MOUNT_THESTRAL | MOUNT_GRAPHORN;

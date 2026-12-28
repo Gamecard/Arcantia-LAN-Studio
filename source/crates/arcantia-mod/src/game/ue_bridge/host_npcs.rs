@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use arcantia_protocol::{
     Disposition, EntityAction, EntityId, EntityInfo, EntityKind, EntityState, HOST_NPC_ID_BASE,
-    HOST_NPC_MAX, Vec3, Vitals,
+    HOST_NPC_MAX, HostNpcVitals, Vec3, Vitals,
 };
 use arcantia_sdk::types::{FRotator, FVector};
 use arcantia_sdk::ue::FName;
@@ -35,8 +35,19 @@ const MIRROR_KEEP_RADIUS_STORY: f32 = 9_500.0;
 const SCAN_INTERVAL: Duration = Duration::from_millis(2500);
 /// Intervall für Positions-/Bewegungs-Updates (~10 Hz).
 const STATE_INTERVAL: Duration = Duration::from_millis(100);
+/// Intervall für Lebenspunkte-Checks aktiver Story-Gegner (~6–7 Hz).
+const VITALS_INTERVAL: Duration = Duration::from_millis(150);
+/// Haltezeit nach dem Tod eines gespiegelten Story-Gegners, damit `UpdateHostNpcVitals(0)` und
+/// die Todesanimation beim Mitspieler sauber ankommen, bevor `EntitiesDespawned` folgt.
+const DEAD_LINGER: Duration = Duration::from_millis(2500);
 /// Maximal so viele neue NPCs pro Tick auf der Game-Thread nach ihrer CharacterID fragen.
 const RESOLVE_PER_TICK: usize = 2;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct ResolvedHostNpc {
+    pub character_id: Option<String>,
+    pub combat: Option<calls::HostCombatInfo>,
+}
 
 #[derive(Debug, Clone)]
 struct Candidate {
@@ -51,6 +62,9 @@ struct Candidate {
 struct TrackedNpc {
     id: EntityId,
     name: (u32, u32),
+    attackable: bool,
+    vitals: Vitals,
+    dead_since: Option<Instant>,
     last_pos: Vec3,
     last_yaw: f32,
     last_action: EntityAction,
@@ -66,12 +80,17 @@ pub(super) struct HostNpcMirror {
     next_seq: u32,
     last_scan: Option<Instant>,
     last_state: Option<Instant>,
+    last_vitals: Option<Instant>,
     /// Ein einziger persistenter Worker-Thread (vermeidet wiederholte OS-Thread-Spawns).
     worker_tx: Option<mpsc::SyncSender<(Vec3, f32)>>,
     worker_rx: Option<mpsc::Receiver<Vec<Candidate>>>,
     scan_in_flight: bool,
     /// Bekannte, bereits an den Server gemeldete Host-NPCs (Actor-Pointer → TrackedNpc).
     tracked: HashMap<ObjectPtr, TrackedNpc>,
+    /// O(1)-Rückwärts-Lookup für `ApplyHostNpcDamage` (`EntityId` → `(Actor-Pointer, FName)`).
+    by_id: HashMap<EntityId, (ObjectPtr, (u32, u32))>,
+    /// Sofort zu sendende Vital-Updates (z. B. direkt nach angewendetem Mitspieler-Schaden).
+    immediate_vitals: Vec<HostNpcVitals>,
     /// Warteschlange für neu entdeckte NPCs, deren CharacterID noch auf der Game-Thread gelesen wird.
     pending: Vec<Candidate>,
 }
@@ -86,10 +105,13 @@ impl HostNpcMirror {
             next_seq: 1,
             last_scan: None,
             last_state: None,
+            last_vitals: None,
             worker_tx: None,
             worker_rx: None,
             scan_in_flight: false,
             tracked: HashMap::new(),
+            by_id: HashMap::new(),
+            immediate_vitals: Vec::new(),
             pending: Vec::new(),
         }
     }
@@ -115,7 +137,28 @@ impl HostNpcMirror {
     pub fn reset(&mut self) -> Vec<EntityId> {
         self.pending.clear();
         self.last_scan = None;
+        self.last_vitals = None;
+        self.by_id.clear();
+        self.immediate_vitals.clear();
         self.tracked.drain().map(|(_, t)| t.id).collect()
+    }
+
+    /// Liefert den echten UE4-Actor und seine erwartete `FName`-Identität für `ApplyHostNpcDamage`.
+    pub fn actor_for_id(&self, entity: EntityId) -> Option<(ObjectPtr, (u32, u32))> {
+        self.by_id.get(&entity).copied()
+    }
+
+    /// Merkt ein unmittelbar nach `apply_host_npc_damage_now` gemessenes Vital-Update vor.
+    pub fn push_immediate_vitals(&mut self, entity: EntityId, vitals: Vitals) {
+        if let Some(&(actor, _)) = self.by_id.get(&entity)
+            && let Some(t) = self.tracked.get_mut(&actor)
+        {
+            t.vitals = vitals;
+            if vitals.is_dead() && t.dead_since.is_none() {
+                t.dead_since = Some(Instant::now());
+            }
+        }
+        self.immediate_vitals.push(HostNpcVitals { entity, vitals });
     }
 
     fn ensure_worker(&mut self) {
@@ -143,17 +186,23 @@ impl HostNpcMirror {
     }
 
     /// Ein Tick der Host-NPC-Spiegelung.
-    /// `resolve_fn` führt eine kleine Batch-Aufgabe auf der Game-Thread aus, um CharacterIDs zu lesen.
-    pub fn poll<F>(
+    /// `resolve_fn` liest CharacterID + Gegnerstatus auf der Game-Thread; `vitals_fn` pollt die
+    /// Lebenspunkte aktiver Story-Gegner.
+    pub fn poll<F, V>(
         &mut self,
         origin: Vec3,
         protect: impl Fn(ObjectPtr) -> bool,
         resolve_fn: F,
+        vitals_fn: V,
     ) -> HostNpcDelta
     where
-        F: FnOnce(Vec<ObjectPtr>) -> Vec<(ObjectPtr, Option<String>)>,
+        F: FnOnce(Vec<(ObjectPtr, String)>) -> Vec<(ObjectPtr, ResolvedHostNpc)>,
+        V: FnOnce(Vec<(EntityId, ObjectPtr, (u32, u32))>) -> Vec<HostNpcVitals>,
     {
         let mut delta = HostNpcDelta::default();
+        if !self.immediate_vitals.is_empty() {
+            delta.vitals.extend(self.immediate_vitals.drain(..));
+        }
         if !self.is_enabled() {
             return delta;
         }
@@ -161,6 +210,11 @@ impl HostNpcMirror {
             MIRROR_RADIUS_STORY
         } else {
             MIRROR_RADIUS
+        };
+        let keep_radius = if self.story_wide_radius {
+            MIRROR_KEEP_RADIUS_STORY
+        } else {
+            MIRROR_KEEP_RADIUS
         };
         let now = Instant::now();
 
@@ -197,41 +251,75 @@ impl HostNpcMirror {
             }
         }
 
-        // 3. Bis zu RESOLVE_PER_TICK neu entdeckte NPCs auflösen (CharacterID auf Game-Thread)
+        // 3. Bis zu RESOLVE_PER_TICK neu entdeckte NPCs/Story-Gegner auflösen
         if !self.pending.is_empty() && self.tracked.len() < HOST_NPC_MAX {
             let room = HOST_NPC_MAX.saturating_sub(self.tracked.len());
             let batch_len = self.pending.len().min(RESOLVE_PER_TICK).min(room);
             let batch: Vec<Candidate> = self.pending.drain(..batch_len).collect();
-            let actors: Vec<ObjectPtr> = batch.iter().map(|c| c.actor).collect();
-            let resolved: HashMap<ObjectPtr, Option<String>> =
-                resolve_fn(actors).into_iter().collect();
+            let req: Vec<(ObjectPtr, String)> = batch
+                .iter()
+                .map(|c| (c.actor, c.class_short.clone()))
+                .collect();
+            let resolved: HashMap<ObjectPtr, ResolvedHostNpc> =
+                resolve_fn(req).into_iter().collect();
 
             for c in batch {
                 if self.tracked.contains_key(&c.actor) || !self.engine.is_live(c.actor) {
                     continue;
                 }
+                let meta = resolved.get(&c.actor);
+                // Bereits besiegte Gegner-Leichen nicht neu als lebende Puppets spawnen.
+                if meta
+                    .and_then(|m| m.combat.as_ref())
+                    .is_some_and(|combat| combat.dead)
+                {
+                    continue;
+                }
                 let id = self.alloc_id();
-                let char_id = resolved.get(&c.actor).and_then(|o| o.as_deref());
+                let char_id = meta.and_then(|m| m.character_id.as_deref());
                 let archetype = build_archetype(&c.class_short, char_id);
+                let (kind, name, disposition, vitals, attackable) =
+                    if let Some(combat) = meta.and_then(|m| m.combat.as_ref()).filter(|x| x.hostile)
+                    {
+                        (
+                            EntityKind::Creature,
+                            combat.display_name.clone(),
+                            Disposition::Hostile,
+                            combat.vitals,
+                            true,
+                        )
+                    } else {
+                        (
+                            EntityKind::Npc,
+                            String::new(),
+                            Disposition::Friendly,
+                            Vitals::full(100.0),
+                            false,
+                        )
+                    };
                 let info = EntityInfo {
                     entity: id,
-                    kind: EntityKind::Npc,
-                    name: String::new(),
+                    kind,
+                    name,
                     archetype,
                     level: 1,
                     scale: 1.0,
-                    disposition: Disposition::Friendly,
-                    vitals: Vitals::full(100.0),
+                    disposition,
+                    vitals,
                     position: c.position,
                     yaw: c.yaw,
                     interactive: false,
-                    attackable: false,
+                    attackable,
                 };
+                self.by_id.insert(id, (c.actor, c.name));
                 self.tracked.insert(
                     c.actor,
                     TrackedNpc {
                         id,
                         name: c.name,
+                        attackable,
+                        vitals,
+                        dead_since: None,
                         last_pos: c.position,
                         last_yaw: c.yaw,
                         last_action: EntityAction::Idle,
@@ -242,7 +330,39 @@ impl HostNpcMirror {
             }
         }
 
-        // 4. Alle ~100 ms Positionen & Bewegung rein lesend (ohne Game-Thread!) aktualisieren
+        // 4. Alle ~150 ms Lebenspunkte aktiver Story-Gegner pollen
+        if self
+            .last_vitals
+            .is_none_or(|t| now.saturating_duration_since(t) >= VITALS_INTERVAL)
+        {
+            self.last_vitals = Some(now);
+            let query: Vec<(EntityId, ObjectPtr, (u32, u32))> = self
+                .tracked
+                .iter()
+                .filter(|(_, t)| t.attackable && t.dead_since.is_none())
+                .map(|(&actor, t)| (t.id, actor, t.name))
+                .collect();
+            if !query.is_empty() {
+                for upd in vitals_fn(query) {
+                    if let Some(&(actor, _)) = self.by_id.get(&upd.entity)
+                        && let Some(t) = self.tracked.get_mut(&actor)
+                    {
+                        let changed = (t.vitals.health - upd.vitals.health).abs() > 0.5
+                            || (t.vitals.max_health - upd.vitals.max_health).abs() > 0.5
+                            || (!t.vitals.is_dead() && upd.vitals.is_dead());
+                        if changed {
+                            t.vitals = upd.vitals;
+                            if upd.vitals.is_dead() && t.dead_since.is_none() {
+                                t.dead_since = Some(now);
+                            }
+                            delta.vitals.push(upd);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Alle ~100 ms Positionen & Bewegung rein lesend (ohne Game-Thread!) aktualisieren
         if self
             .last_state
             .is_none_or(|t| now.saturating_duration_since(t) >= STATE_INTERVAL)
@@ -250,7 +370,22 @@ impl HostNpcMirror {
             self.last_state = Some(now);
             let mut dead_actors = Vec::new();
             for (&actor, t) in &mut self.tracked {
+                if let Some(died_at) = t.dead_since {
+                    if now.saturating_duration_since(died_at) >= DEAD_LINGER {
+                        dead_actors.push(actor);
+                    }
+                    continue;
+                }
                 if !self.engine.is_live(actor) || calls::object_name(actor) != Some(t.name) {
+                    if t.attackable && !t.vitals.is_dead() {
+                        t.vitals.health = 0.0;
+                        t.dead_since = Some(now);
+                        delta.vitals.push(HostNpcVitals {
+                            entity: t.id,
+                            vitals: t.vitals,
+                        });
+                        continue;
+                    }
                     dead_actors.push(actor);
                     continue;
                 }
@@ -258,7 +393,7 @@ impl HostNpcMirror {
                     dead_actors.push(actor);
                     continue;
                 };
-                if pos.distance(origin) > MIRROR_RADIUS * 1.2 {
+                if pos.distance(origin) > keep_radius * 1.1 {
                     dead_actors.push(actor);
                     continue;
                 }
@@ -282,6 +417,7 @@ impl HostNpcMirror {
             }
             for actor in dead_actors {
                 if let Some(t) = self.tracked.remove(&actor) {
+                    self.by_id.remove(&t.id);
                     delta.despawned.push(t.id);
                 }
             }
@@ -329,7 +465,7 @@ impl HostNpcMirror {
         };
         let mut remove = Vec::new();
         for (&actor, t) in &self.tracked {
-            if wanted.contains(&actor) {
+            if t.dead_since.is_some() || wanted.contains(&actor) {
                 continue;
             }
             let still_near = self.engine.is_live(actor)
@@ -341,6 +477,16 @@ impl HostNpcMirror {
         }
         for actor in remove {
             if let Some(t) = self.tracked.remove(&actor) {
+                self.by_id.remove(&t.id);
+                if t.attackable && !t.vitals.is_dead() && !self.engine.is_live(actor) {
+                    delta.vitals.push(HostNpcVitals {
+                        entity: t.id,
+                        vitals: Vitals {
+                            health: 0.0,
+                            max_health: t.vitals.max_health,
+                        },
+                    });
+                }
                 delta.despawned.push(t.id);
             }
         }
@@ -355,49 +501,55 @@ impl HostNpcMirror {
     }
 }
 
-/// Liest auf der Game-Thread für einen kleinen Batch von Actors deren `CharacterID` aus.
-pub(super) fn resolve_character_ids_now(
+/// Liest auf der Game-Thread für einen kleinen Batch von Actors deren `CharacterID` sowie
+/// ihren `Enemy_Character`-Kampfstatus und echte `ObjectStateInfo`-Vitals aus.
+pub(super) fn resolve_host_npcs_now(
     engine: &Engine,
-    actors: &[ObjectPtr],
-) -> Vec<(ObjectPtr, Option<String>)> {
+    actors: &[(ObjectPtr, String)],
+) -> Vec<(ObjectPtr, ResolvedHostNpc)> {
     use customizablecharacter::customizable_character_component as ccc;
 
-    let Some(ccc_class) = engine.find_class(ccc::FULL_NAME) else {
-        return actors.iter().map(|&a| (a, None)).collect();
-    };
-    let (Ok(mut get_comp), Ok(mut get_id)) = (
-        engine.frame(&engine::actor::functions::GET_COMPONENT_BY_CLASS),
-        engine.frame(&ccc::functions::GET_CHARACTER_ID),
-    ) else {
-        return actors.iter().map(|&a| (a, None)).collect();
-    };
+    let ccc_class = engine.find_class(ccc::FULL_NAME);
+    let mut get_comp = engine
+        .frame(&engine::actor::functions::GET_COMPONENT_BY_CLASS)
+        .ok();
+    let mut get_id = engine.frame(&ccc::functions::GET_CHARACTER_ID).ok();
+
     let mut out = Vec::with_capacity(actors.len());
-    for &actor in actors {
+    for (actor, class_short) in actors {
+        let actor = *actor;
         if !engine.is_live(actor) {
-            out.push((actor, None));
+            out.push((actor, ResolvedHostNpc::default()));
             continue;
         }
-        get_comp.reset();
-        if get_comp.set("ComponentClass", ccc_class).is_err() {
-            out.push((actor, None));
-            continue;
+        let combat = calls::inspect_host_npc_combat_now(engine, actor, class_short);
+        let mut character_id = None;
+        if let (Some(cls), Some(f_comp), Some(f_id)) = (ccc_class, get_comp.as_mut(), get_id.as_mut())
+        {
+            f_comp.reset();
+            if f_comp.set("ComponentClass", cls).is_ok() {
+                // SAFETY: Game-Thread, actor geprüft live.
+                unsafe { engine.invoke(actor, f_comp) };
+                let comp: ObjectPtr = f_comp.get("ReturnValue").unwrap_or(0);
+                if comp != 0 && engine.is_live(comp) {
+                    f_id.reset();
+                    // SAFETY: Game-Thread, CustomizableCharacterComponent geprüft live.
+                    unsafe { engine.invoke(comp, f_id) };
+                    character_id = f_id
+                        .get::<FName>("OutCharacterID")
+                        .ok()
+                        .and_then(|fname| engine.names.resolve_checked(fname))
+                        .filter(|s| !s.is_empty() && s != "None");
+                }
+            }
         }
-        // SAFETY: Game-Thread, actor geprüft live.
-        unsafe { engine.invoke(actor, &mut get_comp) };
-        let comp: ObjectPtr = get_comp.get("ReturnValue").unwrap_or(0);
-        if comp == 0 || !engine.is_live(comp) {
-            out.push((actor, None));
-            continue;
-        }
-        get_id.reset();
-        // SAFETY: Game-Thread, CustomizableCharacterComponent geprüft live.
-        unsafe { engine.invoke(comp, &mut get_id) };
-        let resolved = get_id
-            .get::<FName>("OutCharacterID")
-            .ok()
-            .and_then(|fname| engine.names.resolve_checked(fname))
-            .filter(|s| !s.is_empty() && s != "None");
-        out.push((actor, resolved));
+        out.push((
+            actor,
+            ResolvedHostNpc {
+                character_id,
+                combat,
+            },
+        ));
     }
     out
 }

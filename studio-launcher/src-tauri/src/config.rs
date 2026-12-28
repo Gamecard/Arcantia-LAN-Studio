@@ -77,9 +77,15 @@ impl LauncherConfig {
     pub fn config_path() -> PathBuf {
         #[cfg(not(windows))]
         {
-            let arc = PathBuf::from(".");
-            if arc.is_dir() {
-                return arc.join("launcher-config.toml");
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(exe_dir) = exe.parent()
+            {
+                for root in [Some(exe_dir), exe_dir.parent()].into_iter().flatten() {
+                    let portable = root.join("launcher-config.toml");
+                    if portable.is_file() || root.join("server").is_dir() {
+                        return portable;
+                    }
+                }
             }
         }
         if let Some(dirs) = directories::ProjectDirs::from("", "", "arcantia") {
@@ -186,12 +192,14 @@ pub fn detect_server_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("server"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("server"));
+            }
             candidates.push(dir.to_path_buf());
         }
     }
     #[cfg(not(windows))]
     {
-        candidates.push(PathBuf::from("./server"));
         if let Some(base) = directories::BaseDirs::new() {
             candidates.push(base.home_dir().join("Arcantia/server"));
         }

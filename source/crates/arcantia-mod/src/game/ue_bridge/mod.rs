@@ -16,12 +16,14 @@
 
 mod calls;
 mod entry;
+pub(crate) mod hermes;
 mod host_npcs;
 mod locks;
 pub(crate) mod map;
 mod missions;
 mod population;
 mod puppets;
+mod scenerig;
 mod spells;
 mod world_doors;
 
@@ -223,6 +225,8 @@ struct Installs {
     overlay: bool,
     input: bool,
     casts: bool,
+    hermes: bool,
+    scenerig: bool,
     last_try: Option<Instant>,
     warned: bool,
 }
@@ -284,6 +288,20 @@ pub struct UeBridge {
     world_doors: WorldDoorSync,
     /// v10: Vanilla-Story-Koop (`MissionManager` / `MissionBPLibrary` Gruppenleiter-Sync).
     missions: Arc< std::sync::Mutex<MissionSync> >,
+    /// v11: Eingehender Mitspieler-Schaden auf gespiegelte Story-Gegner (`(entity, amount)`).
+    pending_host_damage: Vec<(EntityId, f32)>,
+    /// v11: Vom Server empfangene `Hermes`-Rätsel-Events zur Ausführung auf der Game-Thread.
+    pending_hermes: Vec<arcantia_protocol::HermesEvent>,
+    /// v11 Stufe 3: Vom Server empfangene Welt-`SceneRigEvent`s zur Ausführung auf der Game-Thread.
+    pending_scenerigs: Vec<arcantia_protocol::SceneRigEvent>,
+    /// v11 Stufe 3: War der lokale Spieler im letzten Tick in einer Cutscene (`IN_CINEMATIC`)?
+    was_in_cinematic: bool,
+    /// v11 Stufe 3: Letzte Prüfung des Persistent-Level-Namens auf dem Gruppenleiter.
+    last_level_poll: Option<Instant>,
+    /// v11 Stufe 3: Zuletzt gemeldeter Persistent-Level-Name des Gruppenleiters.
+    last_reported_level: Option<String>,
+    /// v11 Stufe 3: Zielposition nach einem `PhoenixOpenLevel`-Dungeonwechsel auf Mitspielern.
+    pending_level_arrival: Option<(String, Vec3, f32)>,
 }
 
 impl std::fmt::Debug for UeBridge {
@@ -348,6 +366,13 @@ impl UeBridge {
             synthetic_casts: Vec::new(),
             world_doors,
             missions: Arc::new(std::sync::Mutex::new(MissionSync::default())),
+            pending_host_damage: Vec::new(),
+            pending_hermes: Vec::new(),
+            pending_scenerigs: Vec::new(),
+            was_in_cinematic: false,
+            last_level_poll: None,
+            last_reported_level: None,
+            pending_level_arrival: None,
         }
     }
 
@@ -440,7 +465,9 @@ impl UeBridge {
         let want_casts = self.config.report_spells;
         let done = self.caches_ready
             && (!want_hud || (self.installs.overlay && self.installs.input))
-            && (!want_casts || self.installs.casts);
+            && (!want_casts || self.installs.casts)
+            && self.installs.hermes
+            && self.installs.scenerig;
         if done
             || self
                 .installs
@@ -482,6 +509,24 @@ impl UeBridge {
                     info!("detecção de feitiços ativa (WandTool.OnActiveSpellToolChanged)");
                 }
                 Err(e) => errors.push(format!("feitiços: {e:#}")),
+            }
+        }
+        if !self.installs.hermes {
+            match hermes::install(&self.engine) {
+                Ok(()) => {
+                    self.installs.hermes = true;
+                    info!("Hermes-Rätsel-Observer aktiv (HermesBPLibrary.HermesExecute*)");
+                }
+                Err(e) => errors.push(format!("hermes: {e:#}")),
+            }
+        }
+        if !self.installs.scenerig {
+            match scenerig::install(&self.engine) {
+                Ok(()) => {
+                    self.installs.scenerig = true;
+                    info!("SceneRig-Welt-Observer aktiv (SceneRigActor.Play*)");
+                }
+                Err(e) => errors.push(format!("scenerig: {e:#}")),
             }
         }
         if !errors.is_empty() {
@@ -969,6 +1014,15 @@ impl GameBridge for UeBridge {
         let actor = self.find_local_player()?;
         let pawn = self.controlled_pawn().filter(|p| self.engine.is_live(*p));
 
+        let in_cinematic = read_checked::<u8>(actor + phoenix::biped_player::offsets::IN_CINEMATIC)
+            .is_some_and(|b| b != 0);
+        self.puppets.set_cinematic_hidden(in_cinematic);
+        if self.was_in_cinematic && !in_cinematic {
+            // Cutscene gerade beendet: Bewegungssperre beim nächsten Tick sofort prüfen & freigeben!
+            self.last_move_unlock_check = None;
+        }
+        self.was_in_cinematic = in_cinematic;
+
         // Wenn der Spieler auf einem Besen (`AFlyingBroom`) oder Reittier sitzt, steuert der
         // PlayerController das Reittier/den Besen, während `ABiped_Player` nur angehängt ist
         // (dessen `RelativeLocation` wäre sonst nur das lokale Offset zum Besen!).
@@ -980,7 +1034,7 @@ impl GameBridge for UeBridge {
                 read_checked(root + engine::scene_component::offsets::RELATIVE_ROTATION)?;
             let velocity = self.mount_velocity.update(now, position);
             let is_broom = calls::is_flying_broom(&self.engine, mount);
-            let (movement, flags) = if is_broom {
+            let (movement, mut flags) = if is_broom {
                 (
                     arcantia_protocol::MovementMode::Fly,
                     state_flags::FLYING | state_flags::ON_MOUNT,
@@ -999,6 +1053,9 @@ impl GameBridge for UeBridge {
                 };
                 (mv, f)
             };
+            if in_cinematic {
+                flags |= state_flags::IN_CINEMATIC;
+            }
             return Some(PlayerState {
                 seq: 0,
                 position,
@@ -1096,6 +1153,9 @@ impl GameBridge for UeBridge {
         } else {
             self.local_dodge_until = None;
         }
+        if in_cinematic {
+            flags |= state_flags::IN_CINEMATIC;
+        }
         Some(PlayerState {
             seq: 0,
             position,
@@ -1180,6 +1240,17 @@ impl GameBridge for UeBridge {
         if let Ok(mut m) = self.missions.lock() {
             m.set_mode(mode, is_leader);
         }
+        hermes::set_enabled(vanilla);
+        scenerig::set_enabled(vanilla);
+        if !vanilla {
+            self.pending_hermes.clear();
+            self.pending_scenerigs.clear();
+            self.pending_level_arrival = None;
+        }
+        if !is_leader {
+            self.pending_host_damage.clear();
+            self.last_reported_level = None;
+        }
         info!(
             ?mode,
             is_leader,
@@ -1221,6 +1292,114 @@ impl GameBridge for UeBridge {
     fn apply_story_delta(&mut self, delta: arcantia_protocol::StoryDelta) {
         if let Ok(mut m) = self.missions.lock() {
             m.enqueue_delta(delta);
+        }
+    }
+
+    fn apply_host_npc_damage(&mut self, entity: EntityId, amount: f32, _spell_effect: &str) {
+        if amount.is_finite() && amount > 0.0 && self.pending_host_damage.len() < 64 {
+            self.pending_host_damage.push((entity, amount));
+        }
+    }
+
+    fn poll_hermes_events(&mut self) -> Vec<arcantia_protocol::HermesEvent> {
+        if self.phase != WorldPhase::InWorld || calls::in_fast_travel_window() {
+            return Vec::new();
+        }
+        hermes::drain_events(&self.engine)
+    }
+
+    fn trigger_hermes_event(&mut self, event: arcantia_protocol::HermesEvent) {
+        if self.pending_hermes.len() < 64 {
+            self.pending_hermes.push(event);
+        }
+    }
+
+    fn poll_scenerig_events(&mut self) -> Vec<arcantia_protocol::SceneRigEvent> {
+        if self.phase != WorldPhase::InWorld || calls::in_fast_travel_window() {
+            return Vec::new();
+        }
+        scenerig::drain_events(&self.engine, self.local_player)
+    }
+
+    fn trigger_scenerig_event(&mut self, event: arcantia_protocol::SceneRigEvent) {
+        if self.pending_scenerigs.len() < 32 {
+            self.pending_scenerigs.push(event);
+        }
+    }
+
+    fn poll_level_change(&mut self) -> Option<(String, Vec3, f32)> {
+        if self.phase != WorldPhase::InWorld || calls::in_fast_travel_window() {
+            return None;
+        }
+        let now = Instant::now();
+        if self
+            .last_level_poll
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
+        {
+            return None;
+        }
+        self.last_level_poll = Some(now);
+        let actor = self.find_local_player()?;
+        let pos = actor_position(actor)?;
+        let root: usize = read_checked(actor + engine::actor::offsets::ROOT_COMPONENT)?;
+        let rot: FRotator =
+            read_checked(root + engine::scene_component::offsets::RELATIVE_ROTATION)?;
+        let level_name = self
+            .on_game_thread("poll_level_name", move |engine| {
+                Ok(calls::current_level_name_now(engine, actor))
+            })
+            .ok()
+            .flatten()?;
+        if self
+            .last_reported_level
+            .as_deref()
+            .is_some_and(|prev| prev.eq_ignore_ascii_case(&level_name))
+        {
+            return None;
+        }
+        let first_report = self.last_reported_level.is_none();
+        self.last_reported_level = Some(level_name.clone());
+        // Beim allerersten Auslesen auf `"Overland"` keinen unnötigen Wechsel melden.
+        if first_report && level_name.eq_ignore_ascii_case("Overland") {
+            return None;
+        }
+        Some((level_name, pos, rot.yaw))
+    }
+
+    fn change_story_level(&mut self, level_name: &str, position: Vec3, yaw: f32) {
+        let Some(actor) = self.find_local_player() else {
+            self.pending_level_arrival = Some((level_name.to_owned(), position, yaw));
+            return;
+        };
+        let cur = self
+            .on_game_thread("check_current_level", move |engine| {
+                Ok(calls::current_level_name_now(engine, actor))
+            })
+            .ok()
+            .flatten();
+        if cur
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(level_name))
+        {
+            let _ = self.teleport_local(position, yaw);
+            return;
+        }
+        let instance = self
+            .game_instance
+            .filter(|i| self.engine.is_live(*i))
+            .or_else(|| {
+                self.engine
+                    .first_instance(phoenix::phoenix_game_instance::FULL_NAME)
+            });
+        if let Some(gi) = instance {
+            self.game_instance = Some(gi);
+            let target_lvl = level_name.to_owned();
+            self.pending_level_arrival = Some((target_lvl.clone(), position, yaw));
+            let _ = self.on_game_thread("open_story_level", move |engine| {
+                calls::open_story_level_now(engine, gi, actor, &target_lvl)
+            });
+        } else {
+            let _ = self.teleport_local(position, yaw);
         }
     }
 
@@ -1310,6 +1489,70 @@ impl GameBridge for UeBridge {
                     }
                 }
             }
+
+            if !self.pending_host_damage.is_empty() {
+                let dmg_ops: Vec<(EntityId, ObjectPtr, (u32, u32), f32)> = self
+                    .pending_host_damage
+                    .drain(..)
+                    .filter_map(|(ent, amt)| {
+                        let (ptr, fname) = self.host_npcs.actor_for_id(ent)?;
+                        Some((ent, ptr, fname, amt))
+                    })
+                    .collect();
+                if !dmg_ops.is_empty()
+                    && let Ok(updated) = self.on_game_thread("apply_host_npc_damage", move |engine| {
+                        let mut out = Vec::with_capacity(dmg_ops.len());
+                        for (ent, ptr, fname, amt) in dmg_ops {
+                            if let Ok(Some(vitals)) =
+                                calls::apply_host_npc_damage_now(engine, ptr, fname, amt)
+                            {
+                                out.push((ent, vitals));
+                            }
+                        }
+                        Ok(out)
+                    })
+                {
+                    for (ent, vitals) in updated {
+                        self.host_npcs.push_immediate_vitals(ent, vitals);
+                    }
+                }
+            }
+
+            if !self.pending_hermes.is_empty() {
+                let hermes_batch: Vec<_> = self.pending_hermes.drain(..).collect();
+                let _ = self.on_game_thread("trigger_hermes_events", move |engine| {
+                    hermes::trigger_events_now(engine, actor, &hermes_batch);
+                    Ok(())
+                });
+            }
+
+            if !self.pending_scenerigs.is_empty() {
+                let sr_batch: Vec<_> = self.pending_scenerigs.drain(..).collect();
+                let _ = self.on_game_thread("trigger_scenerig_events", move |engine| {
+                    scenerig::trigger_events_now(engine, actor, &sr_batch);
+                    Ok(())
+                });
+            }
+
+            if self
+                .entered_world
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+                && let Some((wanted_lvl, dest_pos, dest_yaw)) = self.pending_level_arrival.clone()
+            {
+                let cur = self
+                    .on_game_thread("verify_arrival_level", move |engine| {
+                        Ok(calls::current_level_name_now(engine, actor))
+                    })
+                    .ok()
+                    .flatten();
+                if cur
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&wanted_lvl))
+                {
+                    self.pending_level_arrival = None;
+                    let _ = self.teleport_local(dest_pos, dest_yaw);
+                }
+            }
         }
     }
 
@@ -1323,6 +1566,12 @@ impl GameBridge for UeBridge {
         if let Ok(mut m) = self.missions.lock() {
             m.on_world_unloaded();
         }
+        hermes::clear();
+        scenerig::clear();
+        self.pending_hermes.clear();
+        self.pending_scenerigs.clear();
+        self.pending_host_damage.clear();
+        self.was_in_cinematic = false;
         self.synthetic_casts.clear();
         self.local_dodge_until = None;
         self.weather_presets = None;
@@ -1928,16 +2177,30 @@ impl GameBridge for UeBridge {
                 let (tx, rx) = mpsc::sync_channel(1);
                 let eng = Arc::clone(&engine);
                 hooks::run_on_game_thread(move || {
-                    let res = host_npcs::resolve_character_ids_now(&eng, &actors);
+                    let res = host_npcs::resolve_host_npcs_now(&eng, &actors);
                     let _ = tx.send(res);
                 });
                 rx.recv_timeout(Duration::from_millis(250))
+                    .unwrap_or_default()
+            },
+            |query| {
+                if !hooks::is_installed() || query.is_empty() {
+                    return Vec::new();
+                }
+                let (tx, rx) = mpsc::sync_channel(1);
+                let eng = Arc::clone(&engine);
+                hooks::run_on_game_thread(move || {
+                    let res = calls::read_host_npc_vitals_batch_now(&eng, &query);
+                    let _ = tx.send(res);
+                });
+                rx.recv_timeout(Duration::from_millis(200))
                     .unwrap_or_default()
             },
         );
         delta.spawned.extend(next.spawned);
         delta.despawned.extend(next.despawned);
         delta.states.extend(next.states);
+        delta.vitals.extend(next.vitals);
         delta
     }
 

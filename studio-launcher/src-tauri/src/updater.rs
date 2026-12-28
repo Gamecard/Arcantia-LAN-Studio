@@ -362,12 +362,23 @@ fn find_linux_mod_dll_target(exe_path: &Path) -> PathBuf {
         {
             return p;
         }
+        let sub_client = bin_dir.join("client").join("arcantia_mod.dll");
+        if sub_client.is_file() || sub_client.parent().is_some_and(Path::is_dir) {
+            return sub_client;
+        }
         let sibling = bin_dir.join("arcantia_mod.dll");
         if sibling.is_file() {
             return sibling;
         }
+        if let Some(base) = directories::BaseDirs::new() {
+            let home_arc = base.home_dir().join("Arcantia/client/arcantia_mod.dll");
+            if home_arc.is_file() || home_arc.parent().is_some_and(Path::is_dir) {
+                return home_arc;
+            }
+        }
+        return bin_dir.join("arcantia_mod.dll");
     }
-    PathBuf::from("./client/arcantia_mod.dll")
+    PathBuf::from("arcantia_mod.dll")
 }
 
 #[cfg(not(windows))]

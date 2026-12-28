@@ -1562,3 +1562,504 @@ async fn vanilla_story_leader_syncs_missions_locks_and_stats_end_to_end() {
         g.deltas
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vanilla_story_partner_damages_leader_enemy_and_syncs_hermes_end_to_end() {
+    use arcantia_mod::game::HostNpcDelta;
+    use arcantia_mod::sync::spells::{CastTarget, LocalCast};
+    use arcantia_protocol::{
+        Disposition, EntityKind, HOST_NPC_ID_BASE, HermesEvent, HostNpcVitals, StoryMode,
+    };
+
+    let mut cfg = ServerConfig::default();
+    cfg.gameplay.story_mode = StoryMode::VanillaStory;
+    let content = ContentPack::from_sources([(PathBuf::from("c.toml"), CONTENT)]).unwrap();
+    let server = TestServer::start_with_content(cfg, content).await.unwrap();
+    let token_leader = player_with_look(&server, "BattleLeader").await;
+    let token_member = player_with_look(&server, "BattlePartner").await;
+
+    const ENEMY_ID: EntityId = HOST_NPC_ID_BASE + 7;
+
+    #[derive(Default)]
+    struct LeaderState {
+        is_leader: bool,
+        saw_partner: bool,
+        spawned_enemy: bool,
+        enemy_hp: f32,
+        damage_applied: Vec<(EntityId, f32)>,
+        pending_vitals: Vec<HostNpcVitals>,
+        received_hermes: Vec<HermesEvent>,
+    }
+
+    #[derive(Default)]
+    struct PartnerState {
+        saw_enemy: bool,
+        cast_ticks: u32,
+        fired_hermes: bool,
+        enemy_died: bool,
+        messages: Vec<String>,
+    }
+
+    struct LeaderCombatBridge {
+        st: Arc<Mutex<LeaderState>>,
+    }
+
+    impl GameBridge for LeaderCombatBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            Some(PlayerState {
+                position: Vec3::new(100.0, 200.0, 50.0),
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {
+            self.st.lock().unwrap().saw_partner = true;
+        }
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, _state: &PlayerState) {}
+        fn show_message(&mut self, _text: &str) {}
+        fn set_story_mode(&mut self, mode: StoryMode, is_leader: bool) {
+            if mode == StoryMode::VanillaStory {
+                self.st.lock().unwrap().is_leader = is_leader;
+            }
+        }
+        fn poll_host_npcs(&mut self) -> HostNpcDelta {
+            let mut st = self.st.lock().unwrap();
+            let mut delta = HostNpcDelta::default();
+            if st.is_leader && st.saw_partner && !st.spawned_enemy {
+                st.spawned_enemy = true;
+                st.enemy_hp = 25.0;
+                delta.spawned.push(EntityInfo {
+                    entity: ENEMY_ID,
+                    kind: EntityKind::Creature,
+                    name: "Kobold :: en: Goblin".into(),
+                    archetype: "BP_Enemy_Goblin_C".into(),
+                    level: 1,
+                    scale: 1.0,
+                    disposition: Disposition::Hostile,
+                    vitals: Vitals {
+                        health: 25.0,
+                        max_health: 25.0,
+                    },
+                    position: Vec3::new(250.0, 200.0, 50.0),
+                    yaw: 0.0,
+                    interactive: false,
+                    attackable: true,
+                });
+            }
+            if !st.pending_vitals.is_empty() {
+                delta.vitals.extend(st.pending_vitals.drain(..));
+            }
+            delta
+        }
+        fn apply_host_npc_damage(&mut self, entity: EntityId, amount: f32, _spell_effect: &str) {
+            let mut st = self.st.lock().unwrap();
+            st.damage_applied.push((entity, amount));
+            st.enemy_hp = (st.enemy_hp - amount).max(0.0);
+            let hp = st.enemy_hp;
+            st.pending_vitals.push(HostNpcVitals {
+                entity,
+                vitals: Vitals {
+                    health: hp,
+                    max_health: 25.0,
+                },
+            });
+        }
+        fn trigger_hermes_event(&mut self, event: HermesEvent) {
+            self.st.lock().unwrap().received_hermes.push(event);
+        }
+    }
+
+    struct PartnerCombatBridge {
+        st: Arc<Mutex<PartnerState>>,
+    }
+
+    impl GameBridge for PartnerCombatBridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            Some(PlayerState {
+                position: Vec3::new(150.0, 200.0, 50.0),
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {}
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, _state: &PlayerState) {}
+        fn show_message(&mut self, text: &str) {
+            self.st.lock().unwrap().messages.push(text.to_owned());
+        }
+        fn on_entity_spawned(&mut self, info: &EntityInfo) {
+            if info.entity == ENEMY_ID && info.attackable {
+                self.st.lock().unwrap().saw_enemy = true;
+            }
+        }
+        fn set_vitals(&mut self, actor: arcantia_protocol::Actor, vitals: Vitals) {
+            if actor == arcantia_protocol::Actor::Entity(ENEMY_ID) && vitals.is_dead() {
+                self.st.lock().unwrap().enemy_died = true;
+            }
+        }
+        fn poll_local_casts(&mut self) -> Vec<LocalCast> {
+            let mut st = self.st.lock().unwrap();
+            if st.saw_enemy && !st.enemy_died {
+                st.cast_ticks += 1;
+                if st.cast_ticks % 10 == 3 {
+                    return vec![
+                        LocalCast {
+                            game_spell: "Confringo".into(),
+                            target: CastTarget::Entity(ENEMY_ID),
+                            aim: None,
+                        },
+                        LocalCast {
+                            game_spell: "StupefyHeavy".into(),
+                            target: CastTarget::Entity(ENEMY_ID),
+                            aim: None,
+                        },
+                    ];
+                }
+            }
+            Vec::new()
+        }
+        fn poll_hermes_events(&mut self) -> Vec<HermesEvent> {
+            let mut st = self.st.lock().unwrap();
+            if st.saw_enemy && !st.fired_hermes {
+                st.fired_hermes = true;
+                return vec![HermesEvent {
+                    name: "Puzzle_Depulso_Solved".into(),
+                    param: Some("DoorA".into()),
+                    owned_class: Some("BP_DepulsoButton_C".into()),
+                    position: Some(Vec3::new(300.0, 200.0, 50.0)),
+                }];
+            }
+            Vec::new()
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = ModConfig {
+        sync_rate: 30,
+        interpolation_delay_ms: 50,
+        ..Default::default()
+    };
+    let leader_st = Arc::new(Mutex::new(LeaderState {
+        enemy_hp: 25.0,
+        ..Default::default()
+    }));
+    let partner_st = Arc::new(Mutex::new(PartnerState::default()));
+
+    let t_leader = {
+        let (stop, config, tk, st) = (
+            stop.clone(),
+            config.clone(),
+            ticket(&server, "BattleLeader", &token_leader),
+            leader_st.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut bridge = LeaderCombatBridge { st };
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let t_partner = {
+        let (stop, config, tk, st) = (
+            stop.clone(),
+            config,
+            ticket(&server, "BattlePartner", &token_member),
+            partner_st.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut bridge = PartnerCombatBridge { st };
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    let ok = wait_for(|| {
+        let l = leader_st.lock().unwrap();
+        let p = partner_st.lock().unwrap();
+        let damaged = l.damage_applied.iter().any(|(id, amt)| *id == ENEMY_ID && *amt > 0.0);
+        let hermes_ok = l
+            .received_hermes
+            .iter()
+            .any(|ev| ev.name == "Puzzle_Depulso_Solved" && ev.param.as_deref() == Some("DoorA"));
+        let xp_ok = p.messages.iter().any(|m| m.contains("XP"));
+        damaged && l.enemy_hp <= 0.0 && p.enemy_died && hermes_ok && xp_ok
+    })
+    .await;
+
+    stop.store(true, Ordering::Relaxed);
+    t_leader.join().unwrap();
+    t_partner.join().unwrap();
+    server.shutdown().await;
+
+    let l = leader_st.lock().unwrap();
+    let p = partner_st.lock().unwrap();
+    assert!(
+        ok,
+        "Stufe-2-Kampf/Hermes-E2E fehlgeschlagen: damage_applied={:?}, leader_hp={}, enemy_died={}, hermes={:?}, partner_msgs={:?}",
+        l.damage_applied,
+        l.enemy_hp,
+        p.enemy_died,
+        l.received_hermes,
+        p.messages
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vanilla_story_cutscene_dungeon_tether_scenerig_and_level_sync_end_to_end() {
+    use arcantia_protocol::{SceneRigEvent, StoryMode, state_flags};
+
+    let mut cfg = ServerConfig::default();
+    cfg.gameplay.story_mode = StoryMode::VanillaStory;
+    let content = ContentPack::from_sources([(PathBuf::from("c.toml"), CONTENT)]).unwrap();
+    let server = TestServer::start_with_content(cfg, content).await.unwrap();
+    let token_leader = player_with_look(&server, "DungeonLeader").await;
+    let token_member = player_with_look(&server, "DungeonPartner").await;
+
+    #[derive(Default)]
+    struct LeaderStage3 {
+        pos: Vec3,
+        in_cutscene: bool,
+        saw_partner: bool,
+        report_level: Option<(String, Vec3, f32)>,
+        received_scenerigs: Vec<SceneRigEvent>,
+    }
+
+    #[derive(Default)]
+    struct PartnerStage3 {
+        pos: Vec3,
+        in_cutscene: bool,
+        saw_leader: bool,
+        teleports: Vec<Vec3>,
+        level_changes: Vec<(String, Vec3)>,
+        sent_scenerig: bool,
+    }
+
+    struct LeaderStage3Bridge {
+        st: Arc<Mutex<LeaderStage3>>,
+    }
+
+    impl GameBridge for LeaderStage3Bridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            let st = self.st.lock().unwrap();
+            Some(PlayerState {
+                position: st.pos,
+                flags: if st.in_cutscene {
+                    state_flags::IN_CINEMATIC
+                } else {
+                    0
+                },
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {
+            self.st.lock().unwrap().saw_partner = true;
+        }
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, _state: &PlayerState) {
+            self.st.lock().unwrap().saw_partner = true;
+        }
+        fn show_message(&mut self, _text: &str) {}
+        fn trigger_scenerig_event(&mut self, event: SceneRigEvent) {
+            self.st.lock().unwrap().received_scenerigs.push(event);
+        }
+        fn poll_level_change(&mut self) -> Option<(String, Vec3, f32)> {
+            self.st.lock().unwrap().report_level.take()
+        }
+    }
+
+    struct PartnerStage3Bridge {
+        st: Arc<Mutex<PartnerStage3>>,
+    }
+
+    impl GameBridge for PartnerStage3Bridge {
+        fn world_phase(&mut self) -> WorldPhase {
+            WorldPhase::InWorld
+        }
+        fn local_state(&mut self) -> Option<PlayerState> {
+            let st = self.st.lock().unwrap();
+            Some(PlayerState {
+                position: st.pos,
+                flags: if st.in_cutscene {
+                    state_flags::IN_CINEMATIC
+                } else {
+                    0
+                },
+                ..Default::default()
+            })
+        }
+        fn on_player_joined(&mut self, _info: &PlayerInfo) {
+            self.st.lock().unwrap().saw_leader = true;
+        }
+        fn on_player_left(&mut self, _player_id: PlayerId) {}
+        fn apply_remote(&mut self, _player_id: PlayerId, _state: &PlayerState) {
+            self.st.lock().unwrap().saw_leader = true;
+        }
+        fn show_message(&mut self, _text: &str) {}
+        fn teleport_local(&mut self, position: Vec3, _yaw: f32) -> anyhow::Result<()> {
+            let mut st = self.st.lock().unwrap();
+            st.pos = position;
+            st.teleports.push(position);
+            Ok(())
+        }
+        fn change_story_level(&mut self, level_name: &str, position: Vec3, _yaw: f32) {
+            let mut st = self.st.lock().unwrap();
+            st.pos = position;
+            st.level_changes.push((level_name.to_owned(), position));
+        }
+        fn poll_scenerig_events(&mut self) -> Vec<SceneRigEvent> {
+            let mut st = self.st.lock().unwrap();
+            if st.saw_leader && !st.in_cutscene && !st.sent_scenerig {
+                st.sent_scenerig = true;
+                return vec![SceneRigEvent {
+                    actor_name: "SR_SanctumBridge_01".into(),
+                    class_name: "SceneRigActor".into(),
+                    position: Some(st.pos),
+                }];
+            }
+            Vec::new()
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = ModConfig {
+        sync_rate: 30,
+        interpolation_delay_ms: 50,
+        ..Default::default()
+    };
+    let leader_st = Arc::new(Mutex::new(LeaderStage3 {
+        pos: Vec3::new(100.0, 100.0, 0.0),
+        ..Default::default()
+    }));
+    let partner_st = Arc::new(Mutex::new(PartnerStage3 {
+        pos: Vec3::new(200.0, 100.0, 0.0),
+        ..Default::default()
+    }));
+
+    let t_leader = {
+        let (stop, config, tk, st) = (
+            stop.clone(),
+            config.clone(),
+            ticket(&server, "DungeonLeader", &token_leader),
+            leader_st.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut bridge = LeaderStage3Bridge { st };
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let t_partner = {
+        let (stop, config, tk, st) = (
+            stop.clone(),
+            config,
+            ticket(&server, "DungeonPartner", &token_member),
+            partner_st.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut bridge = PartnerStage3Bridge { st };
+            let net = NetClient::start(tk);
+            sync_loop(&mut bridge, &net, &config, &NullReporter, &stop);
+            net.shutdown();
+        })
+    };
+
+    // 1) Warten, bis beide im Spiel verbunden sind und das Welt-SceneRig ankam.
+    let connected = wait_for(|| {
+        let l = leader_st.lock().unwrap();
+        let p = partner_st.lock().unwrap();
+        l.saw_partner
+            && p.saw_leader
+            && l.received_scenerigs
+                .iter()
+                .any(|s| s.actor_name == "SR_SanctumBridge_01")
+    })
+    .await;
+    assert!(connected, "Beide Clients oder Welt-SceneRig nicht verbunden");
+
+    // 2) Beide betreten eine Cutscene; Gruppenleiter wird temporär auf Mocap-Stage (-50.000) gesetzt.
+    {
+        let mut p = partner_st.lock().unwrap();
+        p.in_cutscene = true;
+    }
+    {
+        let mut l = leader_st.lock().unwrap();
+        l.in_cutscene = true;
+        l.pos = Vec3::new(0.0, 0.0, -50_000.0);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        partner_st.lock().unwrap().teleports.is_empty(),
+        "Partner darf während laufender Cutscene NICHT auf die Mocap-Stage teleportiert werden!"
+    );
+
+    // 3) Gruppenleiter beendet Cutscene im echten Dungeon (25.000, 10.000, -3.000); Partner schaut noch 150 ms weiter.
+    let dungeon_pos = Vec3::new(25_000.0, 10_000.0, -3_000.0);
+    {
+        let mut l = leader_st.lock().unwrap();
+        l.pos = dungeon_pos;
+        l.in_cutscene = false;
+    }
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        partner_st.lock().unwrap().teleports.is_empty(),
+        "Partner darf während seiner eigenen laufenden Cutscene nicht unterbrochen werden!"
+    );
+
+    // 4) Partner beendet jetzt ebenfalls seine Cutscene -> aufgeschobener Dungeon-Nachzug feuert!
+    partner_st.lock().unwrap().in_cutscene = false;
+    let tethered = wait_for(|| {
+        partner_st
+            .lock()
+            .unwrap()
+            .teleports
+            .iter()
+            .any(|tp| tp.distance(dungeon_pos) < 400.0)
+    })
+    .await;
+    assert!(
+        tethered,
+        "Automatischer Dungeon-Nachzug nach Cutscene-Ende blieb aus: {:?}",
+        partner_st.lock().unwrap().teleports
+    );
+
+    // 5) Gruppenleiter wechselt Persistent-Level -> Partner erhält ChangeLevel.
+    let sanctum_pos = Vec3::new(1_200.0, -800.0, -9_000.0);
+    leader_st.lock().unwrap().report_level =
+        Some(("Sanctum_Dungeon".into(), sanctum_pos, 45.0));
+    let level_synced = wait_for(|| {
+        partner_st
+            .lock()
+            .unwrap()
+            .level_changes
+            .iter()
+            .any(|(lvl, pos)| lvl == "Sanctum_Dungeon" && pos.distance(sanctum_pos) < 400.0)
+    })
+    .await;
+
+    stop.store(true, Ordering::Relaxed);
+    t_leader.join().unwrap();
+    t_partner.join().unwrap();
+    server.shutdown().await;
+
+    assert!(
+        level_synced,
+        "Persistent-Level-Wechsel kam nicht beim Partner an: {:?}",
+        partner_st.lock().unwrap().level_changes
+    );
+}

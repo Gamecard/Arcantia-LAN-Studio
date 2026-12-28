@@ -1,10 +1,11 @@
 //! Gruppenleiter-Koordination & `/story`-Steuerung für den Vanilla-Story-Koop-Modus (v10).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use arcantia_protocol::{
-    MissionEntry, PartyStoryState, PlayerId, STORY_LOCKS_DELTA_MAX, STORY_MISSIONS_MAX,
-    STORY_STATS_DELTA_MAX, StatEntry, StoryDelta, StoryMode,
+    HermesEvent, MissionEntry, PartyStoryState, PlayerId, STORY_LOCKS_DELTA_MAX,
+    STORY_MISSIONS_MAX, STORY_STATS_DELTA_MAX, SceneRigEvent, StatEntry, StoryDelta, StoryMode,
+    Vec3,
 };
 
 use crate::db::{AccountId, StoredPartyStory};
@@ -17,6 +18,7 @@ pub enum StoryCommand {
     DisableVanilla,
     SetLeader(String),
     SyncNow,
+    GatherParty,
 }
 
 /// Parst `/story ...` im Chat. Gibt `None` zurück, wenn es kein Story-Koop-Befehl ist.
@@ -38,6 +40,7 @@ pub fn parse_story_command(text: &str) -> Option<StoryCommand> {
         }
         "aus" | "off" | "free" | "sandbox" | "false" | "0" => Some(StoryCommand::DisableVanilla),
         "sync" | "resync" => Some(StoryCommand::SyncNow),
+        "sammeln" | "hierher" | "gather" | "tether" | "tp" => Some(StoryCommand::GatherParty),
         "leader" | "leiter" | "host" => {
             let target = parts.collect::<Vec<_>>().join(" ");
             if target.trim().is_empty() {
@@ -60,9 +63,33 @@ pub struct StoryTracker {
     pub missions: BTreeMap<String, MissionEntry>,
     pub unlocked_locks: BTreeSet<String>,
     pub updated_stats: BTreeMap<String, i32>,
+    /// Anti-Ping-Pong-Deduplizierung für jüngst weitergeleitete `Hermes`-Events (`key -> now_secs`).
+    recent_hermes: HashMap<String, f64>,
+    /// Pro-Spieler-Rate-Limit für `Hermes`-Events (`player_id -> (window_start_secs, count)`).
+    hermes_rate: HashMap<PlayerId, (f64, u32)>,
+    /// Deduplizierung für Welt-`SceneRigEvent`s (`key -> now_secs`, Stufe 3).
+    recent_scenerigs: HashMap<String, f64>,
+    /// Pro-Spieler-Rate-Limit für Welt-`SceneRigEvent`s (`player_id -> (window_start_secs, count)`).
+    scenerig_rate: HashMap<PlayerId, (f64, u32)>,
+    /// Aktives Persistent-Level des Gruppenleiters (Standard `"Overland"`, Stufe 3).
+    pub current_level: String,
+    /// Letzte bekannte Nicht-Cutscene-Position des Gruppenleiters für Sprung-/Dungeon-Erkennung.
+    leader_last_free_pos: Option<Vec3>,
+    /// Position des Gruppenleiters unmittelbar vor Eintritt in eine Cutscene (`IN_CINEMATIC`).
+    leader_pre_cinematic_pos: Option<Vec3>,
+    /// War der Gruppenleiter beim letzten State-Paket in einer Cutscene?
+    leader_in_cinematic: bool,
+    /// Zeitpunkt (`now_secs`) des letzten automatischen Gruppen-Nachzugs.
+    last_auto_tether_at: f64,
+    /// Vorgemerkter Dungeon-Nachzug für Mitspieler, die beim Sprung des Gruppenleiters selbst noch
+    /// in einer Cutscene waren (`player_id -> (target_pos, target_yaw)`).
+    pending_tethers: HashMap<PlayerId, (Vec3, f32)>,
 }
 
 impl StoryTracker {
+    /// Mindestabstand (45 m), ab dem ein Mitspieler als „draußen zurückgeblieben" gilt.
+    pub const TETHER_REQUIRED_DIST_CM: f32 = 4_500.0;
+
     pub fn new(default_mode: StoryMode) -> Self {
         Self {
             mode: default_mode,
@@ -72,6 +99,16 @@ impl StoryTracker {
             missions: BTreeMap::new(),
             unlocked_locks: BTreeSet::new(),
             updated_stats: BTreeMap::new(),
+            recent_hermes: HashMap::new(),
+            hermes_rate: HashMap::new(),
+            recent_scenerigs: HashMap::new(),
+            scenerig_rate: HashMap::new(),
+            current_level: "Overland".into(),
+            leader_last_free_pos: None,
+            leader_pre_cinematic_pos: None,
+            leader_in_cinematic: false,
+            last_auto_tether_at: -100.0,
+            pending_tethers: HashMap::new(),
         }
     }
 
@@ -146,9 +183,13 @@ impl StoryTracker {
         player_id: PlayerId,
         mut remaining: impl Iterator<Item = (PlayerId, AccountId)>,
     ) -> bool {
+        self.hermes_rate.remove(&player_id);
+        self.scenerig_rate.remove(&player_id);
+        self.pending_tethers.remove(&player_id);
         if self.leader_id != Some(player_id) {
             return false;
         }
+        self.reset_leader_motion();
         if let Some((next_pid, next_acc)) = remaining.next() {
             self.leader_id = Some(next_pid);
             self.leader_account_id = Some(next_acc);
@@ -158,10 +199,162 @@ impl StoryTracker {
         true
     }
 
+    pub fn reset_leader_motion(&mut self) {
+        self.leader_last_free_pos = None;
+        self.leader_pre_cinematic_pos = None;
+        self.leader_in_cinematic = false;
+        self.pending_tethers.clear();
+    }
+
+    /// Prüft Rate-Limit (max. 6/s) und Deduplizierung (1,5 s) für ein Welt-[`SceneRigEvent`] (Stufe 3).
+    pub fn accept_scenerig(&mut self, sender: PlayerId, ev: &SceneRigEvent, now: f64) -> bool {
+        const MAX_PER_SEC: u32 = 6;
+        const DEDUP_SECS: f64 = 1.5;
+
+        if !self.mode.is_vanilla() {
+            return false;
+        }
+        let entry = self.scenerig_rate.entry(sender).or_insert((now, 0));
+        if now - entry.0 >= 1.0 {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_PER_SEC {
+            return false;
+        }
+        entry.1 += 1;
+
+        if self.recent_scenerigs.len() >= 128 {
+            self.recent_scenerigs
+                .retain(|_, &mut ts| now - ts < DEDUP_SECS * 2.0);
+        }
+        let key = format!("{}|{}", ev.class_name, ev.actor_name);
+        if let Some(&prev) = self.recent_scenerigs.get(&key)
+            && now - prev < DEDUP_SECS
+        {
+            return false;
+        }
+        self.recent_scenerigs.insert(key, now);
+        true
+    }
+
+    /// Beobachtet die laufende Position & den Cutscene-Status eines Spielers im `VanillaStory`-Modus.
+    ///
+    /// - Macht der Gruppenleiter außerhalb von Cutscenes (oder unmittelbar nach Ende einer Cutscene!)
+    ///   einen Dungeon-/Missions-Teleport (`>= 60 m` Sprung), gibt die Methode `LeaderDungeonJump`
+    ///   zurück, damit zurückgebliebene Mitspieler automatisch an den Dungeon-Eingang nachziehen.
+    /// - Beendet ein Mitspieler gerade seine eigene Cutscene, während für ihn ein `pending_tether`
+    ///   wartet (und ihn seine lokale Szene noch nicht selbst ans Ziel gebracht hat), wird sein
+    ///   aufgeschobener Nachzug ausgelöst.
+    pub fn observe_player_motion(
+        &mut self,
+        player_id: PlayerId,
+        pos: Vec3,
+        yaw: f32,
+        in_cinematic: bool,
+        now: f64,
+    ) -> MotionTrigger {
+        /// Ab 60 m (6.000 cm) Einzelsprung gilt eine Bewegung als Dungeon-/Missions-/Floo-Teleport.
+        const DUNGEON_JUMP_THRESHOLD_CM: f32 = 6_000.0;
+        const AUTO_TETHER_COOLDOWN_SECS: f64 = 3.0;
+
+        if !self.mode.is_vanilla() || !pos.is_finite() || !yaw.is_finite() {
+            return MotionTrigger::None;
+        }
+
+        if self.leader_id == Some(player_id) {
+            if in_cinematic {
+                if !self.leader_in_cinematic {
+                    self.leader_pre_cinematic_pos = self.leader_last_free_pos.or(Some(pos));
+                    self.leader_in_cinematic = true;
+                }
+                // Während die Cutscene läuft: KEIN Nachzug (verhindert Teleport in temporäre Mocap-Boxen!).
+                return MotionTrigger::None;
+            }
+
+            let reference = if self.leader_in_cinematic {
+                self.leader_in_cinematic = false;
+                self.leader_pre_cinematic_pos
+                    .take()
+                    .or(self.leader_last_free_pos)
+            } else {
+                self.leader_last_free_pos
+            };
+            self.leader_last_free_pos = Some(pos);
+
+            if let Some(prev) = reference
+                && prev.distance(pos) >= DUNGEON_JUMP_THRESHOLD_CM
+                && now - self.last_auto_tether_at >= AUTO_TETHER_COOLDOWN_SECS
+            {
+                self.last_auto_tether_at = now;
+                return MotionTrigger::LeaderDungeonJump { pos, yaw };
+            }
+            return MotionTrigger::None;
+        }
+
+        if !in_cinematic
+            && let Some((target_pos, target_yaw)) = self.pending_tethers.remove(&player_id)
+            && pos.distance(target_pos) > Self::TETHER_REQUIRED_DIST_CM
+        {
+            return MotionTrigger::DeferredMemberTether {
+                player_id,
+                pos: target_pos,
+                yaw: target_yaw,
+            };
+        }
+        MotionTrigger::None
+    }
+
+    /// Merkt einen Dungeon-Nachzug für einen Mitspieler vor, der aktuell noch selbst eine Cutscene schaut.
+    pub fn defer_member_tether(&mut self, player_id: PlayerId, pos: Vec3, yaw: f32) {
+        if self.pending_tethers.len() < 64 {
+            self.pending_tethers.insert(player_id, (pos, yaw));
+        }
+    }
+
+    /// Prüft Rate-Limit (max. 12 Events/s pro Spieler) und Echo-/Ping-Pong-Deduplizierung (650 ms)
+    /// für ein eingehendes [`HermesEvent`] im [`StoryMode::VanillaStory`].
+    pub fn accept_hermes(&mut self, sender: PlayerId, ev: &HermesEvent, now: f64) -> bool {
+        const MAX_PER_SEC: u32 = 12;
+        const DEDUP_WINDOW_SECS: f64 = 0.65;
+
+        if !self.mode.is_vanilla() {
+            return false;
+        }
+        let entry = self.hermes_rate.entry(sender).or_insert((now, 0));
+        if now - entry.0 >= 1.0 {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_PER_SEC {
+            return false;
+        }
+        entry.1 += 1;
+
+        if self.recent_hermes.len() >= 256 {
+            self.recent_hermes
+                .retain(|_, &mut ts| now - ts < DEDUP_WINDOW_SECS * 2.0);
+        }
+        let key = format!(
+            "{}|{}|{}",
+            ev.name,
+            ev.param.as_deref().unwrap_or(""),
+            ev.owned_class.as_deref().unwrap_or("")
+        );
+        if let Some(&last_ts) = self.recent_hermes.get(&key)
+            && now - last_ts < DEDUP_WINDOW_SECS
+        {
+            return false;
+        }
+        self.recent_hermes.insert(key, now);
+        true
+    }
+
     /// Setzt den Gruppenleiter explizit auf `player_id` (`account_id`).
     pub fn set_leader(&mut self, player_id: PlayerId, account_id: AccountId) -> bool {
         let changed =
             self.leader_id != Some(player_id) || self.leader_account_id != Some(account_id);
+        if changed {
+            self.reset_leader_motion();
+        }
         self.leader_id = Some(player_id);
         self.leader_account_id = Some(account_id);
         changed
@@ -279,6 +472,38 @@ impl StoryTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MotionTrigger {
+    None,
+    LeaderDungeonJump {
+        pos: Vec3,
+        yaw: f32,
+    },
+    DeferredMemberTether {
+        player_id: PlayerId,
+        pos: Vec3,
+        yaw: f32,
+    },
+}
+
+/// Berechnet eine leicht versetzte Zielposition (1,5 m Kreis um `center`), damit beim gemeinsamen
+/// Dungeon-Nachzug nicht alle Gruppenmitglieder exakt im selben Punkt stehen.
+pub fn offset_around_leader(center: Vec3, leader_yaw_deg: f32, slot_index: usize) -> Vec3 {
+    let base_rad = leader_yaw_deg.to_radians() + std::f32::consts::PI;
+    let spread = match slot_index % 4 {
+        0 => 0.65_f32,
+        1 => -0.65_f32,
+        2 => 1.30_f32,
+        _ => -1.30_f32,
+    };
+    let angle = base_rad + spread;
+    Vec3::new(
+        center.x + angle.cos() * 150.0,
+        center.y + angle.sin() * 150.0,
+        center.z,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,7 +527,85 @@ mod tests {
             parse_story_command("/story sync"),
             Some(StoryCommand::SyncNow)
         );
+        assert_eq!(
+            parse_story_command("/story sammeln"),
+            Some(StoryCommand::GatherParty)
+        );
         assert_eq!(parse_story_command("/quest"), None);
+    }
+
+    #[test]
+    fn dungeon_jump_waits_out_cutscene_mocap_and_defers_cinematic_members() {
+        let mut tracker = StoryTracker::new(StoryMode::VanillaStory);
+        tracker.on_player_joined(1, 100);
+        tracker.on_player_joined(2, 200);
+
+        assert_eq!(
+            tracker.observe_player_motion(1, Vec3::new(0.0, 0.0, 0.0), 0.0, false, 1.0),
+            MotionTrigger::None
+        );
+        assert_eq!(
+            tracker.observe_player_motion(1, Vec3::new(500.0, 0.0, 0.0), 0.0, false, 2.0),
+            MotionTrigger::None
+        );
+        assert_eq!(
+            tracker.observe_player_motion(1, Vec3::new(0.0, 0.0, -50_000.0), 0.0, true, 3.0),
+            MotionTrigger::None,
+            "Mocap-Position während laufender Cutscene darf keinen Nachzug auslösen"
+        );
+        let dungeon_pos = Vec3::new(20_000.0, 5_000.0, -2_000.0);
+        assert_eq!(
+            tracker.observe_player_motion(1, dungeon_pos, 90.0, false, 8.0),
+            MotionTrigger::LeaderDungeonJump {
+                pos: dungeon_pos,
+                yaw: 90.0,
+            }
+        );
+
+        tracker.defer_member_tether(2, dungeon_pos, 90.0);
+        assert_eq!(
+            tracker.observe_player_motion(2, Vec3::new(520.0, 0.0, 0.0), 0.0, true, 9.0),
+            MotionTrigger::None
+        );
+        assert_eq!(
+            tracker.observe_player_motion(2, Vec3::new(520.0, 0.0, 0.0), 0.0, false, 11.0),
+            MotionTrigger::DeferredMemberTether {
+                player_id: 2,
+                pos: dungeon_pos,
+                yaw: 90.0,
+            }
+        );
+    }
+
+    #[test]
+    fn hermes_dedup_and_rate_limit() {
+        let mut tracker = StoryTracker::new(StoryMode::VanillaStory);
+        let ev = HermesEvent {
+            name: "Puzzle_Door_Open".into(),
+            param: Some("A".into()),
+            owned_class: Some("BP_PuzzleDoor_C".into()),
+            position: None,
+        };
+        assert!(tracker.accept_hermes(1, &ev, 10.0));
+        // Echo innerhalb von 650 ms von einem Mitspieler wird geschluckt:
+        assert!(!tracker.accept_hermes(2, &ev, 10.2));
+        // Nach Ablauf des Fensters wieder erlaubt:
+        assert!(tracker.accept_hermes(2, &ev, 10.8));
+
+        // Rate-Limit pro Spieler (max. 12 verschiedene Events pro Sekunde):
+        for i in 0..12 {
+            let distinct = HermesEvent {
+                name: format!("Ev_{i}"),
+                ..Default::default()
+            };
+            assert!(tracker.accept_hermes(1, &distinct, 20.0));
+        }
+        let overflow = HermesEvent {
+            name: "Ev_overflow".into(),
+            ..Default::default()
+        };
+        assert!(!tracker.accept_hermes(1, &overflow, 20.1));
+        assert!(tracker.accept_hermes(1, &overflow, 21.1));
     }
 
     #[test]

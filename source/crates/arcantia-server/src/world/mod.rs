@@ -317,6 +317,25 @@ pub enum WorldCmd {
     StoryMergeLeader {
         reply: oneshot::Sender<Option<(AccountId, Option<StoredGameState>)>>,
     },
+    // --- v11: Vanilla-Story-Koop Stufe 2 & 3 (Story-Gegner, Hermes, SceneRig & Dungeon-Sync) ---
+    UpdateHostNpcVitals {
+        player_id: PlayerId,
+        vitals: Vec<arcantia_protocol::HostNpcVitals>,
+    },
+    ReportHermesEvent {
+        player_id: PlayerId,
+        event: arcantia_protocol::HermesEvent,
+    },
+    ReportSceneRig {
+        player_id: PlayerId,
+        event: arcantia_protocol::SceneRigEvent,
+    },
+    ReportLevelChange {
+        player_id: PlayerId,
+        level_name: String,
+        position: Vec3,
+        yaw: f32,
+    },
 }
 
 /// Métricas do mundo exibidas no painel (apenas locais; sem telemetria).
@@ -569,6 +588,11 @@ impl Player {
     fn position(&self) -> Option<Vec3> {
         self.state.map(|s| s.position)
     }
+
+    fn in_cinematic(&self) -> bool {
+        self.state
+            .is_some_and(|s| s.flags & arcantia_protocol::state_flags::IN_CINEMATIC != 0)
+    }
 }
 
 /// Alvo de um feitiço já conferido.
@@ -578,6 +602,8 @@ enum Resolved {
     Player(PlayerId),
     /// Índice em `World::entities` (ver [`World::entity_index`]).
     Entity(usize),
+    /// Vom Gruppenleiter gespiegelter angreifbarer Story-Gegner (`World::host_npcs`).
+    HostNpc(EntityId),
     Point,
 }
 
@@ -623,9 +649,13 @@ pub struct World {
     metrics: MetricsAcc,
     /// Mapa do servidor e o estado dele no mundo (ver [`map`]).
     map: map::MapWorld,
-    /// v7: Host-gespiegelte Welt-NPCs (besessen vom Host-Spieler, weitergeleitet an Mitspieler).
+    /// v7/v11: Host-gespiegelte Welt-NPCs & Story-Gegner (besessen vom Host/Gruppenleiter).
     host_npc_owner: Option<PlayerId>,
     host_npcs: HashMap<EntityId, arcantia_protocol::EntityInfo>,
+    /// Zuletzt von einem Mitspieler auf einem Host-Gegner verursachter Treffer `(attacker, spell_id, now)`.
+    host_npc_last_hit: HashMap<EntityId, (PlayerId, String, f64)>,
+    /// Bereits mit Koop-XP/Gold belohnte besiegte Story-Gegner (`EntityId`).
+    host_npc_rewarded: HashSet<EntityId>,
     /// Freundschaftliche 1v1-Zauberduelle (`/duell`).
     duels: coop::Duels,
     /// v10: Vanilla-Story-Koop-Zustand (Gruppenleiter & synchronisierter Missionsstand).
@@ -738,6 +768,8 @@ impl World {
             map: map::MapWorld::default(),
             host_npc_owner: None,
             host_npcs: HashMap::new(),
+            host_npc_last_hit: HashMap::new(),
+            host_npc_rewarded: HashSet::new(),
             duels: coop::Duels::default(),
             story: story::StoryTracker::new(config.gameplay.story_mode),
             config,
@@ -937,6 +969,23 @@ impl World {
                 };
                 let _ = reply.send(target);
             }
+            WorldCmd::UpdateHostNpcVitals { player_id, vitals } => {
+                self.host_npc_vitals_updated(player_id, vitals);
+            }
+            WorldCmd::ReportHermesEvent { player_id, event } => {
+                self.report_hermes_event(player_id, event);
+            }
+            WorldCmd::ReportSceneRig { player_id, event } => {
+                self.report_scenerig_event(player_id, event);
+            }
+            WorldCmd::ReportLevelChange {
+                player_id,
+                level_name,
+                position,
+                yaw,
+            } => {
+                self.report_level_change(player_id, level_name, position, yaw);
+            }
         }
         self.flush();
     }
@@ -1002,12 +1051,37 @@ impl World {
         true
     }
 
+    fn clear_host_npcs(&mut self, except_broadcast: Option<PlayerId>) {
+        self.host_npc_owner = None;
+        self.host_npc_last_hit.clear();
+        self.host_npc_rewarded.clear();
+        let gone: Vec<EntityId> = self.host_npcs.drain().map(|(id, _)| id).collect();
+        if !gone.is_empty() {
+            for chunk in gone.chunks(ENTITY_BATCH_MAX) {
+                self.broadcast(
+                    ServerMessage::EntitiesDespawned(chunk.to_vec()),
+                    except_broadcast,
+                );
+            }
+        }
+    }
+
     fn host_npcs_spawned(
         &mut self,
         player_id: PlayerId,
         npcs: Vec<arcantia_protocol::EntityInfo>,
     ) {
-        if let Some(owner) = self.host_npc_owner
+        if self.story.mode.is_vanilla() {
+            if let Some(leader) = self.story.leader_id
+                && leader != player_id
+            {
+                return;
+            }
+            if self.host_npc_owner.is_some_and(|owner| owner != player_id) {
+                let prev = self.host_npc_owner;
+                self.clear_host_npcs(prev);
+            }
+        } else if let Some(owner) = self.host_npc_owner
             && owner != player_id
         {
             return;
@@ -1016,7 +1090,7 @@ impl World {
         let mut accepted = Vec::new();
         for mut info in npcs {
             if info.entity < arcantia_protocol::HOST_NPC_ID_BASE
-                || info.entity >= mods::MOD_ENTITY_BASE
+                || info.entity >= map::MAP_ENTITY_BASE
                 || !info.position.is_finite()
                 || !info.yaw.is_finite()
                 || info.archetype.is_empty()
@@ -1030,9 +1104,48 @@ impl World {
                 continue;
             }
             info.interactive = false;
-            info.attackable = false;
-            info.kind = arcantia_protocol::EntityKind::Npc;
-            info.disposition = arcantia_protocol::Disposition::Friendly;
+            info.scale = if info.scale.is_finite() {
+                info.scale.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            if info.attackable {
+                info.kind = arcantia_protocol::EntityKind::Creature;
+                info.disposition = arcantia_protocol::Disposition::Hostile;
+                info.level = info.level.clamp(1, 50);
+                let max_hp = if info.vitals.max_health.is_finite() && info.vitals.max_health > 0.0 {
+                    info.vitals.max_health.clamp(1.0, 5_000_000.0)
+                } else {
+                    150.0
+                };
+                let cur_hp = if info.vitals.health.is_finite() {
+                    info.vitals.health.clamp(0.0, max_hp)
+                } else {
+                    max_hp
+                };
+                info.vitals = arcantia_protocol::Vitals {
+                    health: cur_hp,
+                    max_health: max_hp,
+                };
+                let clean_name: String = info
+                    .name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect();
+                info.name = if clean_name.trim().is_empty() {
+                    "Gegner :: en: Enemy".into()
+                } else {
+                    clean_name
+                };
+            } else {
+                info.attackable = false;
+                info.kind = arcantia_protocol::EntityKind::Npc;
+                info.disposition = arcantia_protocol::Disposition::Friendly;
+                info.vitals = arcantia_protocol::Vitals::full(100.0);
+                info.name.clear();
+            }
+            self.host_npc_rewarded.remove(&info.entity);
             self.host_npcs.insert(info.entity, info.clone());
             accepted.push(info);
         }
@@ -1050,10 +1163,14 @@ impl World {
         if self.host_npc_owner != Some(player_id) {
             return;
         }
-        let removed: Vec<EntityId> = ids
-            .into_iter()
-            .filter(|id| self.host_npcs.remove(id).is_some())
-            .collect();
+        let mut removed = Vec::new();
+        for id in ids {
+            if self.host_npcs.remove(&id).is_some() {
+                self.host_npc_last_hit.remove(&id);
+                self.host_npc_rewarded.remove(&id);
+                removed.push(id);
+            }
+        }
         if !removed.is_empty() {
             for chunk in removed.chunks(ENTITY_BATCH_MAX) {
                 self.broadcast(
@@ -1061,6 +1178,228 @@ impl World {
                     Some(player_id),
                 );
             }
+        }
+    }
+
+    fn host_npc_vitals_updated(
+        &mut self,
+        player_id: PlayerId,
+        updates: Vec<arcantia_protocol::HostNpcVitals>,
+    ) {
+        if self.host_npc_owner != Some(player_id) {
+            return;
+        }
+        let now = self.now();
+        let mut rewards: Vec<(PlayerId, Vec3, String, u32)> = Vec::new();
+
+        for upd in updates {
+            let Some(info) = self.host_npcs.get_mut(&upd.entity) else {
+                continue;
+            };
+            let prev_hp = info.vitals.health;
+            let was_dead = info.vitals.is_dead();
+            let max_hp = if upd.vitals.max_health.is_finite() && upd.vitals.max_health > 0.0 {
+                upd.vitals.max_health.clamp(1.0, 5_000_000.0)
+            } else {
+                info.vitals.max_health.max(1.0)
+            };
+            let cur_hp = if upd.vitals.health.is_finite() {
+                upd.vitals.health.clamp(0.0, max_hp)
+            } else {
+                prev_hp.clamp(0.0, max_hp)
+            };
+            let clean_vitals = arcantia_protocol::Vitals {
+                health: cur_hp,
+                max_health: max_hp,
+            };
+            info.vitals = clean_vitals;
+            let death_pos = info.position;
+            let enemy_name = info.name.clone();
+            let enemy_level = info.level.max(1);
+            let is_attackable = info.attackable;
+
+            let recent_hit = self
+                .host_npc_last_hit
+                .get(&upd.entity)
+                .filter(|(_, _, ts)| now - *ts <= 3.0)
+                .map(|(att, sp, _)| (*att, sp.clone()));
+
+            if prev_hp - cur_hp > 0.5 {
+                if let Some((attacker, spell_id)) = &recent_hit {
+                    self.broadcast(
+                        ServerMessage::Damaged(DamageEvent {
+                            source: Some(Actor::Player(*attacker)),
+                            target: Actor::Entity(upd.entity),
+                            spell: Some(spell_id.clone()),
+                            amount: (prev_hp - cur_hp).max(1.0),
+                            vitals: clean_vitals,
+                        }),
+                        Some(player_id),
+                    );
+                } else {
+                    self.broadcast(
+                        ServerMessage::VitalsChanged {
+                            actor: Actor::Entity(upd.entity),
+                            vitals: clean_vitals,
+                        },
+                        Some(player_id),
+                    );
+                }
+            } else if (cur_hp - prev_hp).abs() > 0.5 {
+                self.broadcast(
+                    ServerMessage::VitalsChanged {
+                        actor: Actor::Entity(upd.entity),
+                        vitals: clean_vitals,
+                    },
+                    Some(player_id),
+                );
+            }
+
+            if !was_dead && clean_vitals.is_dead() {
+                let killer_pid = self
+                    .host_npc_last_hit
+                    .get(&upd.entity)
+                    .filter(|(_, _, ts)| now - *ts <= 10.0)
+                    .map(|(att, _, _)| *att)
+                    .unwrap_or(player_id);
+                self.broadcast(
+                    ServerMessage::Died {
+                        actor: Actor::Entity(upd.entity),
+                        killer: Some(Actor::Player(killer_pid)),
+                    },
+                    Some(player_id),
+                );
+                if is_attackable && self.host_npc_rewarded.insert(upd.entity) {
+                    rewards.push((killer_pid, death_pos, enemy_name, enemy_level));
+                }
+            }
+        }
+
+        for (killer_pid, death_pos, enemy_name, enemy_level) in rewards {
+            self.reward_coop_story_enemy(killer_pid, death_pos, &enemy_name, enemy_level);
+        }
+    }
+
+    fn report_hermes_event(&mut self, player_id: PlayerId, event: arcantia_protocol::HermesEvent) {
+        if !self.players.contains_key(&player_id) {
+            return;
+        }
+        let now = self.now();
+        if !self.story.accept_hermes(player_id, &event, now) {
+            return;
+        }
+        debug!(
+            player_id,
+            name = %event.name,
+            param = ?event.param,
+            owned_class = ?event.owned_class,
+            "Hermes-Rätsel-/Trigger-Event an Gruppe synchronisiert"
+        );
+        self.broadcast(ServerMessage::TriggerHermesEvent(event), Some(player_id));
+    }
+
+    fn report_scenerig_event(
+        &mut self,
+        player_id: PlayerId,
+        event: arcantia_protocol::SceneRigEvent,
+    ) {
+        if !self.players.contains_key(&player_id) {
+            return;
+        }
+        let now = self.now();
+        if !self.story.accept_scenerig(player_id, &event, now) {
+            return;
+        }
+        debug!(
+            player_id,
+            actor = %event.actor_name,
+            class = %event.class_name,
+            "Welt-SceneRig-Event an Gruppe synchronisiert"
+        );
+        self.broadcast(ServerMessage::TriggerSceneRig(event), Some(player_id));
+    }
+
+    fn report_level_change(
+        &mut self,
+        player_id: PlayerId,
+        level_name: String,
+        position: Vec3,
+        yaw: f32,
+    ) {
+        if !self.story.mode.is_vanilla() || self.story.leader_id != Some(player_id) {
+            return;
+        }
+        let same_level = self.story.current_level.eq_ignore_ascii_case(&level_name);
+        self.story.current_level = level_name.clone();
+        self.story.reset_leader_motion();
+        if same_level {
+            return;
+        }
+        info!(
+            leader = player_id,
+            level = %level_name,
+            ?position,
+            "Gruppenleiter wechselte Story-Level — ziehe Gruppe nach"
+        );
+        let reason = format!(
+            "[Story-Koop] Folge Gruppenleiter nach {level_name} … :: en: [Story Co-op] Following party leader to {level_name} …"
+        );
+        let pids: Vec<PlayerId> = self.players.keys().copied().collect();
+        for (idx, pid) in pids.into_iter().filter(|&p| p != player_id).enumerate() {
+            let dest = story::offset_around_leader(position, yaw, idx);
+            let now = self.now();
+            self.map.start_grace(pid, dest, now);
+            self.send(
+                pid,
+                ServerMessage::ChangeLevel {
+                    level_name: level_name.clone(),
+                    position: dest,
+                    yaw,
+                    reason: reason.clone(),
+                },
+            );
+        }
+    }
+
+    /// Zieht alle zurückgebliebenen Gruppenmitglieder an den Dungeon-/Missionsort des Gruppenleiters.
+    fn tether_party_to_leader(&mut self, leader_pos: Vec3, leader_yaw: f32, force_all: bool) {
+        let Some(leader_id) = self.story.leader_id else {
+            return;
+        };
+        let reason = "[Story-Koop] Folge Gruppenleiter in Missionsbereich … :: en: [Story Co-op] Following party leader into mission area …";
+        let members: Vec<(PlayerId, Option<Vec3>, bool, bool)> = self
+            .players
+            .iter()
+            .filter(|(pid, _)| **pid != leader_id)
+            .map(|(&pid, p)| (pid, p.position(), p.life.is_dead(), p.in_cinematic()))
+            .collect();
+
+        let mut slot = 0usize;
+        for (pid, pos_opt, dead, in_cinematic) in members {
+            if dead {
+                continue;
+            }
+            let far = match pos_opt {
+                Some(p) => {
+                    let threshold = if force_all {
+                        300.0
+                    } else {
+                        story::StoryTracker::TETHER_REQUIRED_DIST_CM
+                    };
+                    p.distance(leader_pos) > threshold
+                }
+                None => force_all,
+            };
+            if !far {
+                continue;
+            }
+            let dest = story::offset_around_leader(leader_pos, leader_yaw, slot);
+            slot += 1;
+            if in_cinematic && !force_all {
+                self.story.defer_member_tether(pid, dest, leader_yaw);
+                continue;
+            }
+            let _ = self.teleport_player(pid, dest, leader_yaw, reason);
         }
     }
 
@@ -1305,6 +1644,13 @@ impl World {
             self.send(player_id, ServerMessage::PlayerOutfit { player_id, outfit });
         }
         if leader_changed {
+            if self.story.mode.is_vanilla()
+                && self.host_npc_owner.is_some()
+                && self.host_npc_owner != self.story.leader_id
+            {
+                let prev = self.host_npc_owner;
+                self.clear_host_npcs(prev);
+            }
             self.persist_party_story();
             self.broadcast(
                 ServerMessage::PartyStoryUpdated(party_story),
@@ -1351,16 +1697,7 @@ impl World {
         let waypoints = self.map_leave(player_id);
         self.on_duel_player_left(player_id);
         if self.host_npc_owner == Some(player_id) {
-            self.host_npc_owner = None;
-            let gone: Vec<EntityId> = self.host_npcs.drain().map(|(id, _)| id).collect();
-            if !gone.is_empty() {
-                for chunk in gone.chunks(ENTITY_BATCH_MAX) {
-                    self.broadcast(
-                        ServerMessage::EntitiesDespawned(chunk.to_vec()),
-                        Some(player_id),
-                    );
-                }
-            }
+            self.clear_host_npcs(Some(player_id));
         }
         if let Some(player) = self.players.remove(&player_id) {
             info!(player_id, nickname = %player.info.nickname, "jogador saiu");
@@ -1645,11 +1982,37 @@ impl World {
             debug!(player_id, "estado de antes do teleporte descartado");
             return;
         }
+        let in_cinematic =
+            state.flags & arcantia_protocol::state_flags::IN_CINEMATIC != 0;
+        let pos = state.position;
+        let yaw = state.rotation.yaw;
         player.state = Some(state);
         if !player.login_saved {
             player.login_saved = true;
             if let Some(player) = self.players.get(&player_id) {
                 self.persist_player(player, SaveReason::Login);
+            }
+        }
+        match self
+            .story
+            .observe_player_motion(player_id, pos, yaw, in_cinematic, now)
+        {
+            story::MotionTrigger::None => {}
+            story::MotionTrigger::LeaderDungeonJump { pos, yaw } => {
+                info!(
+                    leader = player_id,
+                    ?pos,
+                    "Gruppenleiter betrat Story-Dungeon/Missionsbereich — ziehe Gruppe automatisch nach"
+                );
+                self.tether_party_to_leader(pos, yaw, false);
+            }
+            story::MotionTrigger::DeferredMemberTether {
+                player_id: member_id,
+                pos: dest,
+                yaw: dest_yaw,
+            } => {
+                let reason = "[Story-Koop] Nach Zwischensequenz zum Gruppenleiter aufgeschlossen :: en: [Story Co-op] Joined party leader after cutscene";
+                let _ = self.teleport_player(member_id, dest, dest_yaw, reason);
             }
         }
     }
@@ -1745,7 +2108,7 @@ impl World {
                 self.send(
                     player_id,
                     ServerMessage::Notice {
-                        text: "[Story-Koop] /story (Status) | /story an (Vanilla-Hauptstory) | /story aus (Freier Koop) | /story leader <Spieler> | /story sync :: en: [Story Co-op] /story (status) | /story on (vanilla main story) | /story off (free co-op) | /story leader <player> | /story sync".into(),
+                        text: "[Story-Koop] /story (Status) | /story an (Vanilla-Hauptstory) | /story aus (Freier Koop) | /story leader <Spieler> | /story sync | /story sammeln :: en: [Story Co-op] /story (status) | /story on (vanilla main story) | /story off (free co-op) | /story leader <player> | /story sync | /story gather".into(),
                     },
                 );
             }
@@ -1842,6 +2205,12 @@ impl World {
                             let target_acc = target.account_id;
                             let target_name = target.info.nickname.clone();
                             self.story.set_leader(target_pid, target_acc);
+                            if self.host_npc_owner.is_some()
+                                && self.host_npc_owner != Some(target_pid)
+                            {
+                                let prev = self.host_npc_owner;
+                                self.clear_host_npcs(prev);
+                            }
                             self.persist_party_story();
                             let party = self.current_party_story();
                             self.broadcast(ServerMessage::PartyStoryUpdated(party), None);
@@ -1909,6 +2278,44 @@ impl World {
                         text: "[Story-Koop] Missionsstand synchronisiert. :: en: [Story Co-op] Mission progress synchronized.".into(),
                     },
                 );
+            }
+            StoryCommand::GatherParty => {
+                if !self.story.mode.is_vanilla() {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Story-Koop] Vanilla-Story ist aktuell aus (/story an). :: en: [Story Co-op] Vanilla story is currently off (/story on).".into(),
+                        },
+                    );
+                    return;
+                }
+                let Some(leader_id) = self.story.leader_id else {
+                    return;
+                };
+                let Some((l_pos, l_yaw)) = self
+                    .players
+                    .get(&leader_id)
+                    .and_then(|p| p.state.map(|s| (s.position, s.rotation.yaw)))
+                else {
+                    self.send(
+                        player_id,
+                        ServerMessage::Notice {
+                            text: "[Story-Koop] Position des Gruppenleiters noch nicht verfügbar. :: en: [Story Co-op] Party leader position not available yet.".into(),
+                        },
+                    );
+                    return;
+                };
+                if player_id == leader_id {
+                    self.tether_party_to_leader(l_pos, l_yaw, true);
+                } else {
+                    let dest = story::offset_around_leader(l_pos, l_yaw, player_id as usize);
+                    let _ = self.teleport_player(
+                        player_id,
+                        dest,
+                        l_yaw,
+                        "[Story-Koop] Zum Gruppenleiter aufgeschlossen :: en: [Story Co-op] Gathered at party leader",
+                    );
+                }
             }
         }
     }
@@ -2736,8 +3143,8 @@ impl World {
             let (tick, tick_rate) = (self.tick, self.config.tick_rate);
             let targetable = |pid: PlayerId| -> Option<Seen> {
                 let p = players.get(&pid)?;
-                // Numa zona segura do mapa ninguém é atacado.
-                if !p.life.damageable(now) || map.is_safe(pid) {
+                // Numa zona segura do mapa ou durante uma cutscene ninguém é atacado.
+                if !p.life.damageable(now) || p.in_cinematic() || map.is_safe(pid) {
                     return None;
                 }
                 Some(Seen {
@@ -3006,6 +3413,18 @@ impl World {
             {
                 return Err(CastError::OutOfRange);
             }
+            let caster_level = caster.progress.level;
+            let host_fx_hit = match target {
+                Target::Entity(id) if is_offensive_fx_spell(spell_id) => self
+                    .host_npcs
+                    .get(&id)
+                    .filter(|info| info.attackable && !info.vitals.is_dead())
+                    .and_then(|info| {
+                        combat::in_range(origin, info.position, 3_500.0)
+                            .then_some((id, info.level.max(1)))
+                    }),
+                _ => None,
+            };
             if !is_world_door
                 && let Some(caster) = self.players.get_mut(&player_id)
             {
@@ -3026,6 +3445,34 @@ impl World {
                     target,
                 },
             );
+            if let Some((host_id, enemy_level)) = host_fx_hit
+                && let Some(owner_pid) = self.host_npc_owner
+                && owner_pid != player_id
+            {
+                let hit_ready = self
+                    .players
+                    .get(&player_id)
+                    .is_some_and(|c| c.cooldowns.ready("__fx_host_hit", now));
+                if hit_ready {
+                    if let Some(c) = self.players.get_mut(&player_id) {
+                        c.cooldowns.start("__fx_host_hit", now, 0.18);
+                        c.life.protected_until = c.life.protected_until.min(now);
+                        c.life.last_combat_at = now;
+                    }
+                    let amount = combat::damage(22.0, 0.0, caster_level, enemy_level).max(1.0);
+                    self.host_npc_last_hit
+                        .insert(host_id, (player_id, spell_id.to_owned(), now));
+                    self.send(
+                        owner_pid,
+                        ServerMessage::ApplyHostNpcDamage {
+                            entity: host_id,
+                            amount,
+                            spell_effect: spell_id.to_owned(),
+                            attacker: player_id,
+                        },
+                    );
+                }
+            }
             return Ok(());
         }
         let spell = self
@@ -3086,18 +3533,32 @@ impl World {
             }
             Target::Entity(_) if heal => return Err(CastError::InvalidTarget),
             Target::Entity(id) => {
-                let idx = self.entity_index(id).ok_or(CastError::TargetGone)?;
-                let e = &self.entities[idx];
-                if !e.alive() {
-                    return Err(CastError::TargetDead);
+                if let Some(idx) = self.entity_index(id) {
+                    let e = &self.entities[idx];
+                    if !e.alive() {
+                        return Err(CastError::TargetDead);
+                    }
+                    if !e.profile.attackable {
+                        return Err(CastError::NotAttackable);
+                    }
+                    if !combat::in_range(origin, e.position, spell.range) {
+                        return Err(CastError::OutOfRange);
+                    }
+                    Resolved::Entity(idx)
+                } else if let Some(info) = self.host_npcs.get(&id) {
+                    if info.vitals.is_dead() {
+                        return Err(CastError::TargetDead);
+                    }
+                    if !info.attackable {
+                        return Err(CastError::NotAttackable);
+                    }
+                    if !combat::in_range(origin, info.position, spell.range) {
+                        return Err(CastError::OutOfRange);
+                    }
+                    Resolved::HostNpc(id)
+                } else {
+                    return Err(CastError::TargetGone);
                 }
-                if !e.profile.attackable {
-                    return Err(CastError::NotAttackable);
-                }
-                if !combat::in_range(origin, e.position, spell.range) {
-                    return Err(CastError::OutOfRange);
-                }
-                Resolved::Entity(idx)
             }
             Target::Point(p) => {
                 if !combat::in_range(origin, p, spell.range) {
@@ -3144,6 +3605,26 @@ impl World {
             Resolved::Entity(idx) => {
                 self.damage_entity(idx, player_id, spell.amount, &spell.school, &spell.id, now);
             }
+            Resolved::HostNpc(id) => {
+                if let Some(owner_pid) = self.host_npc_owner
+                    && owner_pid != player_id
+                    && let Some(info) = self.host_npcs.get(&id)
+                {
+                    let amount =
+                        combat::damage(spell.amount, 0.0, caster_level, info.level.max(1)).max(1.0);
+                    self.host_npc_last_hit
+                        .insert(id, (player_id, spell.id.clone(), now));
+                    self.send(
+                        owner_pid,
+                        ServerMessage::ApplyHostNpcDamage {
+                            entity: id,
+                            amount,
+                            spell_effect: spell.effect.clone(),
+                            attacker: player_id,
+                        },
+                    );
+                }
+            }
             // Só efeito visual: o mod relata quem foi atingido como `Player`/`Entity`.
             Resolved::Point => {}
         }
@@ -3187,7 +3668,7 @@ impl World {
         let Some(v) = self.players.get_mut(&victim) else {
             return;
         };
-        if safe {
+        if safe || v.in_cinematic() {
             return;
         }
         let amount = combat::damage(base, 0.0, attacker_level, v.progress.level);
@@ -3338,6 +3819,91 @@ impl World {
             attack.ability,
             now,
         );
+    }
+
+    /// Koop-Belohnung für besiegte gespiegelte Vanilla-Story-Gegner (v11): alle lebenden
+    /// Gruppenmitglieder im 50-m-Umkreis erhalten faire XP und Gold.
+    fn reward_coop_story_enemy(
+        &mut self,
+        killer: PlayerId,
+        death_pos: Vec3,
+        enemy_name: &str,
+        enemy_level: u32,
+    ) {
+        const COOP_REWARD_RADIUS: f32 = 5_000.0;
+        let candidates: Vec<(PlayerId, Vec3, bool)> = self
+            .players
+            .iter()
+            .filter_map(|(&pid, p)| Some((pid, p.state?.position, p.life.is_dead())))
+            .collect();
+        let recipients = coop_reward_recipients(killer, death_pos, candidates, COOP_REWARD_RADIUS);
+        let base_xp = 20u64.saturating_add(u64::from(enemy_level.clamp(1, 50)) * 8);
+        let base_gold = 5u64.saturating_add(u64::from(enemy_level.clamp(1, 50)) * 2);
+        let curve = self.config.gameplay.curve();
+        let rates = self.config.rates;
+        let label = enemy_name
+            .split(arcantia_protocol::BILINGUAL_SEP)
+            .next()
+            .unwrap_or("Story-Gegner")
+            .trim();
+
+        for (pid, is_killer) in recipients {
+            let Some(p) = self.players.get_mut(&pid) else {
+                continue;
+            };
+            p.touched = true;
+            let account_id = p.account_id;
+            let mut msgs = Vec::new();
+            let mut level_before = None;
+
+            let xp = progression::scale(base_xp, rates.exp);
+            let before = p.progress.level;
+            let gained = p.progress.gain(xp, &curve);
+            if gained > 0 {
+                level_before = Some(before);
+                let reason = if is_killer {
+                    format!("Story-Sieg: {label} :: en: Story victory: {label}")
+                } else {
+                    format!("Koop-Story-Sieg: {label} :: en: Co-op story victory: {label}")
+                };
+                msgs.push(ServerMessage::ExperienceGained {
+                    amount: gained,
+                    total: p.progress.experience,
+                    level: p.progress.level,
+                    reason,
+                });
+                let _ = self.persist.try_send(PersistCmd::SaveProgress {
+                    account_id,
+                    progress: p.progress,
+                });
+            }
+
+            let gold_scaled = ((base_gold as f64) * rates.loot.max(0.0)).round() as u64;
+            if gold_scaled > 0 {
+                let gold_before = p.inventory.gold;
+                economy::add_gold(&mut p.inventory, gold_scaled);
+                let gold_received = p.inventory.gold - gold_before;
+                if gold_received > 0 {
+                    msgs.push(ServerMessage::ItemsReceived {
+                        items: Vec::new(),
+                        gold: gold_received,
+                        reason: format!("Koop-Beute: {label} :: en: Co-op loot: {label}"),
+                    });
+                    msgs.push(ServerMessage::Inventory(p.inventory.clone()));
+                    let _ = self.persist.try_send(PersistCmd::SaveInventory {
+                        account_id,
+                        inventory: p.inventory.clone(),
+                    });
+                }
+            }
+
+            for msg in msgs {
+                self.send(pid, msg);
+            }
+            if let Some(before) = level_before {
+                self.level_changed(pid, before);
+            }
+        }
     }
 
     /// Koop-Belohnung: `killer` sowie alle lebenden Mitspieler im Umkreis von 50 m erhalten
@@ -3730,6 +4296,38 @@ impl World {
         }
         self.players.clear();
     }
+}
+
+/// `true`, wenn ein `fx_*`-Zauber ein offensiver Kampf-/Basiszauber ist (z. B. `fx_stupefyheavy`,
+/// `fx_wandcast`, `fx_confringo`), der auf einem gespiegelten Story-Gegner Trefferschaden auslöst.
+fn is_offensive_fx_spell(spell_id: &str) -> bool {
+    let Some(rest) = spell_id.strip_prefix("fx_") else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    [
+        "stupefy",
+        "stupify",
+        "wandcast",
+        "basiccast",
+        "pewpew",
+        "confringo",
+        "incendio",
+        "diffindo",
+        "bombarda",
+        "expelliarmus",
+        "expulso",
+        "depulso",
+        "descendo",
+        "flipendo",
+        "glacius",
+        "crucio",
+        "avadakedavra",
+        "petrificus",
+        "ancientmagic",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
 }
 
 /// Wählt alle Empfänger einer Koop-Monster-Belohnung: `killer` ist immer enthalten;

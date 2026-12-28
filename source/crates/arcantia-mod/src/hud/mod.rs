@@ -172,6 +172,19 @@ pub struct PartnerStatus {
     pub relative_bearing_deg: Option<f32>,
     /// Höhenunterschied zum Partner in Metern (`+` = höher, `-` = tiefer).
     pub height_diff_m: Option<i32>,
+    /// `true`, solange der Mitspieler gerade in einer Story-Cutscene (`IN_CINEMATIC`) ist.
+    pub in_cutscene: bool,
+}
+
+/// Ein einzelner Slash-Befehlsvorschlag im kastenfreien Hogwarts-Chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashSuggestion {
+    /// Text, der beim Drücken von `Tab` in das Eingabefeld eingesetzt wird.
+    pub insert: String,
+    /// Formatiertes Befehlsschema für die Anzeige (z. B. `"/story leader <Spieler>"`).
+    pub usage: String,
+    /// Kurzbeschreibung des Befehls.
+    pub desc: String,
 }
 
 /// Kompakter Koop-Quest-Tracker im HUD (gespeist vom Server über `[QUEST] Titel || Ziel`).
@@ -206,6 +219,10 @@ pub struct Hud {
     player_name: String,
     chat: VecDeque<ChatLine>,
     input: Option<String>,
+    /// Aktuell hervorgehobener Eintrag in der `/`–Befehlsvorschlagsliste des Chats.
+    suggestion_idx: usize,
+    /// Ursprünglich getipptes Präfix während eines laufenden `Tab`/`↑`/`↓`-Blätterns.
+    tab_prefix: Option<String>,
     notifications: VecDeque<Notification>,
     players: Vec<String>,
     partners: Vec<PartnerStatus>,
@@ -242,6 +259,8 @@ impl Hud {
             player_name: String::new(),
             chat: VecDeque::new(),
             input: None,
+            suggestion_idx: 0,
+            tab_prefix: None,
             notifications: VecDeque::new(),
             players: Vec::new(),
             partners: Vec::new(),
@@ -556,6 +575,8 @@ impl Hud {
         if key == b.chat {
             if matches!(self.connection, ConnectionState::Connected) {
                 self.input = Some(String::new());
+                self.suggestion_idx = 0;
+                self.tab_prefix = None;
             } else {
                 self.notify(
                     crate::lang::t("Keine Verbindung zum Server", "Not connected to server"),
@@ -628,21 +649,70 @@ impl Hud {
     }
 
     fn on_chat_input(&mut self, event: InputEvent, now: Instant) -> Vec<HudCommand> {
-        let Some(buffer) = self.input.as_mut() else {
+        if self.input.is_none() {
             return Vec::new();
-        };
+        }
         match event {
             InputEvent::Char(c) if !c.is_control() => {
-                if buffer.chars().count() < CHAT_MAX {
+                if let Some(buffer) = self.input.as_mut()
+                    && buffer.chars().count() < CHAT_MAX
+                {
                     buffer.push(c);
+                    self.suggestion_idx = 0;
+                    self.tab_prefix = None;
                 }
             }
             InputEvent::Char(_) => {}
             InputEvent::KeyDown(Key::BACKSPACE) => {
-                buffer.pop();
+                if let Some(buffer) = self.input.as_mut() {
+                    buffer.pop();
+                    self.suggestion_idx = 0;
+                    self.tab_prefix = None;
+                }
             }
-            InputEvent::KeyDown(Key::ESCAPE) => self.input = None,
+            InputEvent::KeyDown(Key::UP) => {
+                let len = self.active_chat_suggestions().len();
+                if len > 0 {
+                    let cur = self.suggestion_idx.min(len - 1);
+                    self.suggestion_idx = (cur + len - 1) % len;
+                }
+            }
+            InputEvent::KeyDown(Key::DOWN) => {
+                let len = self.active_chat_suggestions().len();
+                if len > 0 {
+                    let cur = self.suggestion_idx.min(len - 1);
+                    self.suggestion_idx = (cur + 1) % len;
+                }
+            }
+            InputEvent::KeyDown(Key::TAB) => {
+                let current = self.input.clone().unwrap_or_default();
+                let suggestions = self.active_chat_suggestions();
+                if !suggestions.is_empty() {
+                    let mut idx = self.suggestion_idx.min(suggestions.len() - 1);
+                    if current == suggestions[idx].insert && suggestions.len() > 1 {
+                        idx = (idx + 1) % suggestions.len();
+                    }
+                    let chosen = suggestions[idx].insert.clone();
+                    if chosen.ends_with(' ') {
+                        self.tab_prefix = None;
+                        self.suggestion_idx = 0;
+                    } else {
+                        if self.tab_prefix.is_none() {
+                            self.tab_prefix = Some(current);
+                        }
+                        self.suggestion_idx = idx;
+                    }
+                    self.input = Some(chosen);
+                }
+            }
+            InputEvent::KeyDown(Key::ESCAPE) => {
+                self.input = None;
+                self.suggestion_idx = 0;
+                self.tab_prefix = None;
+            }
             InputEvent::KeyDown(Key::ENTER) => {
+                self.suggestion_idx = 0;
+                self.tab_prefix = None;
                 let text = self.input.take().unwrap_or_default();
                 if text.trim().is_empty() {
                     return Vec::new();
@@ -665,6 +735,270 @@ impl Hud {
             InputEvent::KeyDown(_) => {}
         }
         Vec::new()
+    }
+
+    fn active_chat_suggestions(&self) -> Vec<SlashSuggestion> {
+        let Some(query) = self.tab_prefix.as_deref().or(self.input.as_deref()) else {
+            return Vec::new();
+        };
+        self.chat_suggestions(query)
+    }
+
+    /// Liefert bis zu 6 passende Slash-Befehlsvorschläge (inkl. Mitspieler-Namen) für die
+    /// aktuelle Chat-Eingabe `raw_input`.
+    pub fn chat_suggestions(&self, raw_input: &str) -> Vec<SlashSuggestion> {
+        const MAX_SUGGESTIONS: usize = 6;
+
+        let trimmed_start = raw_input.trim_start();
+        if !trimmed_start.starts_with('/') {
+            return Vec::new();
+        }
+        let lower = trimmed_start.to_lowercase();
+
+        // Bekannte Spielernamen sammeln (aus `players` und `partners`, dedupliziert).
+        let mut all_names: Vec<String> = self.players.clone();
+        for p in &self.partners {
+            if !all_names.iter().any(|n| n.eq_ignore_ascii_case(&p.name)) {
+                all_names.push(p.name.clone());
+            }
+        }
+        all_names.sort_by_key(|n| n.to_lowercase());
+
+        // 1. Kontextsensitive Mitspieler-Vorschläge für Befehle mit `<Spieler>`-Argument.
+        let player_arg_ctx: Option<(&str, &str, bool, &str)> = if let Some(rest) = lower
+            .strip_prefix("/story leader ")
+            .or_else(|| lower.strip_prefix("/story leiter "))
+        {
+            let head_len = trimmed_start.len() - rest.len();
+            Some((
+                &trimmed_start[..head_len],
+                &trimmed_start[head_len..],
+                true,
+                crate::lang::t("Als Story-Gruppenleiter setzen", "Set as story party leader"),
+            ))
+        } else if let Some(rest) = lower
+            .strip_prefix("/geben ")
+            .or_else(|| lower.strip_prefix("/give "))
+        {
+            if !rest.trim_start().contains(' ') {
+                let head_len = trimmed_start.len() - rest.len();
+                Some((
+                    &trimmed_start[..head_len],
+                    &trimmed_start[head_len..],
+                    false,
+                    crate::lang::t("Gold oder Item übergeben", "Give gold or item"),
+                ))
+            } else {
+                None
+            }
+        } else if let Some(rest) = lower
+            .strip_prefix("/zusammen ")
+            .or_else(|| lower.strip_prefix("/together "))
+        {
+            if !rest.trim_start().contains(' ') {
+                let head_len = trimmed_start.len() - rest.len();
+                Some((
+                    &trimmed_start[..head_len],
+                    &trimmed_start[head_len..],
+                    false,
+                    crate::lang::t("Zu diesem Mitspieler teleportieren", "Teleport to this partner"),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((cmd_prefix, arg_raw, allow_self, desc)) = player_arg_ctx {
+            let arg_q = arg_raw.trim().to_lowercase();
+            let trailing_space = cmd_prefix.to_ascii_lowercase().starts_with("/geben")
+                || cmd_prefix.to_ascii_lowercase().starts_with("/give");
+            let mut player_hits = Vec::new();
+            for name in &all_names {
+                if !allow_self && !self.player_name.is_empty() && name.eq_ignore_ascii_case(&self.player_name) {
+                    continue;
+                }
+                if arg_q.is_empty() || name.to_lowercase().starts_with(&arg_q) {
+                    let suffix = if trailing_space { " " } else { "" };
+                    let insert = format!("{cmd_prefix}{name}{suffix}");
+                    let usage = if trailing_space {
+                        format!(
+                            "{cmd_prefix}{name} {}",
+                            crate::lang::t("<Menge> gold | <Item>", "<amount> gold | <item>")
+                        )
+                    } else {
+                        format!("{cmd_prefix}{name}")
+                    };
+                    player_hits.push(SlashSuggestion {
+                        insert,
+                        usage,
+                        desc: desc.to_owned(),
+                    });
+                    if player_hits.len() >= MAX_SUGGESTIONS {
+                        break;
+                    }
+                }
+            }
+            if !player_hits.is_empty() {
+                return player_hits;
+            }
+        }
+
+        // 2. Statischer Katalog aller Slash-Befehle (DE / EN lokalisiert).
+        let catalog: [(&str, &str, &str); 17] = [
+            (
+                "/story",
+                "/story",
+                crate::lang::t(
+                    "Status der Vanilla-Hauptstory & Gruppenleiter",
+                    "Vanilla main story status & party leader",
+                ),
+            ),
+            (
+                "/story an",
+                "/story an",
+                crate::lang::t(
+                    "Gemeinsame Vanilla-Hauptstory aktivieren",
+                    "Enable shared vanilla main story",
+                ),
+            ),
+            (
+                "/story aus",
+                "/story aus",
+                crate::lang::t(
+                    "Auf freien Koop-Modus umschalten",
+                    "Switch to free co-op mode",
+                ),
+            ),
+            (
+                "/story leader ",
+                crate::lang::t("/story leader <Spieler>", "/story leader <player>"),
+                crate::lang::t(
+                    "Gruppenleiter für die Story übergeben",
+                    "Transfer story party leadership",
+                ),
+            ),
+            (
+                "/story sync",
+                "/story sync",
+                crate::lang::t(
+                    "Missionsstand sofort neu synchronisieren",
+                    "Resynchronize mission progress now",
+                ),
+            ),
+            (
+                "/story sammeln",
+                "/story sammeln",
+                crate::lang::t(
+                    "Gruppe beim Story-Gruppenleiter sammeln (Dungeon/Mission)",
+                    "Gather party at the story leader (dungeon/mission)",
+                ),
+            ),
+            (
+                "/zusammen",
+                "/zusammen",
+                crate::lang::t(
+                    "Direkt zum Mitspieler teleportieren",
+                    "Teleport straight to your co-op partner",
+                ),
+            ),
+            (
+                "/quest",
+                "/quest",
+                crate::lang::t(
+                    "Aktuelles Koop-Quest-Kapitel anzeigen",
+                    "Show active co-op quest chapter",
+                ),
+            ),
+            (
+                "/quests",
+                "/quests",
+                crate::lang::t(
+                    "Alle 6 Koop-Kapitel auflisten",
+                    "List all 6 co-op quest chapters",
+                ),
+            ),
+            (
+                "/tpquest",
+                "/tpquest",
+                crate::lang::t(
+                    "Zum aktuellen Koop-Questziel teleportieren",
+                    "Teleport near current co-op quest goal",
+                ),
+            ),
+            (
+                "/quest weiter",
+                "/quest weiter",
+                crate::lang::t(
+                    "Aktuelles Koop-Kapitel überspringen",
+                    "Skip current co-op quest chapter",
+                ),
+            ),
+            (
+                "/quest neu",
+                "/quest neu",
+                crate::lang::t(
+                    "Koop-Questreihe ab Kapitel 1 neu starten",
+                    "Restart co-op questline from chapter 1",
+                ),
+            ),
+            (
+                "/geben ",
+                crate::lang::t(
+                    "/geben <Spieler> <Menge> gold | <Item>",
+                    "/give <player> <amount> gold | <item>",
+                ),
+                crate::lang::t(
+                    "Gold oder Gegenstände an Mitspieler geben",
+                    "Give gold or items to another player",
+                ),
+            ),
+            (
+                "/duell",
+                crate::lang::t("/duell [Spieler]", "/duel [player]"),
+                crate::lang::t(
+                    "Zum freundschaftlichen 1v1-Zauberduell fordern",
+                    "Challenge to a friendly 1v1 wizard duel",
+                ),
+            ),
+            (
+                "/duell ja",
+                "/duell ja",
+                crate::lang::t("Duell-Herausforderung annehmen", "Accept duel challenge"),
+            ),
+            (
+                "/duell nein",
+                "/duell nein",
+                crate::lang::t("Duell-Herausforderung ablehnen", "Decline duel challenge"),
+            ),
+            (
+                "/duell aufgeben",
+                "/duell aufgeben",
+                crate::lang::t("Laufendes Zauberduell abbrechen", "Forfeit active duel"),
+            ),
+        ];
+
+        let query = lower.trim_end();
+        let mut out = Vec::new();
+        for (insert, usage, desc) in catalog {
+            let ins_low = insert.trim_end().to_ascii_lowercase();
+            let usage_low = usage.to_ascii_lowercase();
+            if ins_low.starts_with(&lower)
+                || ins_low.starts_with(query)
+                || usage_low.starts_with(&lower)
+            {
+                out.push(SlashSuggestion {
+                    insert: insert.to_owned(),
+                    usage: usage.to_owned(),
+                    desc: desc.to_owned(),
+                });
+                if out.len() >= MAX_SUGGESTIONS {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     fn on_dialogue_key(&mut self, key: Key) -> Vec<HudCommand> {
@@ -1008,6 +1342,8 @@ impl Hud {
             );
             let right_label = if p_hp <= 0.01 {
                 crate::lang::t("Besiegt", "Down").to_owned()
+            } else if partner.in_cutscene {
+                crate::lang::t("Film", "Cutscene").to_owned()
             } else if let Some(m) = partner.distance_m {
                 match partner.height_diff_m {
                     Some(dz) if dz >= 4 => format!("{m} m  +{dz}m"),
@@ -1019,6 +1355,8 @@ impl Hud {
             };
             let right_color = if p_hp <= 0.01 {
                 palette::BAD
+            } else if partner.in_cutscene {
+                palette::GOLD
             } else {
                 MUTED_PARCH
             };
@@ -1278,8 +1616,10 @@ impl Hud {
                 }
             }
         }
+        let suggestions = self.active_chat_suggestions();
+        let sug_rows = suggestions.len();
         let max_rows = if open {
-            CHAT_VISIBLE_OPEN
+            CHAT_VISIBLE_OPEN.saturating_sub(sug_rows.min(4))
         } else {
             CHAT_VISIBLE_CLOSED + 2
         };
@@ -1287,7 +1627,7 @@ impl Hud {
             visual.drain(0..visual.len() - max_rows);
         }
 
-        let rows = visual.len() + usize::from(open);
+        let rows = visual.len() + sug_rows + usize::from(open);
         if rows == 0 {
             return;
         }
@@ -1295,9 +1635,44 @@ impl Hud {
         let bottom = VIRTUAL_HEIGHT - 300.0;
         let height = line_h * rows as f32;
         let top = bottom - height;
+        let chat_count = visual.len();
         for (i, spans) in visual.into_iter().enumerate() {
             let y = top + line_h * i as f32;
             f.spans(x, y, spans);
+        }
+        if !suggestions.is_empty() {
+            let selected = self.suggestion_idx.min(suggestions.len() - 1);
+            let tab_hint = crate::lang::t("  [Tab]", "  [Tab]");
+            for (si, sug) in suggestions.iter().enumerate() {
+                let y = top + line_h * (chat_count + si) as f32;
+                let is_sel = si == selected;
+                let cmd_color = if is_sel {
+                    palette::GOLD
+                } else {
+                    palette::SUBTITLE_NAME.with_alpha(0.74)
+                };
+                let desc_color = if is_sel {
+                    palette::SUBTITLE_TEXT
+                } else {
+                    palette::SUBTITLE_TEXT.with_alpha(0.62)
+                };
+                let marker = if is_sel { "▸ " } else { "  " };
+                let tail = if is_sel { tab_hint } else { "" };
+                f.spans(
+                    x,
+                    y,
+                    vec![
+                        (
+                            format!("{marker}{}", sug.usage),
+                            TextStyle::subtitle(font - 1.0, cmd_color),
+                        ),
+                        (
+                            format!("  — {}{tail}", sug.desc),
+                            TextStyle::subtitle(font - 1.0, desc_color),
+                        ),
+                    ],
+                );
+            }
         }
         if let Some(input) = &self.input {
             let y = top + line_h * (rows - 1) as f32 + 4.0;
@@ -2103,6 +2478,7 @@ mod tests {
                 distance_m: Some(18),
                 relative_bearing_deg: Some(25.0),
                 height_diff_m: Some(6),
+                in_cutscene: false,
             },
             PartnerStatus {
                 name: "Bram".into(),
@@ -2110,6 +2486,7 @@ mod tests {
                 distance_m: Some(5),
                 relative_bearing_deg: Some(-120.0),
                 height_diff_m: Some(0),
+                in_cutscene: false,
             },
         ]);
         h.set_quest("Kapitel 3: Wölfe", "Besiegt Schattenwölfe (1/3)");
@@ -2136,5 +2513,49 @@ mod tests {
         assert!((relative_bearing_deg(origin, 0.0, Vec3::new(-500.0, 0.0, 0.0)).abs() - 180.0).abs() < 0.01);
         // Blick nach +Y (yaw=90): +Y liegt jetzt direkt vor uns (0°).
         assert!(relative_bearing_deg(origin, 90.0, Vec3::new(0.0, 500.0, 0.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn slash_command_suggestions_and_tab_completion_work() {
+        let now = Instant::now();
+        let mut h = hud();
+        h.set_player_name("Gamecard");
+        h.set_players(vec!["Gamecard".into(), "Anna".into(), "Sebastian".into()]);
+
+        // Chat öffnen und `/s` tippen -> `/story` und alle Unterbefehle werden vorgeschlagen.
+        h.on_input(InputEvent::KeyDown(Key::ENTER), now);
+        h.on_input(InputEvent::Char('/'), now);
+        h.on_input(InputEvent::Char('s'), now);
+        assert_eq!(h.chat_input(), Some("/s"));
+
+        let sugs = h.chat_suggestions("/s");
+        assert!(sugs.len() >= 5, "{sugs:?}");
+        assert_eq!(sugs[0].insert, "/story");
+        assert_eq!(sugs[1].insert, "/story an");
+        assert_eq!(sugs[2].insert, "/story aus");
+        assert_eq!(sugs[3].insert, "/story leader ");
+        assert_eq!(sugs[4].insert, "/story sync");
+
+        // Im gerenderten Frame erscheint der markierte Vorschlag mit `[Tab]`.
+        let rendered = texts(&h.frame(now));
+        assert!(rendered.iter().any(|t| t.contains("▸ /story")), "{rendered:?}");
+        assert!(rendered.iter().any(|t| t.contains("[Tab]")), "{rendered:?}");
+
+        // 1x Tab -> vervollständigt auf `/story`; nochmal Tab -> blättert auf `/story an`.
+        h.on_input(InputEvent::KeyDown(Key::TAB), now);
+        assert_eq!(h.chat_input(), Some("/story"));
+        h.on_input(InputEvent::KeyDown(Key::TAB), now);
+        assert_eq!(h.chat_input(), Some("/story an"));
+
+        // Pfeil runter bis `/story leader ` (2 Schritte) + Tab -> klappt Mitspieler-Vorschläge auf!
+        h.on_input(InputEvent::KeyDown(Key::DOWN), now); // /story aus
+        h.on_input(InputEvent::KeyDown(Key::DOWN), now); // /story leader
+        h.on_input(InputEvent::KeyDown(Key::TAB), now);
+        assert_eq!(h.chat_input(), Some("/story leader "));
+
+        // `A` tippen + Tab -> vervollständigt direkt auf `/story leader Anna`!
+        h.on_input(InputEvent::Char('A'), now);
+        h.on_input(InputEvent::KeyDown(Key::TAB), now);
+        assert_eq!(h.chat_input(), Some("/story leader Anna"));
     }
 }

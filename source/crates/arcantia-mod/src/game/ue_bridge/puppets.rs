@@ -279,6 +279,10 @@ enum Op {
         location: Vec3,
         yaw: f32,
     },
+    SetActorsHidden {
+        actors: Vec<ObjectPtr>,
+        hidden: bool,
+    },
 }
 
 impl Op {
@@ -290,7 +294,8 @@ impl Op {
             | Op::Outfit { .. }
             | Op::Health { .. }
             | Op::LoadHumanIdle { .. }
-            | Op::LoadHumanCast { .. } => 1,
+            | Op::LoadHumanCast { .. }
+            | Op::SetActorsHidden { .. } => 1,
             Op::Spawn { .. }
             | Op::SpawnBroom { .. }
             | Op::SpawnMount { .. }
@@ -463,6 +468,8 @@ pub(super) struct Puppets {
     bodies: Vec<Body>,
     puppet_class: String,
     collision: bool,
+    /// `true`, solange alle Remote-Puppets wegen einer laufenden lokalen Cutscene ausgeblendet sind.
+    cinematic_hidden: bool,
 }
 
 impl Puppets {
@@ -519,6 +526,32 @@ impl Puppets {
             bodies: Vec::new(),
             puppet_class,
             collision,
+            cinematic_hidden: false,
+        }
+    }
+
+    /// Blendet während einer lokalen Story-Cutscene (`ABiped_Player::InCinematic`) sämtliche
+    /// Remote-Spieler-Puppets, Host-NPC-Puppets, Besen, 3D-Reittiere und Zauberstäbe vorübergehend
+    /// aus, damit niemand mitten durch die Kamerafahrt läuft — und blendet sie danach sofort wieder ein.
+    pub fn set_cinematic_hidden(&mut self, hidden: bool) {
+        if self.cinematic_hidden == hidden {
+            return;
+        }
+        self.cinematic_hidden = hidden;
+        let mut actors: Vec<ObjectPtr> = self
+            .registry
+            .actors()
+            .map(|(_, a)| a as ObjectPtr)
+            .collect();
+        actors.extend(self.player_brooms.values().copied());
+        actors.extend(self.player_mounts.values().map(|(m, _, _)| *m));
+        for &(wand_ptr, _, wand_normally_hidden) in self.player_wands.values() {
+            if hidden || !wand_normally_hidden {
+                actors.push(wand_ptr);
+            }
+        }
+        if !actors.is_empty() {
+            self.ops.push(Op::SetActorsHidden { actors, hidden });
         }
     }
 
@@ -2387,6 +2420,11 @@ fn execute(
                     && let Err(e) = calls::set_health_now(engine, actor, fraction)
                 {
                     debug!("vida do boneco: {e:#}");
+                }
+            }
+            Op::SetActorsHidden { actors, hidden } => {
+                for a in actors {
+                    let _ = calls::set_actor_hidden_now(engine, a, hidden);
                 }
             }
             Op::Look { key, actor, dress } => {

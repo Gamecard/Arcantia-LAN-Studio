@@ -1,31 +1,31 @@
 # Arcantia LAN Studio
 
-Native Rust/Tauri LAN Launcher & gepatchte [Arcantia](https://github.com/LeoTKBR/arcantia)-Multiplayer-Edition für *Hogwarts Legacy* (Linux-Host via Steam/Proton & Windows-Client im lokalen Netzwerk).
+Nativer Rust/Tauri-2-Desktop-Launcher & erweiterte Koop-/LAN-Multiplayer-Edition von [Arcantia](https://github.com/LeoTKBR/arcantia) für *Hogwarts Legacy* (Linux-Host via Steam/Proton & Windows-/Linux-Clients im lokalen Netzwerk).
 
 > Basiert auf **Arcantia** von [LeoTKBR/arcantia](https://github.com/LeoTKBR/arcantia) (Dual-Lizenz: MIT / Apache-2.0 — siehe `source/LICENSE-MIT` und `source/LICENSE-APACHE`).
 
-## Highlights & Verbesserungen
+## Highlights (Stand `v1.5.0`, Protokoll `v11`)
 
-- **Nativer Rust/Tauri Studio-Launcher (Linux & Windows)** (`studio-launcher/`)
-  - Vollständig zweisprachig (**Deutsch & Englisch**) inkl. dynamischer Übersetzung aller Server-Logs & Fehlermeldungen
-  - Integrierte LAN-Server-Steuerung (Start/Stopp, LAN-Adresse, TLS-Fingerprint, Live-Log)
-  - **Passwort speichern** pro Server (unter Linux automatisch mit `0600`-Rechten)
-  - **Spieler- & Charakter-Stats-Editor (Live):** Gold, XP und Stufe aller Accounts direkt live im laufenden Spiel & dauerhaft in MySQL ändern; Charaktere zurücksetzen oder Accounts löschen (rein lokale Admin-API auf `127.0.0.1:7779`)
-- **Gepatchte `arcantia_mod.dll` & `arcantia-server` (Protokoll v7)** (`source/`)
-  - **Monster-Animationen gefixt:** Eigener Animations-Cache (`PLAYING`) gegen ständiges Neustarten im 1. Frame in der Shipping-Version + getrennte Clip-Zuordnung pro Monster-Archetype (z. B. `BP_Troll_Forest_C` nutzt `Trl_*` statt `Hu_BM_*`)
-  - **Spieler-Stimme gefixt:** Setzt `Phoenix.AvaAudioGameplayStatics.SetPlayerGenderVoice` beim Laden des Charakters, damit weibliche Charaktere nach einem Neustart ihre weibliche Stimme behalten
-  - **Automatische Zauber-Slot-Speicherung:** Merkt sich alle 4 Zaubersets × 4 Slots pro Server & Charakter lokal (`spell_slots.json`) und stellt sie beim nächsten Beitritt wieder her
-  - **HUD-Flacker-Fix:** Thread-lokaler Frame-Cache in `overlay.rs` gegen Leer-Frames bei 120–240 Hz
-  - **`Esc` / Einstellungsmenü-Fix:** Setzt `SetInFrontendLevel(false)`, `SetInPreGameplayState(false)` und `SetTempPauseLock(false)` zurück; zusätzlich öffnet `F9` das Handbuch-/Einstellungsmenü direkt
-  - **Hogsmeade-Crash-Fix & Host-gespiegelter LAN-NPC-Sync (Proto v7):** Bis zu 32 laufende Welt-NPCs vom Host-PC werden live an Mitspieler im LAN gespiegelt
-  - **Nativer Steam/Proton-Wrapper (`steam-wrapper.sh`)** ohne `cmd.exe`/`.bat`-Fenster
+- **Vanilla-Story-Koop (Stufen 1–3) & Freier Koop-Modus (`/story`)**
+  - **Gemeinsame Haupt- & Nebenstory:** Gruppenleiter-Missions-Synchronisation (`MissionManager`, Voraussetzungs-Locks, Story-Stats, Fokus-Quest & goldener Wegweiser) + selektiver SQLite-GameDB-Story-Merger für später beitretende Mitspieler unter Erhalt des eigenen Charakters, Hauses und Outfits.
+  - **Gemeinsame Story-Kämpfe & Rätsel:** Gespiegelte `Enemy_Character`-Story-Gegner mit echten Lebenspunkten, Lebensbalken und Schadens-Weiterleitung an den Gruppenleiter (`EncounterTracker`-kompatibel + Koop-XP/Gold) sowie `Hermes`-Rätsel-/Schalter-Synchronisation.
+  - **Cutscene- & Dungeon-Koordination:** Automatisches Ausblenden von Puppets während Zwischensequenzen (`IN_CINEMATIC`), Welt-`SceneRig`-Synchronisation und automatischer Gruppen-Nachzug in Story-Dungeons (inkl. `/story sammeln`).
+- **Vollständige Server-DB-Persistenz & Live-Synchronisation**
+  - Speichert Aussehen, Geschlecht & Wwise-Stimme, Kleidung/Transmog/Kapuze, alle 4×4 Zaubersets sowie den komprimierten In-Memory-Spielstand zentral in der Server-Datenbank, ohne lokale Einzelspieler-Spielstände zu überschreiben.
+  - 60-Hz-Bewegungs- & Zauber-Sync (O(1)-VFX-Index, asynchrones Zauber-Preloading), Welt-Türen & Alohomora-Schlösser, Besenflug, 3D-Reittiere (`Hippogreif`, `Thestral`, `Graphorn`), Ausweichen/`ShadowBlink`, Schleichen, `/geben` & `/duell`.
+  - In-Game-Chat mit Slash-Befehlsvorschlägen & `Tab`-Autovervollständigung.
+- **Nativer Studio-Launcher (Tauri 2, Linux & Windows)** (`studio-launcher/`)
+  - Mehrsprachig (**DE, EN, FR, ES, PT, IT** + erweiterbar über `locales/`).
+  - Integrierte 1-Klick-LAN-Server-Steuerung, Account- & Charakterverwaltung, Live-Stats-Editor (`127.0.0.1:7779`), TOFU-TLS-Pinning und automatischer GitHub-Release-Updater.
 
 ## Projektstruktur
 
-- `studio-launcher/` – Tauri-Desktop-Launcher (Rust + HTML/CSS/JS) & Windows-DLL-Injector
-- `source/` – Arcantia Rust-Workspace (`arcantia-mod`, `arcantia-server`, `arcantia-protocol`, `arcantia-sdk`, `arcantia-launcher`)
-- `server/content/` & `server/mapa/` – Deutsch übersetzte Beispiel-Inhalte (Kreaturen, NPCs, Items, Zauber, Spawns)
-- `LAN-ANLEITUNG.md` – Einrichtung für Linux-Host & Windows-Client im LAN
+- `studio-launcher/` – Tauri-2-Desktop-Launcher (Rust + HTML/CSS/JS) & Windows-DLL-Injector
+- `source/` – Rust-Workspace (`arcantia-mod`, `arcantia-server`, `arcantia-protocol`, `arcantia-net`, `arcantia-sdk`)
+- `server/content/`, `server/mapa/` & `server/mods/` – Mehrsprachige Welt-Inhalte, Karte & Koop-Questreihe
+- `locales/` – Sprachpakete für Launcher & HUD
+- `LAN-ANLEITUNG.md` – Einrichtungsanleitung für Linux-Host & Windows-Clients im LAN
+- `AGENTS.md` – Technische Architektur- & Build-Referenz
 
 ## Lizenz
 

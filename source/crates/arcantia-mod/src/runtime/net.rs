@@ -174,6 +174,48 @@ impl NetClient {
         }
     }
 
+    /// Meldet geänderte Lebenspunkte oder den Tod gespiegelter Story-Gegner vom Gruppenleiter (v11).
+    pub fn update_host_npc_vitals(&self, vitals: Vec<arcantia_protocol::HostNpcVitals>) {
+        if vitals.is_empty() {
+            return;
+        }
+        for chunk in vitals.chunks(arcantia_protocol::HOST_NPC_VITALS_BATCH_MAX) {
+            let batch = chunk.to_vec();
+            match validate::host_npc_vitals(&batch) {
+                Ok(()) => self.control(ClientMessage::UpdateHostNpcVitals(batch)),
+                Err(why) => warn!(%why, "HostNpcVitals ungültig, nicht gesendet"),
+            }
+        }
+    }
+
+    /// Sendet ein lokal ausgelöstes `Hermes`-Rätsel-/Trigger-Event an den Server (v11).
+    pub fn report_hermes_event(&self, event: arcantia_protocol::HermesEvent) {
+        match validate::hermes_event(&event) {
+            Ok(()) => self.control(ClientMessage::ReportHermesEvent(event)),
+            Err(why) => warn!(%why, "HermesEvent ungültig, nicht gesendet"),
+        }
+    }
+
+    /// Sendet ein lokal ausgelöstes Welt-`SceneRigEvent` an den Server (v11 Stufe 3).
+    pub fn report_scenerig(&self, event: arcantia_protocol::SceneRigEvent) {
+        match validate::scenerig_event(&event) {
+            Ok(()) => self.control(ClientMessage::ReportSceneRig(event)),
+            Err(why) => warn!(%why, "SceneRigEvent ungültig, nicht gesendet"),
+        }
+    }
+
+    /// Meldet einen Persistent-Level-/Dungeon-Wechsel vom Gruppenleiter an den Server (v11 Stufe 3).
+    pub fn report_level_change(&self, level_name: String, position: arcantia_protocol::Vec3, yaw: f32) {
+        match validate::level_change(&level_name, position, yaw) {
+            Ok(()) => self.control(ClientMessage::ReportLevelChange {
+                level_name,
+                position,
+                yaw,
+            }),
+            Err(why) => warn!(%why, "LevelChange ungültig, nicht gesendet"),
+        }
+    }
+
     /// Sendet einen zlib-komprimierten Vollspielstand in 64-KiB-Chunks an die Server-DB (v9).
     pub fn send_game_state(&self, transfer_id: u32, compressed: Vec<u8>, sha256: [u8; 32]) {
         use arcantia_protocol::{GAME_STATE_CHUNK_MAX, GAME_STATE_MAX_BYTES};

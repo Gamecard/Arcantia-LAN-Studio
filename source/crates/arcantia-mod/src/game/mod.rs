@@ -41,12 +41,13 @@ pub struct MovementSample {
     pub velocity: Vec3,
 }
 
-/// Änderungen der vom Host-PC gespiegelten Welt-NPCs für diesen Tick (v7).
+/// Änderungen der vom Host-PC gespiegelten Welt-NPCs & Story-Gegner für diesen Tick (v7/v11).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostNpcDelta {
     pub spawned: Vec<EntityInfo>,
     pub despawned: Vec<EntityId>,
     pub states: Vec<EntityState>,
+    pub vitals: Vec<arcantia_protocol::HostNpcVitals>,
 }
 
 /// Acesso ao jogo. Tudo que é novo tem implementação padrão "sem efeito" para as pontes
@@ -222,6 +223,38 @@ pub trait GameBridge {
     /// Reiht ein vom Gruppenleiter empfangenes [`arcantia_protocol::StoryDelta`] zur Anwendung auf
     /// der Game-Thread ein.
     fn apply_story_delta(&mut self, _delta: arcantia_protocol::StoryDelta) {}
+
+    /// Wendet auf dem Gruppenleiter-PC den Zauberschaden eines Mitspielers auf dem echten
+    /// UE4-Story-Gegner (`entity`) an (v11).
+    fn apply_host_npc_damage(&mut self, _entity: EntityId, _amount: f32, _spell_effect: &str) {}
+
+    /// Liest im `VanillaStory`-Modus lokal ausgelöste `Hermes`-Rätsel-/Skript-Events aus (v11).
+    fn poll_hermes_events(&mut self) -> Vec<arcantia_protocol::HermesEvent> {
+        Vec::new()
+    }
+
+    /// Reiht ein vom Server empfangenes [`arcantia_protocol::HermesEvent`] zum Nachspielen mit
+    /// aktivem Loop-Schutz auf der Game-Thread ein (v11).
+    fn trigger_hermes_event(&mut self, _event: arcantia_protocol::HermesEvent) {}
+
+    /// Liest im `VanillaStory`-Modus lokal ausgelöste Welt-`SceneRigEvent`s aus (Stufe 3).
+    fn poll_scenerig_events(&mut self) -> Vec<arcantia_protocol::SceneRigEvent> {
+        Vec::new()
+    }
+
+    /// Reiht ein vom Server empfangenes Welt-[`arcantia_protocol::SceneRigEvent`] ein (Stufe 3).
+    fn trigger_scenerig_event(&mut self, _event: arcantia_protocol::SceneRigEvent) {}
+
+    /// Prüft auf dem Gruppenleiter alle ~2 s, ob das geladene Persistent-Level gewechselt hat (Stufe 3).
+    fn poll_level_change(&mut self) -> Option<(String, Vec3, f32)> {
+        None
+    }
+
+    /// Zieht einen Mitspieler in ein anderes Story-Persistent-Level (bzw. Dungeon-Koordinaten) nach (Stufe 3).
+    fn change_story_level(&mut self, level_name: &str, position: Vec3, yaw: f32) {
+        let _ = level_name;
+        let _ = self.teleport_local(position, yaw);
+    }
 
     /// Exportiert den aktuellen In-Memory-Spielstand (`GameDBSave`, komprimiert mit zlib) für
     /// die Speicherung in der Server-Datenbank (v9).

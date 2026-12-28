@@ -3950,3 +3950,397 @@ fn actor_location_now(engine: &Engine, actor: ObjectPtr) -> Option<Vec3> {
     let v = f.get::<FVector>("ReturnValue").ok()?;
     Some(Vec3::new(v.x, v.y, v.z))
 }
+
+// ---------------------------------------------------------------------------
+// v11: Vanilla-Story-Koop Stufe 2 (Story-Gegner-Erkennung, Vitals & Echt-Schaden)
+// ---------------------------------------------------------------------------
+
+const ENEMY_CHARACTER_CLASS: &str = "Phoenix.Enemy_Character";
+const BIPED_CHARACTER_CLASS: &str = "Phoenix.Biped_Character";
+
+const ENEMY_IS_COMPANION: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.Enemy_Character.IsCompanion",
+    owner: ENEMY_CHARACTER_CLASS,
+    name: "IsCompanion",
+    signature: "bool IsCompanion()",
+    flags: "Final|Native|Public|BlueprintCallable|BlueprintPure|Const",
+};
+
+const ENEMY_IS_COMBAT_OPPONENT: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.Enemy_Character.IsCombatOpponent",
+    owner: ENEMY_CHARACTER_CLASS,
+    name: "IsCombatOpponent",
+    signature: "bool IsCombatOpponent()",
+    flags: "Final|Native|Public|BlueprintCallable|BlueprintPure|Const",
+};
+
+const ENEMY_IS_DUEL_OPPONENT: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.Enemy_Character.IsDuelOpponent",
+    owner: ENEMY_CHARACTER_CLASS,
+    name: "IsDuelOpponent",
+    signature: "bool IsDuelOpponent()",
+    flags: "Final|Native|Public|BlueprintCallable|BlueprintPure|Const",
+};
+
+const ENEMY_IS_AGGRESSOR: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.Enemy_Character.IsAggressor",
+    owner: ENEMY_CHARACTER_CLASS,
+    name: "IsAggressor",
+    signature: "bool IsAggressor()",
+    flags: "Final|Native|Public|BlueprintCallable|BlueprintPure|Const",
+};
+
+const OBJ_STATE_GET_HEALTH: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.ObjectStateInfo.GetHealth",
+    owner: "Phoenix.ObjectStateInfo",
+    name: "GetHealth",
+    signature: "float GetHealth()",
+    flags: "Final|Native|Public|BlueprintCallable|BlueprintPure|Const",
+};
+
+const OBJ_STATE_IS_DEAD: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.ObjectStateInfo.IsDead",
+    owner: "Phoenix.ObjectStateInfo",
+    name: "IsDead",
+    signature: "bool IsDead()",
+    flags: "Final|Native|Public|BlueprintCallable|BlueprintPure|Const",
+};
+
+const OBJ_STATE_ADJUST_HEALTH: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.ObjectStateInfo.AdjustHealth",
+    owner: "Phoenix.ObjectStateInfo",
+    name: "AdjustHealth",
+    signature: "bool AdjustHealth(float change, bool bIndicateHUD)",
+    flags: "Native|Public|BlueprintCallable",
+};
+
+const BIPED_ADJUST_HEALTH: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Phoenix.Biped_Character.AdjustHealth",
+    owner: BIPED_CHARACTER_CLASS,
+    name: "AdjustHealth",
+    signature: "bool AdjustHealth(float change, bool bDontKill)",
+    flags: "Final|Native|Public|BlueprintCallable",
+};
+
+#[derive(Debug, Clone)]
+pub(super) struct HostCombatInfo {
+    pub hostile: bool,
+    pub dead: bool,
+    pub vitals: arcantia_protocol::Vitals,
+    pub display_name: String,
+}
+
+fn invoke_bool_0(engine: &Engine, target: ObjectPtr, func: &arcantia_sdk::FunctionRef) -> bool {
+    let Ok(mut f) = engine.frame(func) else {
+        return false;
+    };
+    // SAFETY: Game-Thread, `target` vom Aufrufer auf `is_live` + passende Klasse geprüft.
+    unsafe { engine.invoke(target, &mut f) };
+    f.get_bool("ReturnValue").unwrap_or(false)
+}
+
+fn read_state_vitals_now(
+    engine: &Engine,
+    state_info: ObjectPtr,
+) -> Option<(bool, arcantia_protocol::Vitals)> {
+    if state_info == 0 || !engine.is_live(state_info) {
+        return None;
+    }
+    let dead = invoke_bool_0(engine, state_info, &OBJ_STATE_IS_DEAD);
+    let mut f_max = engine
+        .frame(&phoenix::object_state_info::functions::GET_MAX_HEALTH)
+        .ok()?;
+    let mut f_cur = engine.frame(&OBJ_STATE_GET_HEALTH).ok()?;
+    // SAFETY: Game-Thread, `state_info` geprüft live.
+    unsafe {
+        engine.invoke(state_info, &mut f_max);
+        engine.invoke(state_info, &mut f_cur);
+    }
+    let max_hp: f32 = f_max.get("ReturnValue").ok()?;
+    let cur_hp: f32 = f_cur.get("ReturnValue").ok()?;
+    if !max_hp.is_finite() || max_hp <= 0.0 || !cur_hp.is_finite() {
+        return None;
+    }
+    let clean_max = max_hp.clamp(1.0, 5_000_000.0);
+    let clean_cur = if dead || cur_hp <= 0.0 {
+        0.0
+    } else {
+        cur_hp.clamp(0.0, clean_max)
+    };
+    Some((
+        dead || clean_cur <= 0.0,
+        arcantia_protocol::Vitals {
+            health: clean_cur,
+            max_health: clean_max,
+        },
+    ))
+}
+
+fn is_hostile_enemy_archetype(class_short: &str) -> bool {
+    let lower = class_short.to_ascii_lowercase();
+    [
+        "goblin",
+        "loyalist",
+        "poacher",
+        "ashwinder",
+        "darkwizard",
+        "dugbog",
+        "spider",
+        "acromantula",
+        "troll",
+        "inferi",
+        "wolf",
+        "mongrel",
+        "animagus",
+        "pensieve",
+        "sentinel",
+        "protector",
+        "guardian",
+        "mannequin",
+        "dummy",
+        "harlow",
+        "rookwood",
+        "ranrok",
+        "enemy",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
+fn friendly_enemy_label(class_short: &str) -> String {
+    let lower = class_short.to_ascii_lowercase();
+    if lower.contains("troll") {
+        "Troll :: en: Troll".into()
+    } else if lower.contains("goblin") || lower.contains("loyalist") || lower.contains("ranrok") {
+        "Kobold :: en: Goblin".into()
+    } else if lower.contains("spider") || lower.contains("acromantula") {
+        "Spinne :: en: Spider".into()
+    } else if lower.contains("dugbog") {
+        "Sumpfkratzer :: en: Dugbog".into()
+    } else if lower.contains("inferi") {
+        "Inferius :: en: Inferius".into()
+    } else if lower.contains("wolf") || lower.contains("mongrel") {
+        "Straßenköter :: en: Dark Mongrel".into()
+    } else if lower.contains("pensieve") || lower.contains("sentinel") || lower.contains("guardian")
+    {
+        "Denkarium-Wächter :: en: Pensieve Guardian".into()
+    } else if lower.contains("poacher")
+        || lower.contains("ashwinder")
+        || lower.contains("darkwizard")
+        || lower.contains("animagus")
+    {
+        "Schwarzer Magier :: en: Dark Wizard".into()
+    } else if lower.contains("dummy") || lower.contains("mannequin") {
+        "Übungspuppe :: en: Training Dummy".into()
+    } else {
+        "Gegner :: en: Opponent".into()
+    }
+}
+
+/// Prüft auf der Game-Thread, ob ein gescannter `ACharacter` ein angreifbarer Story-/Welt-Gegner
+/// (`Phoenix.Enemy_Character`, kein Begleiter außer im Duell-Club) ist, und liest seine `Vitals`.
+pub(super) fn inspect_host_npc_combat_now(
+    engine: &Engine,
+    actor: ObjectPtr,
+    class_short: &str,
+) -> Option<HostCombatInfo> {
+    if !engine.is_live(actor) {
+        return None;
+    }
+    let enemy_class = engine.find_class(ENEMY_CHARACTER_CLASS)?;
+    // SAFETY: `actor` geprüft live, `enemy_class` aus GObjects.
+    if !unsafe { engine.is_a(actor, enemy_class) } {
+        return None;
+    }
+    let is_companion = invoke_bool_0(engine, actor, &ENEMY_IS_COMPANION);
+    let is_duel = invoke_bool_0(engine, actor, &ENEMY_IS_DUEL_OPPONENT);
+    // Story-Begleiter (Sebastian, Natsai, Poppy ...) sind außer in „Gekreuzte Stäbe"-Duellen
+    // niemals feindliche Ziele für Mitspieler!
+    if is_companion && !is_duel {
+        return None;
+    }
+    let info = state_info_now(engine, actor).ok().unwrap_or(0);
+    let (dead, vitals) = read_state_vitals_now(engine, info)?;
+    let in_combat = is_duel
+        || invoke_bool_0(engine, actor, &ENEMY_IS_COMBAT_OPPONENT)
+        || invoke_bool_0(engine, actor, &ENEMY_IS_AGGRESSOR)
+        || is_hostile_enemy_archetype(class_short);
+    if !in_combat {
+        return None;
+    }
+    let display_name = if is_duel {
+        "Duellant :: en: Duelist".into()
+    } else {
+        friendly_enemy_label(class_short)
+    };
+    Some(HostCombatInfo {
+        hostile: true,
+        dead,
+        vitals,
+        display_name,
+    })
+}
+
+/// Liest auf der Game-Thread für alle aktiv getrackten Story-Gegner die aktuellen `Vitals`.
+pub(super) fn read_host_npc_vitals_batch_now(
+    engine: &Engine,
+    batch: &[(arcantia_protocol::EntityId, ObjectPtr, (u32, u32))],
+) -> Vec<arcantia_protocol::HostNpcVitals> {
+    let mut out = Vec::with_capacity(batch.len());
+    for &(entity, actor, expected_name) in batch {
+        if !engine.is_live(actor) || object_name(actor) != Some(expected_name) {
+            out.push(arcantia_protocol::HostNpcVitals {
+                entity,
+                vitals: arcantia_protocol::Vitals {
+                    health: 0.0,
+                    max_health: 100.0,
+                },
+            });
+            continue;
+        }
+        let info = state_info_now(engine, actor).ok().unwrap_or(0);
+        if let Some((_, vitals)) = read_state_vitals_now(engine, info) {
+            out.push(arcantia_protocol::HostNpcVitals { entity, vitals });
+        }
+    }
+    out
+}
+
+/// Wendet auf dem Gruppenleiter-PC den Zauberschaden eines Mitspielers echt auf den lebenden
+/// UE4-Story-Gegner an (`Biped_Character::AdjustHealth` / `ObjectStateInfo::AdjustHealth` +
+/// `ANPC_Character::Kill` bei `<= 0` HP), damit `EncounterTracker` den Kampf-Fortschritt zählt.
+pub(super) fn apply_host_npc_damage_now(
+    engine: &Engine,
+    actor: ObjectPtr,
+    expected_name: (u32, u32),
+    amount: f32,
+) -> Result<Option<arcantia_protocol::Vitals>> {
+    if in_fast_travel_window() || !amount.is_finite() || amount <= 0.0 {
+        return Ok(None);
+    }
+    if !engine.is_live(actor) || object_name(actor) != Some(expected_name) {
+        return Ok(None);
+    }
+    let Some(enemy_class) = engine.find_class(ENEMY_CHARACTER_CLASS) else {
+        return Ok(None);
+    };
+    // SAFETY: `actor` geprüft live mit identischem FName.
+    if !unsafe { engine.is_a(actor, enemy_class) } {
+        return Ok(None);
+    }
+    let is_companion = invoke_bool_0(engine, actor, &ENEMY_IS_COMPANION);
+    let is_duel = invoke_bool_0(engine, actor, &ENEMY_IS_DUEL_OPPONENT);
+    if is_companion && !is_duel {
+        return Ok(None);
+    }
+
+    let info = state_info_now(engine, actor)?;
+    let Some((already_dead, before)) = read_state_vitals_now(engine, info) else {
+        return Ok(None);
+    };
+    if already_dead {
+        return Ok(Some(before));
+    }
+
+    let delta = -amount.abs();
+    let is_biped = engine
+        .find_class(BIPED_CHARACTER_CLASS)
+        // SAFETY: `actor` geprüft live.
+        .is_some_and(|cls| unsafe { engine.is_a(actor, cls) });
+
+    if is_biped
+        && let Ok(mut adj) = engine.frame(&BIPED_ADJUST_HEALTH)
+        && adj.set("change", delta).is_ok()
+        && adj.set_bool("bDontKill", is_duel && is_companion).is_ok()
+    {
+        // SAFETY: Game-Thread, `actor` ist lebender `ABiped_Character`.
+        unsafe { engine.invoke(actor, &mut adj) };
+    } else if let Ok(mut adj) = engine.frame(&OBJ_STATE_ADJUST_HEALTH)
+        && adj.set("change", delta).is_ok()
+        && adj.set_bool("bIndicateHUD", true).is_ok()
+    {
+        // SAFETY: Game-Thread, `info` ist lebendes `UObjectStateInfo`.
+        unsafe { engine.invoke(info, &mut adj) };
+    }
+
+    let (mut after_dead, mut after_vitals) =
+        read_state_vitals_now(engine, info).unwrap_or((false, before));
+
+    // Falls der Treffer tödlich war (`before.health <= amount`) und der Gegner nicht in einem
+    // nicht-tödlichen Begleiter-Duell steckt, `ANPC_Character::Kill()` nachziehen, falls `IsDead`
+    // noch nicht umgesprungen ist — so erkennt `EncounterTracker` den Wellen-Kill garantiert.
+    if !(is_duel && is_companion)
+        && (after_vitals.health <= 0.05 || (before.health <= amount && after_vitals.health < 1.0))
+        && !after_dead
+    {
+        let _ = kill_now(engine, actor, false);
+        after_dead = true;
+        after_vitals.health = 0.0;
+    }
+
+    debug!(
+        before_hp = before.health,
+        after_hp = after_vitals.health,
+        max_hp = after_vitals.max_health,
+        amount,
+        after_dead,
+        "Koop-Mitspieler-Schaden auf Story-Gegner angewendet"
+    );
+    Ok(Some(after_vitals))
+}
+
+// ---------------------------------------------------------------------------
+// v11 Stufe 3: Persistent-Level-Erkennung & Story-Dungeon-Levelwechsel
+// ---------------------------------------------------------------------------
+
+const GAMEPLAY_GET_CURRENT_LEVEL_NAME: arcantia_sdk::FunctionRef = arcantia_sdk::FunctionRef {
+    full_name: "Function Engine.GameplayStatics.GetCurrentLevelName",
+    owner: "Engine.GameplayStatics",
+    name: "GetCurrentLevelName",
+    signature: "struct FString GetCurrentLevelName(struct UObject* WorldContextObject, bool bRemovePrefixString)",
+    flags: "Final|Native|Static|Public|BlueprintCallable",
+};
+
+/// Liest auf der Game-Thread den Kurznamen des aktuell geladenen Persistent-Levels (z. B. `"Overland"`).
+pub(super) fn current_level_name_now(engine: &Engine, world_context: ObjectPtr) -> Option<String> {
+    if in_fast_travel_window() || world_context == 0 || !engine.is_live(world_context) {
+        return None;
+    }
+    let gs_cdo = cdo(engine, engine::gameplay_statics::FULL_NAME).ok()?;
+    let mut f = engine.frame(&GAMEPLAY_GET_CURRENT_LEVEL_NAME).ok()?;
+    f.set("WorldContextObject", world_context).ok()?;
+    f.set_bool("bRemovePrefixString", true).ok()?;
+    // SAFETY: Game-Thread, `gs_cdo` und `world_context` geprüft live; wir geben den von UE4
+    // zurückgegebenen `FString` nicht manuell frei, da `GetCurrentLevelName` nur alle 2 s auf
+    // dem Gruppenleiter mit kleinem Namen (~8–24 Bytes) läuft.
+    unsafe { engine.invoke(gs_cdo, &mut f) };
+    let arr: RawArray = f.get("ReturnValue").ok()?;
+    let name = read_fstring(arr).trim().to_owned();
+    (!name.is_empty() && name != "None").then_some(name)
+}
+
+/// Öffnet auf einem Mitspieler im `VanillaStory`-Modus ein anderes Persistent-Level (z. B. falls
+/// eine Story-Mission per `PhoenixOpenLevel` das Hauptlevel gewechselt hat).
+pub(super) fn open_story_level_now(
+    engine: &Engine,
+    game_instance: ObjectPtr,
+    world_context: ObjectPtr,
+    level_name: &str,
+) -> Result<()> {
+    if !engine.is_live(game_instance) || !engine.is_live(world_context) {
+        bail!("GameInstance oder WorldContext nicht aktiv");
+    }
+    mark_fast_travel();
+    // SAFETY: Game-Thread.
+    let level_fname = unsafe { engine.make_name(level_name) }?;
+    let options = UeString::new("");
+    let mut open = engine.frame(&phoenix::phoenix_game_instance::functions::PHOENIX_OPEN_LEVEL)?;
+    open.set("WorldContextObject", world_context)?;
+    open.set("LevelName", level_fname)?;
+    open.set_bool("bAbsolute", true)?;
+    open.set("OPTIONS", options.as_fstring())?;
+    // SAFETY: Game-Thread, `game_instance` & `world_context` geprüft live.
+    unsafe { engine.invoke(game_instance, &mut open) };
+    info!(level = level_name, "Story-Persistent-Level-Wechsel ausgelöst");
+    Ok(())
+}

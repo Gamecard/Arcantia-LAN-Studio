@@ -441,6 +441,29 @@ pub(super) fn reset_move_input_lock_now(engine: &Engine, player: ObjectPtr) -> R
     if !engine.is_live(player) {
         return Ok(false);
     }
+    // Während einer aktiv laufenden Story-Cutscene (`ABiped_Player::InCinematic`) darf die
+    // Kamerafahrt/Bewegungssperre nicht vorzeitig aufgebrochen werden (Sicherheits-Obergrenze
+    // 180 s für den Fall einer hängenden Szene). Sobald `in_cinematic` endet, werden unten
+    // sowohl `IgnoreMoveInput` als auch die `GameLogic`-Stacks sofort freigeräumt.
+    static CINEMATIC_SINCE: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+    let raw_cinematic =
+        read_checked::<u8>(player + phoenix::biped_player::offsets::IN_CINEMATIC).unwrap_or(0) != 0;
+    let in_cinematic = if let Ok(mut since) = CINEMATIC_SINCE.lock() {
+        if raw_cinematic {
+            let start = *since.get_or_insert_with(std::time::Instant::now);
+            start.elapsed() < std::time::Duration::from_secs(180)
+        } else {
+            *since = None;
+            false
+        }
+    } else {
+        raw_cinematic
+    };
+    if in_cinematic {
+        return Ok(false);
+    }
+
     let mut unlocked_any = false;
 
     if let Some(ctrl) = read_checked::<usize>(player + engine::pawn::offsets::CONTROLLER)
@@ -462,11 +485,7 @@ pub(super) fn reset_move_input_lock_now(engine: &Engine, player: ObjectPtr) -> R
         }
     }
 
-    // GameLogic-DisableStacks nur zurücksetzen, wenn der Spieler nicht aktiv in einer Cutscene ist.
-    let in_cinematic =
-        read_checked::<u8>(player + phoenix::biped_player::offsets::IN_CINEMATIC).unwrap_or(0) != 0;
-    if !in_cinematic
-        && let Ok(gl_cdo) = cdo(engine, GAMELOGIC_COMPONENT_CLASS)
+    if let Ok(gl_cdo) = cdo(engine, GAMELOGIC_COMPONENT_CLASS)
     {
         for &stack_name in MOVEMENT_DISABLE_STACKS {
             // SAFETY: game thread (contrato do módulo).

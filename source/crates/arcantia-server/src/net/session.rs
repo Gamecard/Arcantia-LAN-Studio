@@ -692,6 +692,65 @@ async fn read_inbound(connection: &Connection, recv: ControlRecv, ctx: &PlayerCt
                         }
                     }
                 }
+                Ok(ClientMessage::UpdateHostNpcVitals(vitals)) => {
+                    match validate::host_npc_vitals(&vitals) {
+                        Ok(()) => {
+                            let cmd = WorldCmd::UpdateHostNpcVitals { player_id, vitals };
+                            if world.send(cmd).await.is_err() {
+                                return "world closed";
+                            }
+                        }
+                        Err(why) => {
+                            debug!(player_id, why, "ungültige HostNpcVitals verworfen");
+                        }
+                    }
+                }
+                Ok(ClientMessage::ReportHermesEvent(event)) => {
+                    match validate::hermes_event(&event) {
+                        Ok(()) => {
+                            let cmd = WorldCmd::ReportHermesEvent { player_id, event };
+                            if world.send(cmd).await.is_err() {
+                                return "world closed";
+                            }
+                        }
+                        Err(why) => {
+                            debug!(player_id, why, "ungültiges HermesEvent verworfen");
+                        }
+                    }
+                }
+                Ok(ClientMessage::ReportSceneRig(event)) => {
+                    match validate::scenerig_event(&event) {
+                        Ok(()) => {
+                            let cmd = WorldCmd::ReportSceneRig { player_id, event };
+                            if world.send(cmd).await.is_err() {
+                                return "world closed";
+                            }
+                        }
+                        Err(why) => {
+                            debug!(player_id, why, "ungültiges SceneRigEvent verworfen");
+                        }
+                    }
+                }
+                Ok(ClientMessage::ReportLevelChange {
+                    level_name,
+                    position,
+                    yaw,
+                }) => match validate::level_change(&level_name, position, yaw) {
+                    Ok(()) => {
+                        let cmd = WorldCmd::ReportLevelChange {
+                            player_id,
+                            level_name,
+                            position,
+                            yaw,
+                        };
+                        if world.send(cmd).await.is_err() {
+                            return "world closed";
+                        }
+                    }
+                    Err(why) => {
+                        debug!(player_id, why, "ungültiger ReportLevelChange verworfen");
+                    }
+                },
                 Ok(other) => {
                     warn!(?other, "mensagem fora de contexto");
                     return "protocol violation";

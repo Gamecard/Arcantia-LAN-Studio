@@ -45,9 +45,11 @@ pub use math::{Rot3, Vec3};
 pub use messages::*;
 pub use rules::{PvpMode, ServerRules};
 pub use story::{
-    MissionEntry, PartyStoryState, STORY_LOCKS_DELTA_MAX, STORY_MISSION_ID_MAX, STORY_MISSIONS_MAX,
-    STORY_STATS_DELTA_MAX, STORY_STEP_NAME_MAX, STORY_TASKS_PER_MISSION_MAX, STORY_TEXT_MAX,
-    StatEntry, StoryDelta, StoryMode,
+    HERMES_EVENT_NAME_MAX, HERMES_EVENT_PARAM_MAX, HERMES_OWNED_CLASS_MAX,
+    HOST_NPC_VITALS_BATCH_MAX, HermesEvent, HostNpcVitals, MissionEntry, PartyStoryState,
+    SCENERIG_NAME_MAX, STORY_LEVEL_NAME_MAX, STORY_LOCKS_DELTA_MAX, STORY_MISSION_ID_MAX,
+    STORY_MISSIONS_MAX, STORY_STATS_DELTA_MAX, STORY_STEP_NAME_MAX, STORY_TASKS_PER_MISSION_MAX,
+    STORY_TEXT_MAX, SceneRigEvent, StatEntry, StoryDelta, StoryMode,
 };
 pub use world_map::{
     DoorState, MapObjectId, MapObjectInfo, MapObjectKind, MapObjectState, NativeObject, NativeRule,
@@ -67,8 +69,11 @@ pub use world_map::{
 /// 9 = zentrale Server-DB-Persistenz für Zauber-Slots (`SavedSpellSlot`) und kompletten
 /// Hogwarts-Legacy-In-Memory-Spielstand (`GameStateChunk`);
 /// 10 = Vanilla-Story-Koop (`StoryMode`, `PartyStoryState`, `StoryDelta`, `ReportStoryDelta`,
-/// `PartyStoryUpdated`, `ApplyStoryDelta`).
-pub const PROTOCOL_VERSION: u16 = 10;
+/// `PartyStoryUpdated`, `ApplyStoryDelta`);
+/// 11 = Vanilla-Story-Koop Stufe 2 (gemeinsame Story-Gegner-Kämpfe `HostNpcVitals` /
+/// `ApplyHostNpcDamage` sowie `Hermes`-Rätsel-Sync `HermesEvent` / `ReportHermesEvent` /
+/// `TriggerHermesEvent`).
+pub const PROTOCOL_VERSION: u16 = 11;
 
 /// Identificador ALPN negociado no handshake QUIC/TLS.
 pub const ALPN: &[u8] = b"arcantia/1";

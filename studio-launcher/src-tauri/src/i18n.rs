@@ -477,7 +477,7 @@ pub fn translate_server_log_line(raw: &str, lang: &str) -> Option<String> {
         let addr = trimmed
             .split("endereco=")
             .nth(1)
-            .unwrap_or("192.168.1.100:7777")
+            .unwrap_or("127.0.0.1:7777")
             .trim();
         return Some(if en {
             format!("[LAN] Private LAN mode active — reachable on your local network at {addr}")

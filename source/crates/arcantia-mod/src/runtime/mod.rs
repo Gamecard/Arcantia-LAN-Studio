@@ -1163,6 +1163,39 @@ impl<'a> Client<'a> {
                 self.bridge.apply_story_delta(delta);
                 self.game_state_dirty_since = Some(now);
             }
+            ServerMessage::ApplyHostNpcDamage {
+                entity,
+                amount,
+                spell_effect,
+                ..
+            } => {
+                self.bridge
+                    .apply_host_npc_damage(entity, amount, &spell_effect);
+            }
+            ServerMessage::TriggerHermesEvent(event) => {
+                self.bridge.trigger_hermes_event(event);
+            }
+            ServerMessage::TriggerSceneRig(event) => {
+                self.bridge.trigger_scenerig_event(event);
+            }
+            ServerMessage::ChangeLevel {
+                level_name,
+                position,
+                yaw,
+                reason,
+            } => {
+                info!(level = %level_name, ?position, yaw, %reason, "Story-Level-Nachzug vom Server");
+                self.bridge.change_story_level(&level_name, position, yaw);
+                self.teleport_hold = Some((position, now));
+                self.boot.set_position(SavedTransform { position, yaw });
+                if !reason.is_empty() {
+                    self.hud.notify(
+                        crate::lang::translate_server_text(&reason),
+                        NoticeKind::Info,
+                        now,
+                    );
+                }
+            }
             ServerMessage::Welcome(_) | ServerMessage::Rejected(_) | ServerMessage::Status(_) => {}
         }
     }
@@ -1360,6 +1393,13 @@ impl<'a> Client<'a> {
         if self.is_local(caster) {
             return; // o jogo já desenhou o nosso
         }
+        // Während einer laufenden eigenen Story-Cutscene keine Fremdzauber-Blitze/Sounds ins Bild spawnen.
+        if self
+            .last_local
+            .is_some_and(|s| s.flags & arcantia_protocol::state_flags::IN_CINEMATIC != 0)
+        {
+            return;
+        }
         let lower = spell.to_ascii_lowercase();
         let is_world_door = lower.starts_with("fx_worlddoor");
         let is_dodge = lower == "fx_dodgeroll" || lower == "fx_shadowblink";
@@ -1473,16 +1513,59 @@ impl<'a> Client<'a> {
                         .remotes
                         .position(id)
                         .map_or(Target::Caster, Target::Point),
-                    CastTarget::Entity(id) => self
-                        .entities
-                        .get(id)
-                        .map_or(Target::Caster, |e| Target::Point(e.position())),
-                    CastTarget::Point(p) => Target::Point(p),
+                    CastTarget::Entity(id) => self.entities.get(id).map_or(Target::Caster, |e| {
+                        if id >= arcantia_protocol::HOST_NPC_ID_BASE
+                            && e.info.attackable
+                            && !e.is_dead()
+                        {
+                            Target::Entity(id)
+                        } else {
+                            Target::Point(e.position())
+                        }
+                    }),
+                    CastTarget::Point(p) => {
+                        let aimed_host_enemy = self.last_local.and_then(|local| {
+                            let aim = cast.aim?;
+                            let candidates = self
+                                .entities
+                                .iter()
+                                .filter(|e| {
+                                    e.info.entity >= arcantia_protocol::HOST_NPC_ID_BASE
+                                        && e.info.attackable
+                                        && !e.is_dead()
+                                })
+                                .map(|e| (CastTarget::Entity(e.info.entity), e.position()));
+                            match aimed_target(local.position, aim, 3_000.0, candidates) {
+                                CastTarget::Entity(id) => Some(Target::Entity(id)),
+                                _ => None,
+                            }
+                        });
+                        aimed_host_enemy.unwrap_or(Target::Point(p))
+                    }
                     CastTarget::None => match self.last_local {
                         Some(local) => {
-                            let yaw = cast.aim.map_or(local.rotation.yaw, |a| a.yaw);
-                            let pitch = cast.aim.map_or(0.0, |a| a.pitch);
-                            Target::Point(forward_point(local.position, yaw, pitch, 1800.0))
+                            let aimed_host_enemy = cast.aim.and_then(|aim| {
+                                let candidates = self
+                                    .entities
+                                    .iter()
+                                    .filter(|e| {
+                                        e.info.entity >= arcantia_protocol::HOST_NPC_ID_BASE
+                                            && e.info.attackable
+                                            && !e.is_dead()
+                                    })
+                                    .map(|e| (CastTarget::Entity(e.info.entity), e.position()));
+                                match aimed_target(local.position, aim, 3_000.0, candidates) {
+                                    CastTarget::Entity(id) => Some(Target::Entity(id)),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(ent_target) = aimed_host_enemy {
+                                ent_target
+                            } else {
+                                let yaw = cast.aim.map_or(local.rotation.yaw, |a| a.yaw);
+                                let pitch = cast.aim.map_or(0.0, |a| a.pitch);
+                                Target::Point(forward_point(local.position, yaw, pitch, 1800.0))
+                            }
                         }
                         None => Target::Caster,
                     },
@@ -1903,7 +1986,7 @@ impl<'a> Client<'a> {
         self.sync_world_time(now);
         self.sync_map_objects();
 
-        // v7/v10: Host- bzw. Story-Gruppenleiter-NPC-Sync — nur scannen, wenn ein Mitspieler online ist.
+        // v7/v10/v11: Host- bzw. Story-Gruppenleiter-NPC-Sync — nur scannen, wenn ein Mitspieler online ist.
         if (self.config.host_npc_sync || self.is_story_leader()) && !self.remotes.ids().is_empty() {
             let delta = self.bridge.poll_host_npcs();
             if !delta.despawned.is_empty() {
@@ -1912,11 +1995,29 @@ impl<'a> Client<'a> {
             if !delta.spawned.is_empty() {
                 self.net.send_host_npcs_spawned(delta.spawned);
             }
+            if !delta.vitals.is_empty() {
+                self.net.update_host_npc_vitals(delta.vitals);
+            }
             if !delta.states.is_empty() {
                 self.net.send_host_npc_states(arcantia_protocol::EntitySnapshot {
                     tick: u64::from(self.seq),
                     entities: delta.states,
                 });
+            }
+        }
+
+        // v11: Hermes-Rätsel- & Welt-SceneRig-Trigger im Vanilla-Story-Koop spiegeln.
+        if self.party_story.mode.is_vanilla() && !self.remotes.ids().is_empty() {
+            for ev in self.bridge.poll_hermes_events() {
+                self.net.report_hermes_event(ev);
+            }
+            for sr in self.bridge.poll_scenerig_events() {
+                self.net.report_scenerig(sr);
+            }
+            if self.is_story_leader()
+                && let Some((lvl, pos, yaw)) = self.bridge.poll_level_change()
+            {
+                self.net.report_level_change(lvl, pos, yaw);
             }
         }
 
@@ -1931,21 +2032,43 @@ impl<'a> Client<'a> {
         self.hud.set_map_labels(labels);
         let mut plates = Vec::new();
         if let Some(local) = local {
+            let local_in_cutscene = self
+                .last_local
+                .is_some_and(|s| s.flags & arcantia_protocol::state_flags::IN_CINEMATIC != 0);
             let max = self.config.nameplate_distance;
-            for (id, state) in &remote_states {
-                if state.position.distance(local) <= max {
-                    plates.push(Nameplate {
-                        world: self.above_head(Actor::Player(*id), state.position),
-                        text: self.player_name(*id),
-                        kind: PlateKind::Player,
-                        level: None,
-                        health: self.player_vitals.get(id).map(|v| vitals_fraction(*v)),
-                    });
+            if !local_in_cutscene {
+                for (id, state) in &remote_states {
+                    if state.position.distance(local) <= max {
+                        let base_name = self.player_name(*id);
+                        let in_cut =
+                            state.flags & arcantia_protocol::state_flags::IN_CINEMATIC != 0;
+                        let text = if in_cut {
+                            format!(
+                                "{base_name} [{}]",
+                                crate::lang::t("Film", "Cutscene")
+                            )
+                        } else {
+                            base_name
+                        };
+                        plates.push(Nameplate {
+                            world: self.above_head(Actor::Player(*id), state.position),
+                            text,
+                            kind: PlateKind::Player,
+                            level: None,
+                            health: self.player_vitals.get(id).map(|v| vitals_fraction(*v)),
+                        });
+                    }
                 }
             }
             for (id, state) in &entity_states {
-                // Host-gespiegelte Hintergrund-NPCs (Schüler/Dorfbewohner) ohne Monster-Plakette anzeigen
-                if *id >= arcantia_protocol::HOST_NPC_ID_BASE {
+                if local_in_cutscene {
+                    break;
+                }
+                // Host-gespiegelte Hintergrund-NPCs (Schüler/Dorfbewohner) ohne Monster-Plakette
+                // anzeigen; angreifbare Story-Gegner (`attackable == true`) erhalten Lebensbalken!
+                if *id >= arcantia_protocol::HOST_NPC_ID_BASE
+                    && !self.entities.get(*id).is_some_and(|e| e.info.attackable)
+                {
                     continue;
                 }
                 if state.position.distance(local) > max {
@@ -1976,10 +2099,11 @@ impl<'a> Client<'a> {
         let mut partners = Vec::new();
         for info in self.remotes.infos() {
             let pid = info.player_id;
-            let remote_pos = remote_states
-                .iter()
-                .find(|(id, _)| *id == pid)
-                .map(|(_, st)| st.position);
+            let remote_entry = remote_states.iter().find(|(id, _)| *id == pid);
+            let remote_pos = remote_entry.map(|(_, st)| st.position);
+            let in_cutscene = remote_entry.is_some_and(|(_, st)| {
+                st.flags & arcantia_protocol::state_flags::IN_CINEMATIC != 0
+            });
             let (distance_m, relative_bearing_deg, height_diff_m) = match (self.last_local, remote_pos)
             {
                 (Some(loc), Some(rp)) => (
@@ -2000,6 +2124,7 @@ impl<'a> Client<'a> {
                 distance_m,
                 relative_bearing_deg,
                 height_diff_m,
+                in_cutscene,
             });
         }
         self.hud.set_partners(partners);

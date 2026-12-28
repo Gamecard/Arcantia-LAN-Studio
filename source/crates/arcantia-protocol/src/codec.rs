@@ -480,4 +480,67 @@ mod tests {
             assert_eq!(decode::<ServerMessage>(&sf[4..]).unwrap(), s);
         }
     }
+
+    #[test]
+    fn v11_combat_and_hermes_messages_roundtrip_and_fit() {
+        use crate::gameplay::HOST_NPC_ID_BASE;
+        use crate::story::{HOST_NPC_VITALS_BATCH_MAX, HermesEvent, HostNpcVitals, SceneRigEvent};
+
+        let vitals_batch: Vec<HostNpcVitals> = (0..HOST_NPC_VITALS_BATCH_MAX as u32)
+            .map(|i| HostNpcVitals {
+                entity: HOST_NPC_ID_BASE + 1 + i,
+                vitals: Vitals {
+                    health: 240.0,
+                    max_health: 300.0,
+                },
+            })
+            .collect();
+        let hermes = HermesEvent {
+            name: "Puzzle_DepulsoSwitch_Activated".into(),
+            param: Some("Room01".into()),
+            owned_class: Some("BP_DepulsoButton_C".into()),
+            position: Some(Vec3::new(1250.0, -3400.0, 90.0)),
+        };
+        let rig = SceneRigEvent {
+            actor_name: "SR_SanctumBridge_01".into(),
+            class_name: "SceneRigActor".into(),
+            position: Some(Vec3::new(800.0, -1200.0, -4500.0)),
+        };
+
+        for c in [
+            ClientMessage::UpdateHostNpcVitals(vitals_batch),
+            ClientMessage::ReportHermesEvent(hermes.clone()),
+            ClientMessage::ReportSceneRig(rig.clone()),
+            ClientMessage::ReportLevelChange {
+                level_name: "Sanctum_Dungeon".into(),
+                position: Vec3::new(100.0, 200.0, -5000.0),
+                yaw: 90.0,
+            },
+        ] {
+            let cf = encode_frame(&c).unwrap();
+            assert!(cf.len() <= MAX_FRAME_SIZE, "{} bytes", cf.len());
+            assert_eq!(decode::<ClientMessage>(&cf[4..]).unwrap(), c);
+        }
+
+        for s in [
+            ServerMessage::ApplyHostNpcDamage {
+                entity: HOST_NPC_ID_BASE + 1,
+                amount: 85.0,
+                spell_effect: "ConfringoSpellTool".into(),
+                attacker: 2,
+            },
+            ServerMessage::TriggerHermesEvent(hermes),
+            ServerMessage::TriggerSceneRig(rig),
+            ServerMessage::ChangeLevel {
+                level_name: "Sanctum_Dungeon".into(),
+                position: Vec3::new(100.0, 200.0, -5000.0),
+                yaw: 90.0,
+                reason: "Story-Dungeon".into(),
+            },
+        ] {
+            let sf = encode_frame(&s).unwrap();
+            assert!(sf.len() <= MAX_FRAME_SIZE, "{} bytes", sf.len());
+            assert_eq!(decode::<ServerMessage>(&sf[4..]).unwrap(), s);
+        }
+    }
 }

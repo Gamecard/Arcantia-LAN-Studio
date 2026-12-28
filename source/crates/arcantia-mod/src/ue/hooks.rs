@@ -62,7 +62,7 @@ const WINDOW_SEARCH_INTERVAL: Duration = Duration::from_secs(1);
 /// Já avisou que nenhuma fonte identifica a game thread.
 static WARNED_ANY_THREAD: AtomicBool = AtomicBool::new(false);
 
-const WATCH_SLOTS: usize = 8;
+const WATCH_SLOTS: usize = 24;
 /// Limite da cadeia de `SuperStruct` de uma `UFunction` (uma por nível de Blueprint).
 const MAX_SUPER_DEPTH: usize = 32;
 

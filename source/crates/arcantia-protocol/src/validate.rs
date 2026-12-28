@@ -279,6 +279,116 @@ fn mission_entry(
     Ok(())
 }
 
+/// Validiert einen Batch von Lebenspunkte-Updates für gespiegelte Host-NPCs/Story-Gegner (v11).
+pub fn host_npc_vitals(batch: &[crate::story::HostNpcVitals]) -> Result<(), String> {
+    if batch.is_empty() || batch.len() > crate::story::HOST_NPC_VITALS_BATCH_MAX {
+        return Err("ungültige Anzahl HostNpcVitals".into());
+    }
+    for item in batch {
+        if !(crate::gameplay::HOST_NPC_ID_BASE..2_000_000_000).contains(&item.entity) {
+            return Err(format!("ungültige Host-NPC-EntityId: {}", item.entity));
+        }
+        if !item.vitals.health.is_finite()
+            || !item.vitals.max_health.is_finite()
+            || item.vitals.health < 0.0
+            || item.vitals.max_health <= 0.0
+            || item.vitals.max_health > 10_000_000.0
+            || item.vitals.health > item.vitals.max_health * 1.5
+        {
+            return Err("ungültige Vitals in HostNpcVitals".into());
+        }
+    }
+    Ok(())
+}
+
+/// Validiert ein `Hermes`-Rätsel-/Trigger-Event (v11).
+pub fn hermes_event(ev: &crate::story::HermesEvent) -> Result<(), String> {
+    use crate::story::{HERMES_EVENT_NAME_MAX, HERMES_EVENT_PARAM_MAX, HERMES_OWNED_CLASS_MAX};
+
+    let valid_ident = |s: &str, max: usize| {
+        !s.is_empty()
+            && s.len() <= max
+            && s.trim() == s
+            && !s.chars().any(char::is_control)
+            && s.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/' | b' ')
+            })
+    };
+    if !valid_ident(&ev.name, HERMES_EVENT_NAME_MAX) {
+        return Err(format!("ungültiger Hermes-Event-Name: {:?}", ev.name));
+    }
+    if let Some(p) = &ev.param
+        && (p.len() > HERMES_EVENT_PARAM_MAX || p.chars().any(char::is_control))
+    {
+        return Err("ungültiger Hermes-Event-Parameter".into());
+    }
+    if let Some(cls) = &ev.owned_class
+        && !valid_ident(cls, HERMES_OWNED_CLASS_MAX)
+    {
+        return Err(format!("ungültige Hermes-Zielklasse: {cls:?}"));
+    }
+    if let Some(pos) = ev.position
+        && (!pos.is_finite()
+            || pos.x.abs() > WORLD_BOUND
+            || pos.y.abs() > WORLD_BOUND
+            || pos.z.abs() > WORLD_BOUND)
+    {
+        return Err("ungültige Hermes-Event-Position".into());
+    }
+    Ok(())
+}
+
+/// Validiert ein Welt-`SceneRigEvent` (v11 Stufe 3).
+pub fn scenerig_event(ev: &crate::story::SceneRigEvent) -> Result<(), String> {
+    use crate::story::SCENERIG_NAME_MAX;
+
+    let valid_ident = |s: &str| {
+        !s.is_empty()
+            && s.len() <= SCENERIG_NAME_MAX
+            && s.trim() == s
+            && !s.chars().any(char::is_control)
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    };
+    if !valid_ident(&ev.actor_name) {
+        return Err(format!("ungültiger SceneRig-Actor: {:?}", ev.actor_name));
+    }
+    if !valid_ident(&ev.class_name) {
+        return Err(format!("ungültige SceneRig-Klasse: {:?}", ev.class_name));
+    }
+    if let Some(pos) = ev.position
+        && (!pos.is_finite()
+            || pos.x.abs() > WORLD_BOUND
+            || pos.y.abs() > WORLD_BOUND
+            || pos.z.abs() > WORLD_BOUND)
+    {
+        return Err("ungültige SceneRig-Position".into());
+    }
+    Ok(())
+}
+
+/// Validiert einen Persistent-Level-/Dungeon-Wechsel vom Gruppenleiter (v11 Stufe 3).
+pub fn level_change(level_name: &str, position: crate::math::Vec3, yaw: f32) -> Result<(), String> {
+    if level_name.is_empty()
+        || level_name.len() > crate::story::STORY_LEVEL_NAME_MAX
+        || level_name.trim() != level_name
+        || !level_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.'))
+    {
+        return Err(format!("ungültiger Level-Name: {level_name:?}"));
+    }
+    if !position.is_finite()
+        || !yaw.is_finite()
+        || position.x.abs() > WORLD_BOUND
+        || position.y.abs() > WORLD_BOUND
+        || position.z.abs() > WORLD_BOUND
+    {
+        return Err("ungültige Zielposition beim Level-Wechsel".into());
+    }
+    Ok(())
+}
+
 /// Posição a salvar: precisa ser finita e dentro do mundo.
 pub fn saved_transform(t: &SavedTransform) -> bool {
     let p = t.position;
