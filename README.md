@@ -4,7 +4,7 @@ Nativer Rust/Tauri-2-Desktop-Launcher & erweiterte Koop-/LAN-Multiplayer-Edition
 
 > Basiert auf **Arcantia** von [LeoTKBR/arcantia](https://github.com/LeoTKBR/arcantia) (Dual-Lizenz: MIT / Apache-2.0 — siehe `source/LICENSE-MIT` und `source/LICENSE-APACHE`).
 
-## Highlights (Stand `v1.5.0`, Protokoll `v11`)
+## Highlights (Stand `v1.5.1`, Protokoll `v11`)
 
 - **Vanilla-Story-Koop (Stufen 1–3) & Freier Koop-Modus (`/story`)**
   - **Gemeinsame Haupt- & Nebenstory:** Gruppenleiter-Missions-Synchronisation (`MissionManager`, Voraussetzungs-Locks, Story-Stats, Fokus-Quest & goldener Wegweiser) + selektiver SQLite-GameDB-Story-Merger für später beitretende Mitspieler unter Erhalt des eigenen Charakters, Hauses und Outfits.

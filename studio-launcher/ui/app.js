@@ -667,7 +667,7 @@ let state = {
   gameFound: false,
   os: "Linux",
   protocolVersion: 11,
-  appVersion: "1.5.0",
+  appVersion: "1.5.1",
   updateInfo: null,
   updating: false,
   authMode: "login",
